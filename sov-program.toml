@@ -1,0 +1,33 @@
+schema_version = 1
+
+[program]
+name = "sov-qa"
+kind = "cli"
+runtime = "python"
+targets = ["linux-x86_64", "macos-arm64"]
+runner = "native"
+toolchain = "python-3.12"
+environments = ["dev", "test", "uat"]
+
+[limits]
+max_file_lines = 500
+max_src_lines = 2500
+max_test_lines = 1500
+
+[testing]
+core_gates = true
+property_fuzz = false
+mutation = "off"
+e2e_visual = "off"
+formal_proof = "off"
+
+[attack_loop]
+enabled = true
+target_env = "test"
+personas = ["happy_path", "sad_path", "security_redteam"]
+require_reproducer = true
+max_rounds = 3
+auto_fix = false
+
+[commands]
+test = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"]
