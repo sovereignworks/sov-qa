@@ -1,11 +1,14 @@
+import io
+import os
 import subprocess
 import sys
 import textwrap
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sov_qa.red_green_gate import run_red_green_gate
+from sov_qa.red_green_gate import main, run_red_green_gate
 
 BASE_APP = '''
     CALLER = 'agent'
@@ -47,6 +50,19 @@ BROKEN = '''
     class Broken(unittest.TestCase):
         def test_failure(self):
             self.fail('broken HEAD')
+    '''
+ENV_ATTACK = '''
+    import os
+    import unittest
+    from app import rpc
+    class EnvGate(unittest.TestCase):
+        def test_env_and_attack(self):
+            for key, value in {'QA_TEST_DSN': 'qa-test-dsn', 'QA_RUNTIME_DSN': 'qa-runtime-dsn', 'LD_LIBRARY_PATH': '/qa-pg-lib', 'QA_PASS_THROUGH': 'qa-pass-value'}.items():
+                self.assertEqual(os.environ.get(key), value)
+            for key in ('GITHUB_TOKEN', 'SOV_AGILE_TOKENS', 'OPENAI_API_KEY'): self.assertNotIn(key, os.environ)
+            forged = rpc('agent', 'vision')
+            self.assertTrue(forged['isError'])
+            self.assertEqual(forged['code'], 'human_required')
     '''
 
 
@@ -154,6 +170,28 @@ class RedGreenGateTests(unittest.TestCase):
             root, base = self.build(directory, 'test_real_attack.py', REAL_ATTACK)
             with self.assertRaises(RuntimeError):
                 run_red_green_gate(root, 'missing-ref-xyz', self.command('test_real_attack.py'), test_files=['tests/test_real_attack.py'])
+
+    def test_env_forwards_test_dsns_and_strips_secrets(self):
+        saved = dict(os.environ)
+        os.environ.update({'QA_TEST_DSN': 'qa-test-dsn', 'QA_RUNTIME_DSN': 'qa-runtime-dsn', 'LD_LIBRARY_PATH': '/qa-pg-lib', 'QA_PASS_THROUGH': 'qa-pass-value', 'GITHUB_TOKEN': 'strip-me', 'SOV_AGILE_TOKENS': 'strip-me', 'OPENAI_API_KEY': 'strip-me'})
+        try:
+            with TemporaryDirectory() as directory:
+                root, base = self.build(directory, 'test_env_attack.py', ENV_ATTACK)
+                result = run_red_green_gate(root, base, self.command('test_env_attack.py'), test_files=['tests/test_env_attack.py'], pass_env=('QA_PASS_THROUGH',))
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['stage'], 'red_then_green_verified')
+        finally:
+            os.environ.clear(); os.environ.update(saved)
+
+    def test_cli_failure_prints_diagnostic_tail(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build(directory, 'test_broken.py', BROKEN)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["--repo", str(root), "--base", base, "--test-cmd", *self.command("test_broken.py")])
+            self.assertEqual(code, 1)
+            self.assertIn("head_green_failed", out.getvalue())
+            self.assertIn("broken HEAD", out.getvalue())
 
 
 if __name__ == '__main__':
