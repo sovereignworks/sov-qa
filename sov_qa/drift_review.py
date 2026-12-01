@@ -25,8 +25,10 @@ def count_repo_lines(repo_dir: Path) -> tuple[int, int]:
                 continue
             path = Path(root) / name
             is_test = 'tests' in path.relative_to(repo_dir).parts[:-1] or name.startswith('test_')
-            with path.open('rb') as stream:
-                counts[int(is_test)] += sum(1 for _ in stream)
+            if is_test and 'regression' in name:
+                continue
+            text = path.read_text(encoding='utf-8', errors='ignore')
+            counts[int(is_test)] += sum(1 for ln in text.splitlines() if (s := ln.strip()) and not s.startswith("#"))
     return tuple(counts)
 
 
@@ -89,7 +91,7 @@ def check_target(name: str, base_url: str, *, http_fn=None) -> dict:
 
 
 def _cell(value):
-    return str(value).replace('&', '&amp').replace('<', '&lt').replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
+    return str(value).replace('&', '&amp;').replace('<', '&lt;').replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
 
 
 def build_drift_review(repos: list[dict], targets: list[dict], *, generated_at: str | None = None) -> dict:
