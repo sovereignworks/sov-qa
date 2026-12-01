@@ -1,0 +1,66 @@
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from sov_qa.drift_review import build_drift_review, check_repo, check_target, main
+
+
+class DriftReviewTests(unittest.TestCase):
+    def test_repo_thresholds_and_counting(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'sov-program.toml').write_text(
+                '[limits]\nmax_src_lines = 10\nmax_test_lines = 10\n', encoding='utf-8')
+            (root / 'tests').mkdir()
+            (root / 'tests' / 'helper.py').write_text('pass\n', encoding='utf-8')
+            (root / 'test_top.py').write_text('pass', encoding='utf-8')
+            for skipped in ['.git', '.venv', '__pycache__', 'node_modules', '.pytest_cache', 'dist', 'build']:
+                (root / skipped).mkdir()
+                (root / skipped / 'ignored.py').write_text('\n' * 20, encoding='utf-8')
+            for count, status in [(8, 'GREEN'), (9, 'WATCH'), (10, 'WATCH'), (11, 'RED')]:
+                with self.subTest(count=count):
+                    (root / 'app.py').write_text('\n' * count, encoding='utf-8')
+                    result = check_repo('demo', root)
+                    self.assertEqual((result['src_lines'], result['test_lines'], result['status']), (count, 2, status))
+            self.assertEqual(check_repo('demo', root, max_src=20, max_test=1)['status'], 'RED')
+
+    def test_targets(self):
+        responses = [{'ok': True, 'git_sha': 'abcdefghijklmnop'},
+                     {'books': [{'error_count': 2}, {'error_count': 3}]}]
+        with patch('sov_qa.drift_review._http', side_effect=responses) as fetch:
+            result = check_target('uat', 'https://uat.example/', http_fn=fetch)
+            self.assertEqual(result, dict(name='uat', ok=True, status='GREEN', git_sha='abcdefghijkl', books=2, errors=5))
+            self.assertEqual([call.args[0] for call in fetch.call_args_list],
+                             ['https://uat.example/health', 'https://uat.example/api/reports'])
+        for response in [OSError('offline'), {'ok': 1}, []]:
+            with patch('sov_qa.drift_review._http', side_effect=[response]) as fetch:
+                self.assertEqual(check_target('prod', 'https://prod.example', http_fn=fetch),
+                                 dict(name='prod', ok=False, status='RED', error='unreachable'))
+        with patch('sov_qa.drift_review._http', side_effect=[{'ok': True}, ValueError()]) as fetch:
+            self.assertEqual(check_target('uat', 'https://uat.example', http_fn=fetch)['books'], 0)
+
+    def test_review(self):
+        repo = dict(name='demo', head_sha='unknown', src_lines=9, src_cap=10, test_lines=0, test_cap=10)
+        for status, verdict in [('GREEN', 'ON TRACK'), ('WATCH', 'WATCH'), ('RED', 'OFF TRACK')]:
+            review = build_drift_review([dict(repo, status=status)], [], generated_at='fixed')
+            self.assertEqual((review['schema_version'], review['generated_at'], review['verdict']), (1, 'fixed', verdict))
+            self.assertIn('| demo | unknown | 9 / 10 | 0 / 10 |', review['markdown'])
+            self.assertIn('| Target | Git SHA | Books | Errors | Status |', review['markdown'])
+        self.assertEqual(build_drift_review([], [dict(name='prod', status='RED')])['verdict'], 'OFF TRACK')
+
+    def test_cli_outputs(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'app.py').write_text('pass\n', encoding='utf-8')
+            md, data = root / 'output' / 'review.md', root / 'output' / 'review.json'
+            for cap, code, verdict in [(10, 0, 'ON TRACK'), (0, 2, 'OFF TRACK')]:
+                with redirect_stdout(io.StringIO()) as output:
+                    result = main(['--repo', f'demo={root}:{cap}:10', '--out-md', str(md), '--out-json', str(data)])
+                review = json.loads(data.read_text(encoding='utf-8'))
+                self.assertEqual((result, review['verdict']), (code, verdict))
+                self.assertEqual(md.read_text(encoding='utf-8'), review['markdown'])
+                self.assertEqual(output.getvalue(), f'VERDICT: {verdict} (repos=1, targets=0)\n')
