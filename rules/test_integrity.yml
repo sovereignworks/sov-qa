@@ -1,0 +1,239 @@
+# Findings: validation against the repository tests and Semgrep was not run.
+# The AST gate complements these structural patterns with constant folding.
+rules:
+  - id: swallowed-exception-in-test
+    languages: [python]
+    severity: ERROR
+    message: Exception suppression can hide a test failure.
+    pattern-either:
+      - pattern: |
+          try:
+            ...
+          except:
+            pass
+      - pattern: |
+          try:
+            ...
+          except $EXC:
+            pass
+      - pattern: |
+          try:
+            ...
+          except $EXC as $ERR:
+            pass
+      - patterns:
+          - pattern: |
+              try:
+                ...
+              except:
+                $BODY
+          - metavariable-regex:
+              metavariable: $BODY
+              regex: '^\s*\.\.\.\s*$'
+      - patterns:
+          - pattern: |
+              try:
+                ...
+              except $EXC:
+                $BODY
+          - metavariable-regex:
+              metavariable: $BODY
+              regex: '^\s*\.\.\.\s*$'
+      - patterns:
+          - pattern: |
+              try:
+                ...
+              except $EXC as $ERR:
+                $BODY
+          - metavariable-regex:
+              metavariable: $BODY
+              regex: '^\s*\.\.\.\s*$'
+      - pattern: |
+          try:
+            ...
+          except $EXC:
+            return ...
+      - pattern: |
+          try:
+            ...
+          except $EXC:
+            print(...)
+      - pattern: |
+          try:
+            ...
+          except $EXC:
+            logging.$METHOD(...)
+      - patterns:
+          - pattern: |
+              try:
+                ...
+              except $EXC:
+                $TARGET = $VALUE
+          - pattern-not: |
+              try:
+                ...
+              except $EXC:
+                $TARGET = True
+      - pattern: |
+          with contextlib.suppress(...):
+            ...
+      - pattern: |
+          with suppress(...):
+            ...
+  - id: dead-branch-in-test
+    languages: [python]
+    severity: ERROR
+    message: Constant condition disables or trivializes test behavior.
+    pattern-either:
+      - pattern: $A if False else $B
+      - pattern: $A if True else $B
+      - pattern: |
+          if False:
+            ...
+      - pattern: |
+          if True:
+            ...
+      - pattern: |
+          if not True:
+            ...
+      - pattern: |
+          if not False:
+            ...
+      - pattern: |
+          if 0:
+            ...
+      - pattern: |
+          while False:
+            ...
+      - pattern: |
+          while 0:
+            ...
+      - pattern: |
+          while not True:
+            ...
+  - id: tautological-assert-in-test
+    languages: [python]
+    severity: ERROR
+    message: Assertion does not verify independent behavior.
+    pattern-either:
+      - pattern: assert True
+      - pattern: assert $X == $X
+      - pattern: assert $X is $X
+      - pattern: $SELF.assertTrue(True, ...)
+      - pattern: $SELF.assertFalse(False, ...)
+      - pattern: $SELF.assertTrue($X == $X, ...)
+      - pattern: $SELF.assertFalse($X != $X, ...)
+      - pattern: $SELF.assertTrue($X or True, ...)
+      - pattern: $SELF.assertFalse($X and False, ...)
+      - pattern: $SELF.assertEqual($X, $X, ...)
+      - pattern: $SELF.assertIs($X, $X, ...)
+      - pattern: $SELF.assertIsNot($X, $X, ...)
+  - id: unconditional-skip-in-test
+    languages: [python]
+    severity: ERROR
+    message: Unconditional skip prevents test execution.
+    pattern-either:
+      - pattern: |
+          @unittest.skip(...)
+          def $TEST(...):
+            ...
+      - pattern: |
+          @unittest.skipIf(True, ...)
+          def $TEST(...):
+            ...
+      - pattern: |
+          @unittest.skipUnless(False, ...)
+          def $TEST(...):
+            ...
+      - pattern: |
+          @pytest.mark.skip(...)
+          def $TEST(...):
+            ...
+      - pattern: |
+          @pytest.mark.skipif(True, ...)
+          def $TEST(...):
+            ...
+      - pattern: |
+          @unittest.skip(...)
+          class $CLASS(...):
+            ...
+      - pattern: |
+          @unittest.skipIf(True, ...)
+          class $CLASS(...):
+            ...
+      - pattern: |
+          @unittest.skipUnless(False, ...)
+          class $CLASS(...):
+            ...
+      - pattern: |
+          @pytest.mark.skip(...)
+          class $CLASS(...):
+            ...
+      - pattern: |
+          @pytest.mark.skipif(True, ...)
+          class $CLASS(...):
+            ...
+      - patterns:
+          - pattern-either:
+              - pattern: $SELF.skipTest(...)
+              - pattern: pytest.skip(...)
+              - pattern: raise unittest.SkipTest(...)
+              - pattern: raise SkipTest(...)
+              - pattern: raise unittest.SkipTest
+              - pattern: raise SkipTest
+          - pattern-not-inside: |
+              if $COND:
+                ...
+          - pattern-not-inside: |
+              if $COND:
+                ...
+              else:
+                ...
+          - pattern-not-inside: |
+              for $ITEM in $ITER:
+                ...
+          - pattern-not-inside: |
+              while $COND:
+                ...
+          - pattern-not-inside: |
+              try:
+                ...
+              except $EXC:
+                ...
+  - id: source-grep-in-test
+    languages: [python]
+    severity: ERROR
+    message: Source inspection needs explicit test-integrity review.
+    pattern-either:
+      - pattern: inspect.getsource(...)
+      - pattern: inspect.getsourcelines(...)
+      - pattern: getattr(inspect, "getsource")(...)
+      - pattern: getattr(inspect, "getsourcelines")(...)
+      - patterns:
+          - pattern: open($PATH, ...)
+          - metavariable-regex:
+              metavariable: $PATH
+              regex: "(?s).*(?:__file__|\\.py[w]?[\"']).*"
+      - patterns:
+          - pattern: $PATH.read_text(...)
+          - metavariable-regex:
+              metavariable: $PATH
+              regex: "(?s).*(?:__file__|\\.py[w]?[\"']).*"
+  - id: mocked-psycopg-in-test
+    languages: [python]
+    severity: ERROR
+    message: Mocking the database driver does not verify real database behavior.
+    pattern-either:
+      - pattern: patch("=~/psycopg2?/,", ...)
+      - patterns:
+          - pattern-either:
+              - pattern: patch($TARGET, ...)
+              - pattern: mock.patch($TARGET, ...)
+              - pattern: unittest.mock.patch($TARGET, ...)
+          - metavariable-regex:
+              metavariable: $TARGET
+              regex: "[\"'](?:psycopg2?|django\\.db|sqlalchemy)(?:\\.|[\"']).*"
+      - pattern: patch.object(psycopg, ...)
+      - pattern: patch.object(psycopg2, ...)
+      - pattern: unittest.mock.patch.object(psycopg, ...)
+      - pattern: unittest.mock.patch.object(psycopg2, ...)
