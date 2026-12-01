@@ -93,7 +93,7 @@ class SkillGateTests(unittest.TestCase):
         try:
             (self.skill / 'escape.md').symlink_to(self.root / 'outside.md')
         except (OSError, NotImplementedError):
-            return
+            self.skipTest('symlinks unsupported')
         self.assertIn('BROKEN_REFERENCE', self.check_skill(self.skill_text(body='[link](escape.md)')))
 
     def test_privacy(self):
