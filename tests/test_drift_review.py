@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sov_qa.drift_review import build_drift_review, check_repo, check_target, main
+from sov_qa.drift_review import build_drift_review, check_repo, check_target, count_repo_lines, main
 
 
 class DriftReviewTests(unittest.TestCase):
@@ -20,13 +20,23 @@ class DriftReviewTests(unittest.TestCase):
             (root / 'test_top.py').write_text('pass', encoding='utf-8')
             for skipped in ['.git', '.venv', '__pycache__', 'node_modules', '.pytest_cache', 'dist', 'build']:
                 (root / skipped).mkdir()
-                (root / skipped / 'ignored.py').write_text('\n' * 20, encoding='utf-8')
+                (root / skipped / 'ignored.py').write_text('pass\n' * 20, encoding='utf-8')
             for count, status in [(8, 'GREEN'), (9, 'WATCH'), (10, 'WATCH'), (11, 'RED')]:
                 with self.subTest(count=count):
-                    (root / 'app.py').write_text('\n' * count, encoding='utf-8')
+                    (root / 'app.py').write_text('pass\n' * count, encoding='utf-8')
                     result = check_repo('demo', root)
                     self.assertEqual((result['src_lines'], result['test_lines'], result['status']), (count, 2, status))
             self.assertEqual(check_repo('demo', root, max_src=20, max_test=1)['status'], 'RED')
+
+    def test_count_repo_lines_excludes_blank_comment_and_regression(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'app.py').write_text('pass\n\n# comment\n   # indented comment\nvalue = 1\n', encoding='utf-8')
+            (root / 'tests').mkdir()
+            (root / 'tests' / 'test_foo.py').write_text('pass\n\n# comment\n', encoding='utf-8')
+            (root / 'tests' / 'test_foo_regression.py').write_text('pass\n' * 20, encoding='utf-8')
+            (root / 'test_bar_regression.py').write_text('pass\n' * 20, encoding='utf-8')
+            self.assertEqual(count_repo_lines(root), (2, 1))
 
     def test_targets(self):
         responses = [{'ok': True, 'git_sha': 'abcdefghijklmnop'},
