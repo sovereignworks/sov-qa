@@ -86,11 +86,23 @@ def _output(raw):
     return (raw or '')[-_TAIL:]
 
 
-def _run(command, tree, timeout_s):
-    # Do not forward caller tokens, credentials, proxy settings, or Python hooks.
+def _run(command, tree, timeout_s, pass_env=()):
+    # Forward runtime settings and test DSNs, but never caller secrets or Python hooks.
     # This reduces exposure; trusted commands still require an external sandbox
     # if filesystem or network access must be constrained.
-    env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL', 'TZ') if key in os.environ}
+    runtime = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'LD_LIBRARY_PATH',
+               'DYLD_LIBRARY_PATH', 'VIRTUAL_ENV', 'SSL_CERT_FILE')
+    blocked = ('TOKEN', 'SECRET', 'PASSWORD', 'CREDENTIAL', 'API_KEY',
+               'APIKEY', 'PRIVATE_KEY', 'PEM')
+    env = {}
+    for key in os.environ:
+        if not (key in runtime or key.endswith(('_TEST_DSN', '_RUNTIME_DSN'))
+                or key in pass_env):
+            continue
+        upper = key.upper()
+        if upper.startswith('PYTHON') or any(part in upper for part in blocked):
+            continue
+        env[key] = os.environ[key]
     env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1',
                HOME=str(tree), TMPDIR=str(tree), TEMP=str(tree), TMP=str(tree))
     try:
@@ -119,6 +131,7 @@ def run_red_green_gate(
     test_files: list[str] | None = None,
     allow_dirty: bool = False,
     timeout_s: int = 120,
+    pass_env: tuple[str, ...] = (),
 ) -> dict:
     """Run trusted commands in copies, with a minimal environment.
 
@@ -167,7 +180,7 @@ def run_red_green_gate(
             for name in selected:
                 _copy_file(head, snapshot, name)
             try:
-                green = _run(test_cmd, head, timeout_s)
+                green = _run(test_cmd, head, timeout_s, pass_env=pass_env)
             except subprocess.TimeoutExpired as exc:
                 return dict(ok=False, stage='head_timeout', **context,
                             head_output=_output(exc.stdout), reason='HEAD tests timed out.')
@@ -178,7 +191,7 @@ def run_red_green_gate(
             for name in selected:
                 _copy_file(snapshot, base, name)
             try:
-                red = _run(test_cmd, base, timeout_s)
+                red = _run(test_cmd, base, timeout_s, pass_env=pass_env)
             except subprocess.TimeoutExpired as exc:
                 return dict(ok=False, stage='base_timeout', **context,
                             base_exit_code=-1, base_timed_out=True, head_exit_code=0,
@@ -201,20 +214,29 @@ def main(argv=None) -> int:
     parser.add_argument('--tests', nargs='+')
     parser.add_argument('--allow-dirty', action='store_true')
     parser.add_argument('--timeout', type=int, default=120)
+    parser.add_argument('--pass-env', action='append', default=[], metavar='NAME')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--test-cmd', nargs=argparse.REMAINDER, required=True,
                         help='Command and arguments; place this option last.')
     args = parser.parse_args(argv)
+    exit_code = None
     try:
         result = run_red_green_gate(args.repo, args.base, args.test_cmd,
                                     test_files=args.tests, allow_dirty=args.allow_dirty,
-                                    timeout_s=args.timeout)
+                                    timeout_s=args.timeout, pass_env=tuple(args.pass_env))
     except (ValueError, RuntimeError) as exc:
         result = dict(ok=False, stage='error', reason=str(exc))
-        print(json.dumps(result, indent=2) if args.json else str(exc))
-        return 2
-    print(json.dumps(result, indent=2) if args.json else result['stage'])
-    return 0 if result['ok'] else 1
+        exit_code = 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result['stage'])
+        if not result['ok']:
+            for key in ('head_output', 'base_output', 'reason'):
+                detail = (result.get(key) or '').strip()
+                if detail:
+                    print(detail)
+    return exit_code if exit_code is not None else (0 if result['ok'] else 1)
 
 
 if __name__ == '__main__':
