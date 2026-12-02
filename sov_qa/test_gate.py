@@ -6,6 +6,8 @@ import operator
 import tokenize
 from pathlib import Path
 
+from ._thread_collect import thread_collected_and_asserted
+
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _UNKNOWN = object()
@@ -286,6 +288,7 @@ def scan_test_file(path: Path) -> list[dict]:
                 isinstance(part, ast.Call)
                 and (resolved(part.func) == 'pytest.skip'
                      or _name(part.func) == 'self.skipTest') for part in body)
+            verifies |= thread_collected_and_asserted(node, tree, parents, resolved, ancestors)
             flags = {target.id for part in body if isinstance(part, ast.Assign)
                      and isinstance(part.value, ast.Constant) and part.value.value is True
                      for target in part.targets if isinstance(target, ast.Name)}

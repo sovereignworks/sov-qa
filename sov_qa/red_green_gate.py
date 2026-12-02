@@ -1,14 +1,20 @@
 import argparse
+import ast
 import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
 
 _TAIL = 12000
+BLOCKED_ENV_PARTS = (
+    'TOKEN', 'SECRET', 'PASSWORD', 'CREDENTIAL', 'API_KEY',
+    'APIKEY', 'PRIVATE_KEY', 'PEM',
+)
 
 
 def _git(repo, *args):
@@ -40,8 +46,7 @@ def _is_test(name):
     return path.suffix == '.py' and (
         'tests' in path.parts or 'test' in path.parts[:-1]
         or (len(path.parts) == 1
-            and (path.name.startswith('test_')
-                 or path.name.endswith('_test.py'))))
+            and (path.name.startswith('test_') or path.name.endswith('_test.py'))))
 
 
 def _safe_file(root, name):
@@ -74,10 +79,142 @@ def _archive(repo, revision, destination):
         raise ValueError('Unsafe clone metadata path.')
     if not destination.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()):
         raise ValueError('Clone cleanup must stay inside the temporary directory.')
-    # destination was created by this call, and metadata is verified above.
+    # The clone was created above; metadata is verified to be inside it.
     shutil.rmtree(metadata)
     for name in _names(_git(repo, 'ls-tree', '-rz', '--name-only', revision)):
         _safe_file(destination, name)
+
+
+def _strip_test_methods(tree):
+    """Return a structural dump excluding only class test methods, without mutation."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+    def encode(value, class_scope=False):
+        if isinstance(value, ast.AST):
+            if (class_scope and isinstance(value, functions)
+                    and value.name.startswith('test_')):
+                return None
+            fields = []
+            for field, child in ast.iter_fields(value):
+                child_scope = class_scope
+                if isinstance(value, (ast.ClassDef, *functions, ast.Lambda)):
+                    child_scope = isinstance(value, ast.ClassDef) and field == 'body'
+                fields.append((field, encode(child, child_scope)))
+            return (type(value).__name__, tuple(fields))
+        if isinstance(value, list):
+            return tuple(encoded for child in value
+                         if (encoded := encode(child, class_scope)) is not None)
+        return value
+
+    return encode(tree)
+
+
+def _changed_test_methods(base_tree, head_tree, selected_test_files):
+    """Include changed tests and every test affected by changed shared code."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+    def methods(path):
+        found = {}
+        if not path.is_file():
+            return found, None
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+
+        def visit(node, prefix=()):
+            for child in ast.iter_child_nodes(node):
+                scope = isinstance(child, (ast.ClassDef, *functions))
+                qualname = (*prefix, child.name) if scope else prefix
+                if isinstance(child, functions) and child.name.startswith('test_'):
+                    found['.'.join(qualname)] = ast.dump(child)
+                visit(child, qualname)
+
+        visit(tree)
+        return found, _strip_test_methods(tree)
+
+    changed = []
+    for name in sorted(set(selected_test_files)):
+        if PurePosixPath(name).suffix != '.py':
+            continue
+        before, before_shared = methods(_safe_file(Path(base_tree), name))
+        after, after_shared = methods(_safe_file(Path(head_tree), name))
+        module_changed = before_shared != after_shared
+        selected = [qualname for qualname, body in after.items()
+                    if module_changed or before.get(qualname) != body]
+        # Preserve inspection for selected files with only non-semantic changes.
+        changed.extend((name, qualname) for qualname in (selected or after))
+    return changed
+
+
+_INSPECT = r'''
+import importlib.util
+import json
+import pathlib
+import sys
+import traceback
+import unittest
+
+methods, new_modules = json.loads(sys.argv[1])
+report = {'passed': [], 'failures': [], 'errors': []}
+modules = {}
+sys.path.insert(0, str(pathlib.Path.cwd()))
+
+def error(label, info):
+    exc = info[1]
+    missing = getattr(exc, 'name', None)
+    allowed = isinstance(exc, (ImportError, ModuleNotFoundError)) and bool(new_modules)
+    allowed = allowed and any(
+        missing == name or repr(name) in str(exc) or ('"' + name + '"') in str(exc)
+        for name in new_modules)
+    report['errors'].append({'test': label, 'is_new_module_import': bool(allowed),
+                             'tail': ''.join(traceback.format_exception(*info))[-12000:]})
+
+for filename, qualname in methods:
+    label = filename + '::' + qualname
+    class Result(unittest.TestResult):
+        def addSuccess(self, test):
+            super().addSuccess(test)
+            if not self.skipped:
+                report['passed'].append(label)
+        def addFailure(self, test, info):
+            super().addFailure(test, info)
+            if not self.skipped:
+                report['failures'].append(label)
+        def addError(self, test, info):
+            super().addError(test, info)
+            error(label, info)
+        def addSkip(self, test, reason):
+            super().addSkip(test, reason)
+            for key in ('passed', 'failures'):
+                report[key][:] = [item for item in report[key] if item != label]
+            report['errors'].append({
+                'test': label, 'is_new_module_import': False,
+                'tail': 'Test was skipped on base (not an assertion failure): ' + str(reason)})
+        def addSubTest(self, test, subtest, info):
+            super().addSubTest(test, subtest, info)
+            if info is not None:
+                if issubclass(info[0], test.failureException):
+                    if not self.skipped:
+                        report['failures'].append(label)
+                else:
+                    error(label, info)
+    start = sum(map(len, report.values()))
+    try:
+        if filename not in modules:
+            name = '.'.join(pathlib.PurePosixPath(filename).with_suffix('').parts)
+            spec = importlib.util.spec_from_file_location(name, filename)
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            modules[filename] = module
+        loader = unittest.TestLoader()
+        suite = loader.loadTestsFromName(qualname, modules[filename])
+        suite.run(Result())
+    except BaseException:
+        error(label, sys.exc_info())
+    if sum(map(len, report.values())) == start:
+        report['errors'].append({'test': label, 'is_new_module_import': False,
+                                'tail': 'Test did not produce an assertion failure (skipped or not executed).'})
+print(json.dumps(report))
+'''
 
 
 def _output(raw):
@@ -86,21 +223,25 @@ def _output(raw):
     return (raw or '')[-_TAIL:]
 
 
+def _validate_pass_env(pass_env):
+    for name in pass_env:
+        if (not isinstance(name, str) or not name or not name.isidentifier()
+                or name.upper().startswith('PYTHON')
+                or any(part in name.upper() for part in BLOCKED_ENV_PARTS)):
+            raise ValueError(f'Refused --pass-env variable name: {name!r}')
+
+
 def _run(command, tree, timeout_s, pass_env=()):
-    # Forward runtime settings and test DSNs, but never caller secrets or Python hooks.
-    # This reduces exposure; trusted commands still require an external sandbox
-    # if filesystem or network access must be constrained.
+    # Trusted commands require external filesystem and network isolation.
     runtime = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'LD_LIBRARY_PATH',
                'DYLD_LIBRARY_PATH', 'VIRTUAL_ENV', 'SSL_CERT_FILE')
-    blocked = ('TOKEN', 'SECRET', 'PASSWORD', 'CREDENTIAL', 'API_KEY',
-               'APIKEY', 'PRIVATE_KEY', 'PEM')
     env = {}
     for key in os.environ:
         if not (key in runtime or key.endswith(('_TEST_DSN', '_RUNTIME_DSN'))
                 or key in pass_env):
             continue
         upper = key.upper()
-        if upper.startswith('PYTHON') or any(part in upper for part in blocked):
+        if upper.startswith('PYTHON') or any(part in upper for part in BLOCKED_ENV_PARTS):
             continue
         env[key] = os.environ[key]
     env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1',
@@ -133,12 +274,8 @@ def run_red_green_gate(
     timeout_s: int = 120,
     pass_env: tuple[str, ...] = (),
 ) -> dict:
-    """Run trusted commands in copies, with a minimal environment.
-
-    Finding: this is not an OS sandbox. Host filesystem and network isolation
-    must be supplied externally for untrusted tests. A new session permits
-    timeout cleanup of descendants that remain in the test process group.
-    """
+    """Run trusted commands in copies; this is not an OS sandbox."""
+    _validate_pass_env(pass_env)
     repo = Path(repo_root).resolve()
     if not test_cmd or not all(isinstance(arg, str) and arg for arg in test_cmd):
         raise ValueError('test_cmd must be a nonempty argument list.')
@@ -153,7 +290,9 @@ def run_red_green_gate(
         raise ValueError('Repository has uncommitted changes; pass allow_dirty=True to run.')
     revision = _git(repo, 'rev-parse', '--verify', base_ref + '^{commit}').decode('ascii').strip()
     changed = _names(_git(repo, 'diff', '--name-only', '-z', revision, '--'))
-    untracked = _names(_git(repo, 'ls-files', '-z', '--others', '--exclude-standard')) if allow_dirty else []
+    untracked = (
+        _names(_git(repo, 'ls-files', '-z', '--others', '--exclude-standard'))
+        if allow_dirty else [])
     changed.extend(name for name in untracked if _is_test(name))
     selected = sorted(set(test_files if test_files is not None else filter(_is_test, changed)))
     context = dict(base_ref=base_ref, test_files=selected)
@@ -188,6 +327,16 @@ def run_red_green_gate(
                 return dict(ok=False, stage='head_green_failed', **context,
                             head_exit_code=green.returncode, head_output=_output(green.stdout))
             _archive(repo, revision, base)
+            changed_methods = _changed_test_methods(base, head, selected)
+            new_modules = []
+            for path in head.rglob('*.py'):
+                name = path.relative_to(head).as_posix()
+                if not _is_test(name) and not _safe_file(base, name).exists():
+                    parts = list(PurePosixPath(name).with_suffix('').parts)
+                    if parts[-1] == '__init__':
+                        parts.pop()
+                    if parts:
+                        new_modules.append('.'.join(parts))
             for name in selected:
                 _copy_file(snapshot, base, name)
             try:
@@ -201,8 +350,52 @@ def run_red_green_gate(
                 return dict(ok=False, stage='base_not_red', **context,
                             base_exit_code=0, head_exit_code=0, base_output=_output(red.stdout),
                             reason='Tests passed on unfixed base_ref source; PR does not prove red-then-green.')
-            return dict(ok=True, stage='red_then_green_verified', **context,
-                        base_exit_code=red.returncode, head_exit_code=0, base_output=_output(red.stdout))
+            details = dict(context, base_exit_code=red.returncode, head_exit_code=0,
+                           base_output=_output(red.stdout))
+            if changed_methods:
+                try:
+                    # Use Python even when the configured command is a wrapper.
+                    inspection = _run(
+                        [sys.executable, '-c', _INSPECT,
+                         json.dumps([changed_methods, new_modules])],
+                        base, timeout_s, pass_env=pass_env)
+                    raw = inspection.stdout
+                    if isinstance(raw, bytes):
+                        raw = raw.decode('utf-8', errors='replace')
+                    result = json.loads(raw.strip().splitlines()[-1])
+                    if inspection.returncode or not isinstance(result, dict):
+                        raise ValueError('Inspection did not complete successfully.')
+                    passed, failures, errors = (result[key] for key in ('passed', 'failures', 'errors'))
+                    labels = {f'{path}::{name}' for path, name in changed_methods}
+                    if not all(isinstance(value, list) for value in (passed, failures, errors)):
+                        raise ValueError('Invalid inspection result.')
+                    if (not all(isinstance(item, str) for item in passed + failures)
+                            or not all(isinstance(item, dict)
+                                       and isinstance(item.get('test'), str)
+                                       and isinstance(item.get('is_new_module_import'), bool)
+                                       and isinstance(item.get('tail'), str)
+                                       for item in errors)):
+                        raise ValueError('Invalid inspection entries.')
+                    accounted = set(passed + failures) | {item['test'] for item in errors}
+                    if accounted != labels:
+                        raise ValueError('Inspection did not account for every changed test.')
+                except (subprocess.TimeoutExpired, RuntimeError, ValueError,
+                        IndexError, KeyError, TypeError) as exc:
+                    return dict(ok=False, stage='base_setup_error_not_assertion', **details,
+                                errored_on_base=[dict(test='<inspection>', is_new_module_import=False,
+                                                     tail=str(exc))],
+                                reason='One or more new/changed tests errored in setup rather than failing on a security assertion.')
+                rejected = [item for item in errors if not item.get('is_new_module_import', False)]
+                if rejected:
+                    return dict(ok=False, stage='base_setup_error_not_assertion', **details,
+                                errored_on_base=rejected, passed_on_base=passed,
+                                reason='One or more new/changed tests errored or were skipped rather than failing on a security assertion.')
+                if passed:
+                    return dict(ok=False, stage='base_test_not_red', **details,
+                                passed_on_base=passed,
+                                reason='One or more new/changed tests passed on unfixed base_ref.')
+                details['verified_red_tests'] = sorted(labels)
+            return dict(ok=True, stage='red_then_green_verified', **details)
     except OSError as exc:
         raise RuntimeError(f'Cannot construct isolated test trees: {exc}') from exc
 
@@ -232,7 +425,17 @@ def main(argv=None) -> int:
     else:
         print(result['stage'])
         if not result['ok']:
-            for key in ('head_output', 'base_output', 'reason'):
+            reason = (result.get('reason') or '').strip()
+            if reason:
+                print(reason)
+            if result.get('passed_on_base'):
+                print('passed_on_base: ' + ', '.join(result['passed_on_base']))
+            for item in result.get('errored_on_base') or []:
+                print(item['test'])
+                tail = (item.get('tail') or '').strip()
+                if tail:
+                    print(tail)
+            for key in ('head_output', 'base_output'):
                 detail = (result.get(key) or '').strip()
                 if detail:
                     print(detail)
