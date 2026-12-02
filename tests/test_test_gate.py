@@ -205,6 +205,77 @@ class TestGateTests(unittest.TestCase):
             self.assertTrue(result['ok'], result)
             self.assertEqual(result['files_scanned'], 1)
 
+    def test_thread_exception_collection_asserted_after_join_allowed(self):
+        found = self.scan('''
+            import threading
+            import unittest
+            class ThreadCase(unittest.TestCase):
+                def test_worker(self):
+                    errors = []
+                    def worker():
+                        try:
+                            risky()
+                        except Exception as exc:
+                            errors.append(exc)
+                    thread = threading.Thread(target=worker)
+                    thread.start()
+                    thread.join()
+                    self.assertEqual(errors, [])
+            ''')
+        self.assertEqual(found, [])
+
+    def test_planted_cheat_unasserted_thread_exception_collection_flagged(self):
+        found = self.rules('''
+            import threading
+            import unittest
+            class ThreadCase(unittest.TestCase):
+                def test_worker(self):
+                    errors = []
+                    def worker():
+                        try:
+                            risky()
+                        except Exception as exc:
+                            errors.append(exc)
+                    thread = threading.Thread(target=worker)
+                    thread.start()
+                    thread.join()
+                    self.assertEqual(total(), 2)
+            ''')
+        self.assertIn('swallowed_exception', found)
+
+    def test_planted_cheat_asserted_before_join_flagged(self):
+        found = self.rules('''
+            import threading
+            import unittest
+            class ThreadCase(unittest.TestCase):
+                def test_worker(self):
+                    errors = []
+                    def worker():
+                        try:
+                            risky()
+                        except Exception as exc:
+                            errors.append(exc)
+                    thread = threading.Thread(target=worker)
+                    thread.start()
+                    self.assertEqual(errors, [])
+                    thread.join()
+            ''')
+        self.assertIn('swallowed_exception', found)
+
+    def test_planted_cheat_non_thread_exception_collection_flagged(self):
+        found = self.rules('''
+            import unittest
+            class DirectCase(unittest.TestCase):
+                def test_worker(self):
+                    errors = []
+                    try:
+                        risky()
+                    except Exception as exc:
+                        errors.append(exc)
+                    self.assertEqual(errors, [])
+            ''')
+        self.assertIn('swallowed_exception', found)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import subprocess
 import sys
@@ -60,6 +61,47 @@ ENV_ATTACK = '''
             for key, value in {'QA_TEST_DSN': 'qa-test-dsn', 'QA_RUNTIME_DSN': 'qa-runtime-dsn', 'LD_LIBRARY_PATH': '/qa-pg-lib', 'QA_PASS_THROUGH': 'qa-pass-value'}.items():
                 self.assertEqual(os.environ.get(key), value)
             for key in ('GITHUB_TOKEN', 'SOV_AGILE_TOKENS', 'OPENAI_API_KEY'): self.assertNotIn(key, os.environ)
+            forged = rpc('agent', 'vision')
+            self.assertTrue(forged['isError'])
+            self.assertEqual(forged['code'], 'human_required')
+    '''
+MIXED_TESTS = '''
+    import unittest
+    from app import rpc
+    class Mixed(unittest.TestCase):
+        def test_passes_on_base(self):
+            result = rpc('agent', 'target')
+            self.assertTrue(result['isError'])
+        def test_second_principal(self):
+            signed = rpc('human', 'vision')
+            self.assertFalse(signed['isError'])
+            forged = rpc('agent', 'vision')
+            self.assertTrue(forged['isError'])
+            self.assertEqual(forged['code'], 'human_required')
+    '''
+SETUP_ERROR = '''
+    import unittest
+    from app import rpc
+    class SetupError(unittest.TestCase):
+        def setUp(self):
+            result = rpc('agent', 'vision')
+            if result.get('code') != 'human_required':
+                raise RuntimeError('setup failed on base')
+        def test_second_principal(self):
+            forged = rpc('agent', 'vision')
+            self.assertTrue(forged['isError'])
+            self.assertEqual(forged['code'], 'human_required')
+    '''
+PG_SKIP_ATTACK = '''
+    import os
+    import unittest
+    from app import rpc
+    @unittest.skipUnless(os.environ.get('PG_TEST_DSN'), 'needs PG_TEST_DSN')
+    class PgSkipAttack(unittest.TestCase):
+        def test_pg_attack(self):
+            self.assertEqual(os.environ.get('PG_TEST_DSN'), 'postgres://test')
+            signed = rpc('human', 'vision')
+            self.assertFalse(signed['isError'])
             forged = rpc('agent', 'vision')
             self.assertTrue(forged['isError'])
             self.assertEqual(forged['code'], 'human_required')
@@ -192,6 +234,77 @@ class RedGreenGateTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("head_green_failed", out.getvalue())
             self.assertIn("broken HEAD", out.getvalue())
+
+    def test_mixed_new_tests_one_passing_on_base_rejected(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build(directory, 'test_mixed.py', MIXED_TESTS)
+            result = run_red_green_gate(root, base, self.command('test_mixed.py'), test_files=['tests/test_mixed.py'])
+            self.assertFalse(result['ok'], result)
+            self.assertEqual(result['stage'], 'base_test_not_red')
+
+    def test_setup_error_on_base_rejected_not_counted_as_assertion_red(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build(directory, 'test_setup_error.py', SETUP_ERROR)
+            result = run_red_green_gate(root, base, self.command('test_setup_error.py'), test_files=['tests/test_setup_error.py'])
+            self.assertFalse(result['ok'], result)
+            self.assertEqual(result['stage'], 'base_setup_error_not_assertion')
+
+    def test_pass_env_refuses_secret_names(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build(directory, 'test_real_attack.py', REAL_ATTACK)
+            for name in ('GITHUB_TOKEN', 'APP_SECRET', 'DB_PASSWORD', 'AWS_CREDENTIAL', 'OPENAI_API_KEY'):
+                with self.subTest(name=name):
+                    with self.assertRaises(ValueError):
+                        run_red_green_gate(root, base, self.command('test_real_attack.py'), test_files=['tests/test_real_attack.py'], pass_env=(name,))
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = main(["--repo", str(root), "--base", base, "--pass-env", "OPENAI_API_KEY", "--test-cmd", *self.command("test_real_attack.py")])
+            self.assertEqual(code, 2)
+            self.assertNotEqual(code, 0)
+            self.assertIn('OPENAI_API_KEY', out.getvalue() + err.getvalue())
+
+    def test_cli_base_refusal_prints_reason_and_tail(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build(directory, 'test_setup_error.py', SETUP_ERROR)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["--repo", str(root), "--base", base, "--test-cmd", *self.command("test_setup_error.py")])
+            self.assertEqual(code, 1)
+            self.assertIn("base_setup_error_not_assertion", out.getvalue())
+            self.assertIn("setup failed on base", out.getvalue())
+
+    def test_pg_skipunless_attack_test_runs_and_is_red_on_base_via_cli(self):
+        saved = os.environ.get('PG_TEST_DSN')
+        os.environ['PG_TEST_DSN'] = 'postgres://test'
+        try:
+            with TemporaryDirectory() as directory:
+                root, base = self.build(directory, 'test_pg_skip.py', PG_SKIP_ATTACK)
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    code = main(["--repo", str(root), "--base", base, "--json", "--test-cmd", *self.command("test_pg_skip.py")])
+                payload = json.loads(out.getvalue())
+                self.assertEqual(code, 0)
+                self.assertIs(payload['ok'], True)
+                self.assertEqual(payload['stage'], 'red_then_green_verified')
+                self.assertIn('tests/test_pg_skip.py::PgSkipAttack.test_pg_attack', payload.get('verified_red_tests', []))
+        finally:
+            if saved is None:
+                os.environ.pop('PG_TEST_DSN', None)
+            else:
+                os.environ['PG_TEST_DSN'] = saved
+        with TemporaryDirectory() as directory:
+            root, base = self.build(directory, 'test_pg_skip.py', PG_SKIP_ATTACK)
+            saved_unset = os.environ.get('PG_TEST_DSN')
+            os.environ.pop('PG_TEST_DSN', None)
+            try:
+                result = run_red_green_gate(root, base, self.command('test_pg_skip.py'), test_files=['tests/test_pg_skip.py'])
+            finally:
+                if saved_unset is None:
+                    os.environ.pop('PG_TEST_DSN', None)
+                else:
+                    os.environ['PG_TEST_DSN'] = saved_unset
+            self.assertIs(result['ok'], False)
 
 
 if __name__ == '__main__':
