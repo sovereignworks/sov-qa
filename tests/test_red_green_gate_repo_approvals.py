@@ -109,7 +109,7 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         self.assertEqual(self._main(root, base), 2)
 
     def test_repo_approval_file_symlink_rejected(self):
-        root, base = self._changed_repo()
+        root, _base = self._changed_repo()
         external = root.parent / "external-approvals.txt"
         external.write_text(
             "tests/test_app.py::TestApp.test_value\n", encoding="utf-8"
@@ -118,8 +118,10 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         approval.parent.mkdir(parents=True, exist_ok=True)
         approval.symlink_to(external)
         self.assertTrue(approval.is_symlink())
+        self._git(root, "add", ".")
+        self._git(root, "commit", "-qm", "head approval symlink")
         with self.assertRaises(ValueError) as caught:
-            run_red_green_gate(root, base, _cmd())
+            run_red_green_gate(root, "HEAD~2", _cmd())
         self.assertIn("invalid_approval_file", str(caught.exception))
 
     def test_unapproved_change_still_fails_when_other_test_approved_in_repo_file(self):
@@ -130,6 +132,55 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["stage"], "existing_test_behaviour_changed")
         self.assertEqual(result["base_ref"], base)
+
+    def test_old_approval_entry_on_base_does_not_exempt_future_pr(self):
+        base = {
+            "app.py": "def value():\n    return 400\n",
+            "tests/__init__.py": "",
+            "tests/test_app.py": (
+                "import unittest\n"
+                "from app import value\n\n\n"
+                "class TestApp(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                "        self.assertEqual(value(), 400)\n"
+                "    def test_other(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+            ),
+            ".sov-qa/approved-behaviour-changes": (
+                "tests/test_app.py::TestApp.test_value\n"
+            ),
+        }
+        head = {
+            "app.py": "def value():\n    return 200\n",
+            "tests/test_app.py": (
+                "import unittest\n"
+                "from app import value\n\n\n"
+                "class TestApp(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                "        self.assertEqual(value(), 200)\n"
+                "    def test_other(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+            ),
+            "tests/test_new_value.py": (
+                "import unittest\n"
+                "from app import value\n\n\n"
+                "class NewValueTests(unittest.TestCase):\n"
+                "    def test_value_is_200(self):\n"
+                "        self.assertEqual(value(), 200)\n"
+            ),
+        }
+        root, base_ref = self._repo(base, head)
+        result = run_red_green_gate(root, base_ref, _cmd())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["stage"], "existing_test_behaviour_changed")
+        self.assertIn(
+            "tests/test_app.py::TestApp.test_value",
+            [entry["test"] for entry in result["changed_behaviour_tests"]],
+        )
+        self.assertNotIn(
+            "tests/test_app.py::TestApp.test_value",
+            result["approved_behaviour_changes"],
+        )
 
 
 if __name__ == "__main__":
