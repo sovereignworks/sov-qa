@@ -96,6 +96,35 @@ def _emptiness_assertion(stmt, container):
     return False
 
 
+def _stopped_thread(stmt):
+    value = None
+    if (isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.UnaryOp)
+            and isinstance(stmt.test.op, ast.Not)):
+        value = stmt.test.operand
+    else:
+        call = _call_statement(stmt)
+        if (call is not None and _name(call.func) == 'self.assertFalse'
+                and len(call.args) == 1 and not call.keywords):
+            value = call.args[0]
+    if (isinstance(value, ast.Call) and not value.args and not value.keywords
+            and isinstance(value.func, ast.Attribute) and value.func.attr == 'is_alive'
+            and isinstance(value.func.value, ast.Name)):
+        return value.func.value.id
+    return None
+
+
+def _join_kind(call):
+    if not call.args and not call.keywords:
+        return 'unlimited'
+    if (len(call.args) == 1 and not isinstance(call.args[0], ast.Starred)
+            and not call.keywords):
+        return 'timed'
+    if (not call.args and len(call.keywords) == 1
+            and call.keywords[0].arg == 'timeout'):
+        return 'timed'
+    return None
+
+
 def _scope_nodes(node):
     if isinstance(node, (*_FUNCTIONS, ast.ClassDef, ast.Lambda)):
         return
@@ -105,7 +134,7 @@ def _scope_nodes(node):
 
 
 def thread_collected_and_asserted(handler, tree, parents, resolved, ancestors):
-    """Recognize a joined thread whose collected exceptions are asserted empty."""
+    """Recognize joined threads whose collected exceptions are asserted empty."""
     if handler.type is not None:
         types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
         if not any(isinstance(part, (ast.Name, ast.Attribute)) and resolved(part) in (
@@ -185,13 +214,16 @@ def thread_collected_and_asserted(handler, tree, parents, resolved, ancestors):
     containers = {call.func.value.id for call in collections}
     if not containers:
         return False
-    # Only a direct constructor followed by direct start/join calls qualifies.
+    # Only direct constructors followed by direct start/join calls qualify.
     thread_names, started, joined = set(), set(), set()
     worker_references, thread_references = set(), set()
-    thread_constructor = None
+    thread_constructors, pending_timed = set(), set()
+    completions = set()
     completion = None
     worker_index = scope.body.index(worker)
     for index, stmt in enumerate(scope.body):
+        if any(isinstance(item, (ast.Return, ast.Raise)) for item in _scope_nodes(stmt)):
+            break
         if index <= worker_index:
             continue
         if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
@@ -200,9 +232,7 @@ def thread_collected_and_asserted(handler, tree, parents, resolved, ancestors):
             if (isinstance(value, ast.Call)
                     and _name(value.func) in ('threading.Thread', 'Thread')
                     and resolved(value.func) in ('threading.Thread', 'Thread')):
-                if thread_constructor is not None:
-                    return False
-                thread_constructor = value
+                thread_constructors.add(value)
                 if (value.args
                         or len(worker.args.posonlyargs) + len(worker.args.args)
                         > len(worker.args.defaults)
@@ -231,20 +261,28 @@ def thread_collected_and_asserted(handler, tree, parents, resolved, ancestors):
                 worker_references.update(kw.value for kw in value.keywords if kw.arg == 'target')
                 thread_names.add(targets[0].id)
                 thread_references.add(targets[0])
+        stopped = _stopped_thread(stmt)
+        if stopped in pending_timed:
+            pending_timed.remove(stopped)
         call = _call_statement(stmt)
-        if (call is None or not isinstance(call.func, ast.Attribute)
-                or not isinstance(call.func.value, ast.Name)
-                or call.func.value.id not in thread_names):
-            continue
-        name = call.func.value.id
-        if call.func.attr == 'start' and not call.args and not call.keywords:
-            if name in started:
-                return False
-            started.add(name)
-        elif (call.func.attr == 'join' and not call.args
-              and not call.keywords and name in started):
-            joined.add(name)
-            completion = index
+        if (call is not None and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id in thread_names):
+            name = call.func.value.id
+            if call.func.attr == 'start' and not call.args and not call.keywords:
+                if name in started:
+                    return False
+                started.add(name)
+            elif call.func.attr == 'join':
+                kind = _join_kind(call)
+                if kind is None or name not in started:
+                    return False
+                joined.add(name)
+                completion = index
+                if kind == 'timed':
+                    pending_timed.add(name)
+        if thread_names and thread_names == started == joined and not pending_timed:
+            completions.add(index)
     if not thread_names or not thread_names == started == joined or completion is None:
         return False
     protected = thread_names | containers | _THREAD_NAMES | {worker.name}
@@ -263,7 +301,7 @@ def thread_collected_and_asserted(handler, tree, parents, resolved, ancestors):
         if (isinstance(item, ast.Call)
                 and (_name(item.func) in ('Thread', 'threading.Thread')
                      or resolved(item.func) == 'threading.Thread')
-                and item is not thread_constructor):
+                and item not in thread_constructors):
             return False
         if isinstance(item, (ast.Attribute, ast.Subscript)):
             if isinstance(item.ctx, (ast.Store, ast.Del)):
@@ -289,7 +327,8 @@ def thread_collected_and_asserted(handler, tree, parents, resolved, ancestors):
             # A return or raise in the test can bypass its verification.
             if any(isinstance(item, (ast.Return, ast.Raise)) for item in _scope_nodes(stmt)):
                 break
-            if index > completion and _emptiness_assertion(stmt, container):
+            if (index > completion and index in completions
+                    and _emptiness_assertion(stmt, container)):
                 asserted = True
                 operands = [stmt.test] if isinstance(stmt, ast.Assert) else stmt.value.args
                 allowed.update(item for operand in operands for item in ast.walk(operand)

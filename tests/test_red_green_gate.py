@@ -106,6 +106,62 @@ PG_SKIP_ATTACK = '''
             self.assertTrue(forged['isError'])
             self.assertEqual(forged['code'], 'human_required')
     '''
+EXISTING_BASE = '''
+    import unittest
+    class _Fixture:
+        def __init__(self, value, label=None, mode=None):
+            self.value = value
+            self.label = label
+            self.mode = mode
+    class Existing(unittest.TestCase):
+        def test_existing_edited(self):
+            fixture = _Fixture(1)
+            self.assertEqual(fixture.value, 1)
+            self.assertIsNone(fixture.label)
+        def test_existing_unchanged(self):
+            self.assertEqual(1 + 1, 2)
+    '''
+EXISTING_HEAD = '''
+    import errno
+    import unittest
+    class _Fixture:
+        def __init__(self, value, label=None, mode=None):
+            self.value = value
+            self.label = label
+            self.mode = mode
+    class Existing(unittest.TestCase):
+        def test_existing_edited(self):
+            fixture = _Fixture(1, mode='strict')
+            self.assertEqual(fixture.value, 1)
+            self.assertIsNone(fixture.label)
+        def test_existing_unchanged(self):
+            self.assertEqual(1 + 1, 2)
+    '''
+EXISTING_DROPPED = '''
+    import unittest
+    class _Fixture:
+        def __init__(self, value, label=None, mode=None):
+            self.value = value
+            self.label = label
+            self.mode = mode
+    class Existing(unittest.TestCase):
+        def test_existing_edited(self):
+            fixture = _Fixture(1, mode='strict')
+            self.assertEqual(fixture.value, 1)
+        def test_existing_unchanged(self):
+            self.assertEqual(1 + 1, 2)
+    '''
+EXISTING_DELETED = '''
+    import unittest
+    class _Fixture:
+        def __init__(self, value, label=None, mode=None):
+            self.value = value
+            self.label = label
+            self.mode = mode
+    class Existing(unittest.TestCase):
+        def test_existing_unchanged(self):
+            self.assertEqual(1 + 1, 2)
+    '''
 
 
 class RedGreenGateTests(unittest.TestCase):
@@ -132,8 +188,28 @@ class RedGreenGateTests(unittest.TestCase):
         self.git(root, 'commit', '-qm', 'head')
         return root, base
 
+    def build_existing(self, directory, existing_head):
+        root = Path(directory)
+        (root / 'tests').mkdir()
+        (root / '.gitignore').write_text('__pycache__/\n*.pyc\n', encoding='utf-8')
+        (root / 'app.py').write_text(textwrap.dedent(BASE_APP), encoding='utf-8')
+        (root / 'tests' / 'test_existing.py').write_text(textwrap.dedent(EXISTING_BASE), encoding='utf-8')
+        self.git(root, 'init', '-q')
+        self.git(root, 'add', '.')
+        self.git(root, 'commit', '-qm', 'base')
+        base = self.git_out(root, 'rev-parse', 'HEAD')
+        (root / 'app.py').write_text(textwrap.dedent(FIXED_APP), encoding='utf-8')
+        (root / 'tests' / 'test_existing.py').write_text(textwrap.dedent(existing_head), encoding='utf-8')
+        (root / 'tests' / 'test_new_attack.py').write_text(textwrap.dedent(REAL_ATTACK), encoding='utf-8')
+        self.git(root, 'add', '.')
+        self.git(root, 'commit', '-qm', 'head')
+        return root, base
+
     def command(self, test_name):
         return [sys.executable, '-W', 'error', '-m', 'unittest', 'discover', '-s', 'tests', '-p', test_name]
+
+    def all_tests_command(self):
+        return [sys.executable, '-W', 'error', '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'test_*.py']
 
     def snapshot(self, root):
         return {path.relative_to(root): path.read_bytes() for path in root.rglob('*') if path.is_file() and '.git' not in path.relative_to(root).parts}  # test_gate: allow-source-read
@@ -305,6 +381,66 @@ class RedGreenGateTests(unittest.TestCase):
                 else:
                     os.environ['PG_TEST_DSN'] = saved_unset
             self.assertIs(result['ok'], False)
+
+    def test_agent6_shape_new_attack_plus_existing_import_and_fixture_kwarg_passes(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build_existing(directory, EXISTING_HEAD)
+            files = ['tests/test_existing.py', 'tests/test_new_attack.py']
+            result = run_red_green_gate(root, base, self.all_tests_command(), test_files=files)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['stage'], 'red_then_green_verified')
+            self.assertIn('tests/test_new_attack.py::Approval.test_second_principal', result.get('verified_red_tests', []))
+            self.assertIn('tests/test_existing.py::Existing.test_existing_edited', result.get('changed_existing_tests', []))
+            self.assertNotIn('tests/test_existing.py::Existing.test_existing_unchanged', result.get('changed_existing_tests', []))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["--repo", str(root), "--base", base, "--tests", *files, "--test-cmd", *self.all_tests_command()])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertIn('changed_existing_tests', out.getvalue())
+            self.assertIn('tests/test_existing.py::Existing.test_existing_edited', out.getvalue())
+
+    def test_changed_existing_test_removing_assertion_fails_gate(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build_existing(directory, EXISTING_DROPPED)
+            files = ['tests/test_existing.py', 'tests/test_new_attack.py']
+            result = run_red_green_gate(root, base, self.all_tests_command(), test_files=files)
+            self.assertIs(result['ok'], False, result)
+            self.assertEqual(result['stage'], 'existing_test_assertion_removed')
+            self.assertTrue(result.get('weakened_tests'), result)
+            self.assertIn('tests/test_existing.py::Existing.test_existing_edited', [item['test'] for item in result['weakened_tests']])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(["--repo", str(root), "--base", base, "--tests", *files, "--test-cmd", *self.all_tests_command()])
+            self.assertEqual(code, 1)
+            self.assertIn('existing_test_assertion_removed', out.getvalue())
+            self.assertIn('weakened_tests', out.getvalue())
+            self.assertIn('tests/test_existing.py::Existing.test_existing_edited', out.getvalue())
+
+    def test_deleted_existing_test_method_fails_gate(self):
+        with TemporaryDirectory() as directory:
+            root, base = self.build_existing(directory, EXISTING_DELETED)
+            files = ['tests/test_existing.py', 'tests/test_new_attack.py']
+            result = run_red_green_gate(root, base, self.all_tests_command(), test_files=files)
+            self.assertIs(result['ok'], False, result)
+            self.assertEqual(result['stage'], 'existing_test_assertion_removed')
+            self.assertTrue(result.get('weakened_tests'), result)
+            self.assertIn('tests/test_existing.py::Existing.test_existing_edited', [item['test'] for item in result['weakened_tests']])
+
+    def test_existing_test_neutralization_bypasses_rejected(self):
+        aliased = EXISTING_BASE.replace("    import unittest\n", "    from unittest import skip as _x\n    import unittest\n").replace("        def test_existing_edited(self):", "        @_x('y')\n        def test_existing_edited(self):", 1)
+        setup_skip = EXISTING_BASE.replace("    class Existing(unittest.TestCase):\n", "    class Existing(unittest.TestCase):\n        def setUp(self):\n            self.skipTest('y')\n", 1)
+        early = EXISTING_BASE.replace("        def test_existing_edited(self):\n            fixture = _Fixture(1)\n", "        def test_existing_edited(self):\n            if not False: return\n            fixture = _Fixture(1)\n", 1)
+        nested = EXISTING_BASE.replace("            fixture = _Fixture(1)\n            self.assertEqual(fixture.value, 1)\n            self.assertIsNone(fixture.label)\n", "            fixture = _Fixture(1)\n            def _dead():\n                self.assertEqual(fixture.value, 1)\n                self.assertIsNone(fixture.label)\n", 1)
+        cases = (('aliased_skip_decorator', aliased), ('setup_skip', setup_skip), ('constant_early_return', early), ('nested_dead_function', nested))
+        for name, head in cases:
+            with self.subTest(bypass=name):
+                self.assertNotEqual(head, EXISTING_BASE)
+                with TemporaryDirectory() as directory:
+                    root, base = self.build_existing(directory, head)
+                    files = ['tests/test_existing.py', 'tests/test_new_attack.py']
+                    result = run_red_green_gate(root, base, self.all_tests_command(), test_files=files)
+                    self.assertFalse(result['ok'], result)
+                    self.assertEqual(result['stage'], 'existing_test_assertion_removed')
 
 
 if __name__ == '__main__':
