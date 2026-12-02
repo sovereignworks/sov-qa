@@ -66,7 +66,7 @@ def check_auto_merge_eligible(repo: str, changed_files, *,
                        '\\' in path or bool(re.match(r'^[A-Za-z]:', path)) or
                        any(ord(c) < 32 for c in path))
             parts = [p for p in path.split('/') if p not in ('', '.')]
-            invalid = invalid or not parts or parts[0] in ('.github', 'sov_qa', 'rules')
+            invalid = invalid or not parts or parts[0] in ('.github', '.sov-qa', 'sov_qa', 'rules')
             invalid = invalid or (bool(parts) and parts[-1] == 'CODEOWNERS')
         if invalid:
             reasons.append('excluded_path:' + str(path))
@@ -226,7 +226,9 @@ def enable_pr_auto_merge(repo, pr_node_id, head_sha, changed_files, *,
                  graphql_fn, dry_run, graphql=True)
 
 
-def build_ci_required_ruleset_patch(repo, existing_ruleset, *, status_integration_id=None) -> dict:
+def build_ci_required_ruleset_patch(repo, existing_ruleset, *, status_integration_id: int) -> dict:
+    if type(status_integration_id) is not int or status_integration_id <= 0:
+        raise ValueError('status_integration_id_required')
     _validate_repo(repo)
     if repo.split('/')[1].lower() == 'sov-qa':
         raise PermissionError('auto_merge_excluded: excluded_repo_sov_qa')
@@ -250,15 +252,12 @@ def build_ci_required_ruleset_patch(repo, existing_ruleset, *, status_integratio
                     if found:
                         continue
                     found = True
-                    check.pop('integration_id', None)
-                    if status_integration_id is not None:
-                        check['integration_id'] = status_integration_id
+                    check['integration_id'] = status_integration_id
                 kept.append(check)
             checks[:] = kept
         if not found:
             check = {'context': context}
-            if status_integration_id is not None:
-                check['integration_id'] = status_integration_id
+            check['integration_id'] = status_integration_id
             status_rules[0]['parameters']['required_status_checks'].append(check)
     return patch
 
@@ -277,7 +276,7 @@ def main(argv=None) -> int:
         p.add_argument('--repo', required=True)
         if command == 'ruleset-patch':
             p.add_argument('--existing-ruleset', required=True, help='Existing ruleset as JSON')
-            p.add_argument('--status-integration-id', type=int)
+            p.add_argument('--status-integration-id', required=True, type=int)
             continue
         p.add_argument('--changed-file', dest='changed_files', action='append', default=[])
         p.add_argument('--ruleset-or-permission-change', action='store_true')

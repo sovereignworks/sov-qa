@@ -57,7 +57,7 @@ class EligibilityTests(unittest.TestCase):
         self.assertEqual(result['reasons'], [])
 
     def test_excluded_repos_paths_and_traversal(self):
-        cases = [('octo/sov-qa', GOOD_FILES), ('octo/SOV-QA', GOOD_FILES), (REPO, ['.github/workflows/ci.yml']), (REPO, ['.github']), (REPO, ['./.github/workflows/ci.yml']), (REPO, ['sov_qa/auto_merge_gate.py']), (REPO, ['sov_qa']), (REPO, ['rules/security.yml']), (REPO, ['rules']), (REPO, ['CODEOWNERS']), (REPO, ['docs/CODEOWNERS']), (REPO, ['../secret.py']), (REPO, ['src/../.github/x']), (REPO, ['/etc/passwd']), (REPO, ['src\\evil.py']), (REPO, ['C:/evil.py']), (REPO, ['C:\\evil.py']), (REPO, ['']), (REPO, ['.']), (REPO, [None]), (REPO, [123])]
+        cases = [('octo/sov-qa', GOOD_FILES), ('octo/SOV-QA', GOOD_FILES), (REPO, ['.github/workflows/ci.yml']), (REPO, ['.github']), (REPO, ['./.github/workflows/ci.yml']), (REPO, ['.sov-qa/approved-behaviour-changes']), (REPO, ['sov_qa/auto_merge_gate.py']), (REPO, ['sov_qa']), (REPO, ['rules/security.yml']), (REPO, ['rules']), (REPO, ['CODEOWNERS']), (REPO, ['docs/CODEOWNERS']), (REPO, ['../secret.py']), (REPO, ['src/../.github/x']), (REPO, ['/etc/passwd']), (REPO, ['src\\evil.py']), (REPO, ['C:/evil.py']), (REPO, ['C:\\evil.py']), (REPO, ['']), (REPO, ['.']), (REPO, [None]), (REPO, [123])]
         for repo, files in cases:
             with self.subTest(repo=repo, files=files):
                 result = g.check_auto_merge_eligible(repo, files)
@@ -107,7 +107,7 @@ class GuardedStatusTests(unittest.TestCase):
                 self.assertEqual(self.calls, [])
 
     def test_verify_rm_exclusions_never_post(self):
-        cases = [('octo/sov-qa', GOOD_FILES, False), (REPO, ['.github/x'], False), (REPO, ['sov_qa/x.py'], False), (REPO, ['rules/x'], False), (REPO, ['CODEOWNERS'], False), (REPO, ['../x'], False), (REPO, [], False), (REPO, GOOD_FILES, True)]
+        cases = [('octo/sov-qa', GOOD_FILES, False), (REPO, ['.github/x'], False), (REPO, ['.sov-qa/approved-behaviour-changes'], False), (REPO, ['sov_qa/x.py'], False), (REPO, ['rules/x'], False), (REPO, ['CODEOWNERS'], False), (REPO, ['../x'], False), (REPO, [], False), (REPO, GOOD_FILES, True)]
         for repo, files, change in cases:
             with self.subTest(repo=repo, files=files, change=change):
                 with self.assertRaises(PermissionError):
@@ -179,7 +179,7 @@ class GuardedStatusTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
 
     def test_cross_family_exclusions_never_post(self):
-        for files in (['.github'], ['sov_qa/x.py'], ['rules/x'], ['a/CODEOWNERS'], ['..\\x'], []):
+        for files in (['.github'], ['.sov-qa/approved-behaviour-changes'], ['sov_qa/x.py'], ['rules/x'], ['a/CODEOWNERS'], ['..\\x'], []):
             with self.subTest(files=files):
                 with self.assertRaises(PermissionError):
                     g.post_cross_family_status(REPO, LOWER_SHA, files, code_author_family='codex', reviewer_family='muse', verdict='APPROVE', post_fn=self.post)
@@ -234,7 +234,7 @@ class EnableAutoMergeTests(unittest.TestCase):
         self.assertIn('pullRequestId: $pullRequestId', query)
 
     def test_enable_exclusions_never_call_graphql(self):
-        cases = [('octo/sov-qa', GOOD_FILES, False), (REPO, ['.github/workflows/x.yml'], False), (REPO, ['sov_qa/x.py'], False), (REPO, ['rules/x'], False), (REPO, ['CODEOWNERS'], False), (REPO, ['/abs.py'], False), (REPO, [], False), (REPO, GOOD_FILES, True)]
+        cases = [('octo/sov-qa', GOOD_FILES, False), (REPO, ['.github/workflows/x.yml'], False), (REPO, ['.sov-qa/approved-behaviour-changes'], False), (REPO, ['sov_qa/x.py'], False), (REPO, ['rules/x'], False), (REPO, ['CODEOWNERS'], False), (REPO, ['/abs.py'], False), (REPO, [], False), (REPO, GOOD_FILES, True)]
         for repo, files, change in cases:
             with self.subTest(repo=repo, files=files, change=change):
                 with self.assertRaises(PermissionError):
@@ -336,16 +336,16 @@ class RulesetPatchTests(unittest.TestCase):
         existing = self._existing()
         existing['rules'][0]['parameters']['required_status_checks'] += [{'context': 'verify/rm'}, {'context': 'verify/rm'}]
         snapshot = copy.deepcopy(existing)
-        patch = g.build_ci_required_ruleset_patch(REPO, existing)
+        patch = g.build_ci_required_ruleset_patch(REPO, existing, status_integration_id=98765)
         contexts = [c['context'] for c in patch['rules'][0]['parameters']['required_status_checks']]
         self.assertEqual(contexts, ['test-pg17', 'test', 'verify/rm', 'review/cross-family'])
         self.assertEqual(existing, snapshot)
-        self.assertIsNot(patch, existing)
+        self.assertIsNot(patch, existing); self.assertEqual({c['context']: c.get('integration_id') for c in patch['rules'][0]['parameters']['required_status_checks']}, {'test-pg17': None, 'test': None, 'verify/rm': 98765, 'review/cross-family': 98765})
 
     def test_patch_preserves_unrelated_rules_and_existing_parameters(self):
         existing = {'name': 'ci-required', 'target': 'branch', 'enforcement': 'active', 'rules': [{'type': 'deletion'}, {'type': 'required_status_checks', 'parameters': {'strict_required_status_checks_policy': False, 'do_not_enforce_on_create': True, 'required_status_checks': [{'context': 'test', 'integration_id': 15368}]}}]}
         snapshot = copy.deepcopy(existing)
-        patch = g.build_ci_required_ruleset_patch(REPO, existing)
+        patch = g.build_ci_required_ruleset_patch(REPO, existing, status_integration_id=98765)
         self.assertEqual(existing, snapshot)
         self.assertIn({'type': 'deletion'}, patch['rules'])
         status_rules = [r for r in patch['rules'] if r.get('type') == 'required_status_checks']
@@ -356,33 +356,38 @@ class RulesetPatchTests(unittest.TestCase):
         by_context = {c['context']: c for c in parameters['required_status_checks']}
         self.assertEqual(by_context['test']['integration_id'], 15368)
         self.assertEqual(by_context['test']['context'], 'test')
-        self.assertIn('review/cross-family', by_context)
-        self.assertIn('verify/rm', by_context)
+        self.assertEqual((by_context['review/cross-family']['integration_id'], by_context['verify/rm']['integration_id']), (98765, 98765))
 
     def test_patch_preserves_existing_check_integration_id_with_override(self):
         existing = {'name': 'ci-required', 'rules': [{'type': 'deletion'}, {'type': 'required_status_checks', 'parameters': {'strict_required_status_checks_policy': True, 'do_not_enforce_on_create': False, 'required_status_checks': [{'context': 'verify/rm', 'integration_id': 15368}]}}]}
-        patch = g.build_ci_required_ruleset_patch(REPO, existing, status_integration_id=15368)
+        patch = g.build_ci_required_ruleset_patch(REPO, existing, status_integration_id=98765)
         self.assertIn({'type': 'deletion'}, patch['rules'])
         parameters = [r for r in patch['rules'] if r.get('type') == 'required_status_checks'][0]['parameters']
         by_context = {c['context']: c for c in parameters['required_status_checks']}
-        self.assertEqual(by_context['verify/rm']['integration_id'], 15368)
+        self.assertEqual((by_context['verify/rm']['integration_id'], by_context['review/cross-family']['integration_id']), (98765, 98765))
         self.assertIs(parameters['do_not_enforce_on_create'], False)
 
     def test_patch_creates_status_rule_when_missing(self):
-        patch = g.build_ci_required_ruleset_patch(REPO, {'name': 'ci-required', 'rules': []}, status_integration_id=42)
+        patch = g.build_ci_required_ruleset_patch(REPO, {'name': 'ci-required', 'rules': []}, status_integration_id=98765)
         checks = patch['rules'][0]['parameters']['required_status_checks']
         self.assertEqual([c['context'] for c in checks], ['review/cross-family', 'verify/rm'])
-        self.assertTrue(all(c['integration_id'] == 42 for c in checks))
+        self.assertTrue(all(c['integration_id'] == 98765 for c in checks))
 
     def test_patch_refuses_sov_qa_and_invalid_ruleset(self):
         with self.assertRaises(PermissionError):
-            g.build_ci_required_ruleset_patch('octo/sov-qa', self._existing())
+            g.build_ci_required_ruleset_patch('octo/sov-qa', self._existing(), status_integration_id=98765)
         for bad in ({}, {'name': 'other'}, 'nope', None):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
-                    g.build_ci_required_ruleset_patch(REPO, bad)
+                    g.build_ci_required_ruleset_patch(REPO, bad, status_integration_id=98765)
         with self.assertRaises(ValueError):
-            g.build_ci_required_ruleset_patch('bad repo', self._existing())
+            g.build_ci_required_ruleset_patch('bad repo', self._existing(), status_integration_id=98765)
+        with self.assertRaises(TypeError):
+            g.build_ci_required_ruleset_patch(REPO, self._existing())
+        for bad in (None, False, True, 0, -1, '98765'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                g.build_ci_required_ruleset_patch(REPO, self._existing(), status_integration_id=bad)
+            self.assertEqual(str(caught.exception), 'status_integration_id_required')
 
 
 class CliTests(unittest.TestCase):
@@ -425,11 +430,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(data['payload']['variables']['expectedHeadOid'], LOWER_SHA)
 
     def test_cli_ruleset_patch(self):
-        existing = {'name': 'ci-required', 'rules': [{'type': 'required_status_checks', 'parameters': {'required_status_checks': [{'context': 'test'}]}}]}
-        code, data = self._run(['ruleset-patch', '--repo', REPO, '--existing-ruleset', json.dumps(existing)])
+        existing = {'name': 'ci-required', 'rules': [{'type': 'required_status_checks', 'parameters': {'required_status_checks': [{'context': 'ci', 'integration_id': 12345}, {'context': 'test'}]}}]}
+        code, data = self._run(['ruleset-patch', '--repo', REPO, '--existing-ruleset', json.dumps(existing), '--status-integration-id', '98765'])
         contexts = [c['context'] for c in data['rules'][0]['parameters']['required_status_checks']]
         self.assertEqual(code, 0)
-        self.assertEqual(contexts, ['test', 'review/cross-family', 'verify/rm'])
+        self.assertEqual(contexts, ['ci', 'test', 'review/cross-family', 'verify/rm']); self.assertEqual({c['context']: c.get('integration_id') for c in data['rules'][0]['parameters']['required_status_checks']}, {'ci': 12345, 'test': None, 'review/cross-family': 98765, 'verify/rm': 98765})
+        for argv in (['ruleset-patch', '--repo', REPO, '--existing-ruleset', json.dumps(existing)], ['ruleset-patch', '--repo', REPO, '--existing-ruleset', json.dumps(existing), '--status-integration-id', '0']):
+            with self.subTest(argv=argv):
+                code, data = self._run(argv)
+                self.assertEqual(code, 1)
+                self.assertIn('error', data)
 
     def test_cli_token_not_leaked_on_transport_error(self):
         secret_token = 'tok-secret-cli-123'
