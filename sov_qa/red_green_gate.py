@@ -9,9 +9,10 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 from ._red_green_diff import (
-    _is_test, affected_existing_methods, base_affected_methods, diff_test_methods,
+    _is_test, APPROVED_BEHAVIOUR_CHANGES_FILE, affected_existing_methods, base_affected_methods, diff_test_methods,
     load_repo_behaviour_approvals,
 )
+from ._mutate_strengthen import verify_tests_only_strengthening
 
 _TAIL = 12000
 BLOCKED_ENV_PARTS = (
@@ -316,6 +317,9 @@ def run_red_green_gate(
             _archive(repo, revision, base)
             new_methods, existing, weakened, checks, base_overlay_files = diff_test_methods(
                 base, head, selected, _safe_file, changed_files=changed)
+            is_tests_only = bool(changed) and all(
+                _is_test(n) or n == APPROVED_BEHAVIOUR_CHANGES_FILE for n in changed)
+            existing_methods = [tuple(label.split("::", 1)) for label in existing]
             context.update(changed_existing_tests=existing,
                            base_behaviour_checks=[f'{path}::{name}' for path, name in checks])
             if weakened:
@@ -371,6 +375,21 @@ def run_red_green_gate(
             if green.returncode != 0:
                 return dict(ok=False, stage='head_green_failed', **context,
                             head_exit_code=green.returncode, head_output=_output(green.stdout))
+            if is_tests_only:
+                ok, details = verify_tests_only_strengthening(
+                    base, head, new_methods, existing_methods, base_overlay_files,
+                    _inspect, _run, _safe_file, _copy_file, timeout_s, pass_env)
+                if ok:
+                    return dict(ok=True, stage='tests_only_strengthening_verified', **context,
+                                killed_mutants=details.get('killed_mutants', 0),
+                                mutants_tested=details.get('mutants_tested', 0),
+                                crashed_mutants=details.get('crashed_mutants', 0),
+                                head_exit_code=0)
+                return dict(ok=False, stage='tests_only_no_new_mutant_killed', **context,
+                            reason=details.get('reason', 'tests_only_no_new_mutant_killed'),
+                            mutants_tested=details.get('mutants_tested', 0),
+                            crashed_mutants=details.get('crashed_mutants', 0),
+                            head_exit_code=0)
             new_modules = []
             for path in head.rglob('*.py'):
                 name = path.relative_to(head).as_posix()

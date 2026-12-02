@@ -6,11 +6,15 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from sov_qa._red_green_diff import load_repo_behaviour_approvals
 from sov_qa.red_green_gate import main, run_red_green_gate
 
 
 def _cmd():
-    return [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."]
+    return [
+        sys.executable, "-W", "error", "-m", "unittest",
+        "discover", "-s", "tests", "-t", ".",
+    ]
 
 
 class RedGreenGateRepoApprovalsTests(unittest.TestCase):
@@ -123,6 +127,34 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             run_red_green_gate(root, "HEAD~2", _cmd())
         self.assertIn("invalid_approval_file", str(caught.exception))
+
+    def test_in_repo_symlink_approval_file_rejected(self):
+        root, base = self._changed_repo()
+        approval = root / ".sov-qa" / "approved-behaviour-changes"
+        approval.parent.mkdir(parents=True, exist_ok=True)
+        approval.symlink_to("../app.py")
+        self.assertTrue(approval.is_symlink())
+        self.assertTrue(approval.is_file())
+        self.assertEqual(approval.resolve(), (root / "app.py").resolve())
+        self.assertTrue(approval.resolve().is_relative_to(root.resolve()))
+        self._git(root, "add", ".")
+        self._git(root, "commit", "-qm", "in-repo approval symlink")
+        with self.assertRaisesRegex(ValueError, "^invalid_approval_file$"):
+            load_repo_behaviour_approvals(root, base)
+
+    def test_regular_file_outside_repo_rel_path_rejected(self):
+        root, base = self._changed_repo()
+        external = root.parent / "external-approvals.txt"
+        external.write_text(
+            "tests/test_app.py::TestApp.test_value\n", encoding="utf-8"
+        )
+        self.assertTrue(external.is_file())
+        self.assertFalse(external.is_symlink())
+        self.assertFalse(external.resolve().is_relative_to(root.resolve()))
+        with self.assertRaises((ValueError, RuntimeError)) as caught:
+            load_repo_behaviour_approvals(root, base, rel_path="../external-approvals.txt")
+        self.assertIsInstance(caught.exception, ValueError)
+        self.assertEqual(str(caught.exception), "invalid_approval_file")
 
     def test_unapproved_change_still_fails_when_other_test_approved_in_repo_file(self):
         root, base = self._changed_repo(
