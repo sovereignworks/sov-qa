@@ -8,8 +8,9 @@ import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from ._red_green_diff import affected_existing_methods, diff_test_methods
-
+from ._red_green_diff import (
+    _is_test, affected_existing_methods, base_affected_methods, diff_test_methods,
+)
 
 _TAIL = 12000
 BLOCKED_ENV_PARTS = (
@@ -40,14 +41,6 @@ def _relative(name):
             or '.git' in path.parts or path.as_posix() != name):
         raise ValueError(f'Unsafe repository path: {name!r}')
     return path
-
-
-def _is_test(name):
-    path = PurePosixPath(name)
-    return path.suffix == '.py' and (
-        'tests' in path.parts or 'test' in path.parts[:-1]
-        or (len(path.parts) == 1
-            and (path.name.startswith('test_') or path.name.endswith('_test.py'))))
 
 
 def _safe_file(root, name):
@@ -88,8 +81,7 @@ def _archive(repo, revision, destination):
 
 def _changed_test_methods(base_tree, head_tree, selected_test_files):
     """Return only new test methods requiring individual base-red inspection."""
-    return diff_test_methods(
-        base_tree, head_tree, selected_test_files, _safe_file)[0]
+    return diff_test_methods(base_tree, head_tree, selected_test_files, _safe_file)[0]
 
 
 _INSPECT = r'''
@@ -179,6 +171,19 @@ def _validate_pass_env(pass_env):
             raise ValueError(f'Refused --pass-env variable name: {name!r}')
 
 
+def _validate_existing_approvals(labels):
+    for label in labels:
+        if (not isinstance(label, str) or label.count('::') != 1
+                or any(char in label for char in '*?[]')
+                or any(not part.strip() for part in label.split('::'))
+                or label != label.strip()):
+            raise ValueError(f'Invalid --allow-existing-test-change label: {label!r}')
+        filename, qualname = label.split('::')
+        _relative(filename)
+        if not _is_test(filename) or not all(part.isidentifier() for part in qualname.split('.')):
+            raise ValueError(f'Invalid --allow-existing-test-change label: {label!r}')
+
+
 def _run(command, tree, timeout_s, pass_env=()):
     # Trusted commands require external filesystem and network isolation.
     runtime = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'LD_LIBRARY_PATH',
@@ -213,8 +218,7 @@ def _run(command, tree, timeout_s, pass_env=()):
 
 
 def _inspect(methods, new_modules, tree, timeout_s, pass_env):
-    inspection = _run([sys.executable, '-c', _INSPECT,
-                       json.dumps([methods, new_modules])],
+    inspection = _run([sys.executable, '-c', _INSPECT, json.dumps([methods, new_modules])],
                       tree, timeout_s, pass_env=pass_env)
     raw = inspection.stdout
     if isinstance(raw, bytes):
@@ -238,6 +242,20 @@ def _inspect(methods, new_modules, tree, timeout_s, pass_env):
     return passed, failures, errors
 
 
+def _behaviour_changes(methods, tree, timeout_s, pass_env):
+    labels = {f'{path}::{name}' for path, name in methods}
+    try:
+        passed, failures, errors = _inspect(methods, [], tree, timeout_s, pass_env)
+        rejected = (labels - set(passed)) | set(failures) | {item['test'] for item in errors}
+        tails = {item['test']: item['tail'] for item in errors}
+        return [dict(test=label, tail=tails.get(label, 'BASE test failed or did not pass on HEAD.'))
+                for label in sorted(rejected)]
+    except (subprocess.TimeoutExpired, RuntimeError, ValueError,
+            IndexError, KeyError, TypeError) as exc:
+        return [dict(test=label, tail=f'BASE-test inspection on HEAD failed: {exc}')
+                for label in sorted(labels)]
+
+
 def run_red_green_gate(
     repo_root: Path,
     base_ref: str,
@@ -247,9 +265,11 @@ def run_red_green_gate(
     allow_dirty: bool = False,
     timeout_s: int = 120,
     pass_env: tuple[str, ...] = (),
+    allow_existing_test_changes: tuple[str, ...] = (),
 ) -> dict:
     """Run trusted commands in copies; this is not an OS sandbox."""
     _validate_pass_env(pass_env)
+    _validate_existing_approvals(allow_existing_test_changes)
     repo = Path(repo_root).resolve()
     if not test_cmd or not all(isinstance(arg, str) and arg for arg in test_cmd):
         raise ValueError('test_cmd must be a nonempty argument list.')
@@ -264,9 +284,8 @@ def run_red_green_gate(
         raise ValueError('Repository has uncommitted changes; pass allow_dirty=True to run.')
     revision = _git(repo, 'rev-parse', '--verify', base_ref + '^{commit}').decode('ascii').strip()
     changed = _names(_git(repo, 'diff', '--name-only', '-z', revision, '--'))
-    untracked = (
-        _names(_git(repo, 'ls-files', '-z', '--others', '--exclude-standard'))
-        if allow_dirty else [])
+    untracked = (_names(_git(repo, 'ls-files', '-z', '--others', '--exclude-standard'))
+                 if allow_dirty else [])
     changed.extend(name for name in untracked if _is_test(name))
     selected = sorted(set(test_files if test_files is not None else filter(_is_test, changed)))
     context = dict(base_ref=base_ref, test_files=selected)
@@ -292,13 +311,22 @@ def run_red_green_gate(
                 if source.exists():
                     _copy_file(repo, head, name)
             _archive(repo, revision, base)
-            new_methods, existing, weakened = diff_test_methods(
-                base, head, selected, _safe_file)
-            context['changed_existing_tests'] = existing
+            new_methods, existing, weakened, checks, base_overlay_files = diff_test_methods(
+                base, head, selected, _safe_file, changed_files=changed)
+            context.update(changed_existing_tests=existing,
+                           base_behaviour_checks=[f'{path}::{name}' for path, name in checks])
             if weakened:
                 return dict(ok=False, stage='existing_test_assertion_removed', **context,
                             weakened_tests=weakened,
                             reason='Existing tests were deleted, lost assertions, or gained suppression markers.')
+            base_tests_on_head = root / 'base_tests_on_head'
+            if checks:
+                shutil.copytree(head, base_tests_on_head)
+                for name in base_overlay_files:
+                    if _safe_file(base, name).is_file():
+                        _copy_file(base, base_tests_on_head, name)
+                    else:
+                        _safe_file(base_tests_on_head, name).unlink(missing_ok=True)
             existing_to_verify = affected_existing_methods(base, head, selected, _safe_file)
             if existing_to_verify:
                 labels = {f'{path}::{name}' for path, name in existing_to_verify}
@@ -316,6 +344,18 @@ def run_red_green_gate(
                     return dict(ok=False, stage='existing_test_assertion_removed', **context,
                                 weakened_tests=[dict(test=label, runtime_verification_failed=True)
                                                 for label in sorted(rejected)], reason=reason)
+            if checks:
+                changes = _behaviour_changes(checks, base_tests_on_head, timeout_s, pass_env)
+                approved = set(allow_existing_test_changes)
+                context['approved_behaviour_changes'] = sorted(
+                    item['test'] for item in changes if item['test'] in approved)
+                rejected_changes = [item for item in changes if item['test'] not in approved]
+                if rejected_changes:
+                    return dict(ok=False, stage='existing_test_behaviour_changed', **context,
+                                changed_behaviour_tests=rejected_changes,
+                                reason='The BASE version of one or more existing tests failed against HEAD source. '
+                                       'Pass --allow-existing-test-change FILE::TEST to explicitly approve '
+                                       'an intentional behavior change.')
             for name in selected:
                 if not _safe_file(head, name).is_file():
                     raise ValueError(f'Selected test file is missing or deleted: {name!r}')
@@ -392,6 +432,7 @@ def main(argv=None) -> int:
     parser.add_argument('--allow-dirty', action='store_true')
     parser.add_argument('--timeout', type=int, default=120)
     parser.add_argument('--pass-env', action='append', default=[], metavar='NAME')
+    parser.add_argument('--allow-existing-test-change', action='append', default=[], metavar='FILE::TEST')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--test-cmd', nargs=argparse.REMAINDER, required=True,
                         help='Command and arguments; place this option last.')
@@ -399,8 +440,9 @@ def main(argv=None) -> int:
     exit_code = None
     try:
         result = run_red_green_gate(args.repo, args.base, args.test_cmd,
-                                    test_files=args.tests, allow_dirty=args.allow_dirty,
-                                    timeout_s=args.timeout, pass_env=tuple(args.pass_env))
+                                   test_files=args.tests, allow_dirty=args.allow_dirty,
+                                   timeout_s=args.timeout, pass_env=tuple(args.pass_env),
+                                   allow_existing_test_changes=tuple(args.allow_existing_test_change))
         if result['stage'] == 'error':
             exit_code = 2
     except (ValueError, RuntimeError) as exc:
@@ -410,10 +452,12 @@ def main(argv=None) -> int:
         print(json.dumps(result, indent=2))
     else:
         print(result['stage'])
-        if result.get('changed_existing_tests'):
-            print('changed_existing_tests: ' + ', '.join(result['changed_existing_tests']))
-        if result.get('weakened_tests'):
-            print('weakened_tests: ' + json.dumps(result['weakened_tests'], sort_keys=True))
+        for key in ('changed_existing_tests', 'base_behaviour_checks', 'approved_behaviour_changes'):
+            if result.get(key):
+                print(key + ': ' + ', '.join(result[key]))
+        for key in ('weakened_tests', 'changed_behaviour_tests'):
+            if result.get(key):
+                print(key + ': ' + json.dumps(result[key], sort_keys=True))
         if not result['ok']:
             reason = (result.get('reason') or '').strip()
             if reason:
@@ -432,6 +476,10 @@ def main(argv=None) -> int:
     return exit_code if exit_code is not None else (0 if result['ok'] else 1)
 
 
-# Validation status: the 72-test suite and PG 17 integration were not run in this read lane.
+# Finding c_3e83277b: changed test helpers now seed transitive BASE test checks;
+# their BASE files are restored on HEAD alongside dependent test files.
+# Validation: in-memory dependency regression checks passed with -W error.
+# All 77 existing tests remain unverified: this workspace contained only .git.
+# No files were written. rg was unavailable; python3 performed the read-only check.
 if __name__ == '__main__':
     raise SystemExit(main())
