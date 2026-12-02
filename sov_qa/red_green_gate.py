@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from ._red_green_diff import (
     _is_test, affected_existing_methods, base_affected_methods, diff_test_methods,
+    load_repo_behaviour_approvals,
 )
 
 _TAIL = 12000
@@ -269,7 +270,6 @@ def run_red_green_gate(
 ) -> dict:
     """Run trusted commands in copies; this is not an OS sandbox."""
     _validate_pass_env(pass_env)
-    _validate_existing_approvals(allow_existing_test_changes)
     repo = Path(repo_root).resolve()
     if not test_cmd or not all(isinstance(arg, str) and arg for arg in test_cmd):
         raise ValueError('test_cmd must be a nonempty argument list.')
@@ -283,6 +283,9 @@ def run_red_green_gate(
     if not allow_dirty and _git(repo, 'status', '--porcelain'):
         raise ValueError('Repository has uncommitted changes; pass allow_dirty=True to run.')
     revision = _git(repo, 'rev-parse', '--verify', base_ref + '^{commit}').decode('ascii').strip()
+    file_approvals = load_repo_behaviour_approvals(repo, revision)
+    combined_approvals = tuple(dict.fromkeys((*allow_existing_test_changes, *file_approvals)))
+    _validate_existing_approvals(combined_approvals)
     changed = _names(_git(repo, 'diff', '--name-only', '-z', revision, '--'))
     untracked = (_names(_git(repo, 'ls-files', '-z', '--others', '--exclude-standard'))
                  if allow_dirty else [])
@@ -346,7 +349,7 @@ def run_red_green_gate(
                                                 for label in sorted(rejected)], reason=reason)
             if checks:
                 changes = _behaviour_changes(checks, base_tests_on_head, timeout_s, pass_env)
-                approved = set(allow_existing_test_changes)
+                approved = set(combined_approvals)
                 context['approved_behaviour_changes'] = sorted(
                     item['test'] for item in changes if item['test'] in approved)
                 rejected_changes = [item for item in changes if item['test'] not in approved]

@@ -1,9 +1,44 @@
 import ast
+import os
+import stat
+import subprocess
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
+APPROVED_BEHAVIOUR_CHANGES_FILE = ".sov-qa/approved-behaviour-changes"
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SKIP_DECORATORS = {'skip', 'skipIf', 'skipUnless', 'expectedFailure', 'xfail'}
+
+def load_repo_behaviour_approvals(
+    repo_root: Path, base: str, head: str = "HEAD",
+    rel_path: str = APPROVED_BEHAVIOUR_CHANGES_FILE,
+) -> tuple[str, ...]:
+    target = repo_root / rel_path
+    if not target.resolve().is_relative_to(repo_root.resolve()):
+        raise ValueError("invalid_approval_file")
+    try:
+        mode = os.lstat(target).st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+            raise ValueError("invalid_approval_file")
+    try:
+        diff = subprocess.run(
+            ['git', '-C', str(repo_root), 'diff', '--no-color', '--no-renames',
+             '-U0', base, head, '--', rel_path],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='utf-8').stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f'Cannot read approval diff: {exc}') from exc
+    entries = []
+    for line in diff.splitlines():
+        if not line.startswith('+') or line.startswith('+++'):
+            continue
+        entry = line[1:].strip()
+        if entry and not entry.startswith('#'):
+            entries.append(entry)
+    return tuple(entries)
 
 def _aliases(path):
     aliases = {}
