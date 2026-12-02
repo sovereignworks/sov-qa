@@ -1,9 +1,31 @@
 import ast
+import os
+import stat
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
+APPROVED_BEHAVIOUR_CHANGES_FILE = ".sov-qa/approved-behaviour-changes"
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SKIP_DECORATORS = {'skip', 'skipIf', 'skipUnless', 'expectedFailure', 'xfail'}
+
+def load_repo_behaviour_approvals(
+    repo_root: Path, rel_path: str = APPROVED_BEHAVIOUR_CHANGES_FILE,
+) -> tuple[str, ...]:
+    target = repo_root / rel_path
+    if not target.resolve().is_relative_to(repo_root.resolve()):
+        raise ValueError("invalid_approval_file")
+    try:
+        mode = os.lstat(target).st_mode
+    except FileNotFoundError:
+        return ()
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        raise ValueError("invalid_approval_file")
+    entries = []
+    for line in target.read_text(encoding='utf-8').splitlines():
+        entry = line.strip()
+        if entry and not entry.startswith('#'):
+            entries.append(entry)
+    return tuple(entries)
 
 def _aliases(path):
     aliases = {}

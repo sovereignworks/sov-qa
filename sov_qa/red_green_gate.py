@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from ._red_green_diff import (
     _is_test, affected_existing_methods, base_affected_methods, diff_test_methods,
+    load_repo_behaviour_approvals,
 )
 
 _TAIL = 12000
@@ -269,8 +270,10 @@ def run_red_green_gate(
 ) -> dict:
     """Run trusted commands in copies; this is not an OS sandbox."""
     _validate_pass_env(pass_env)
-    _validate_existing_approvals(allow_existing_test_changes)
     repo = Path(repo_root).resolve()
+    file_approvals = load_repo_behaviour_approvals(Path(repo))
+    combined_approvals = tuple(dict.fromkeys((*allow_existing_test_changes, *file_approvals)))
+    _validate_existing_approvals(combined_approvals)
     if not test_cmd or not all(isinstance(arg, str) and arg for arg in test_cmd):
         raise ValueError('test_cmd must be a nonempty argument list.')
     if timeout_s <= 0:
@@ -346,7 +349,7 @@ def run_red_green_gate(
                                                 for label in sorted(rejected)], reason=reason)
             if checks:
                 changes = _behaviour_changes(checks, base_tests_on_head, timeout_s, pass_env)
-                approved = set(allow_existing_test_changes)
+                approved = set(combined_approvals)
                 context['approved_behaviour_changes'] = sorted(
                     item['test'] for item in changes if item['test'] in approved)
                 rejected_changes = [item for item in changes if item['test'] not in approved]
