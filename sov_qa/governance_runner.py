@@ -309,19 +309,78 @@ def _tier_section(tier_rules: Any, tier_name: str) -> Any:
     return None
 
 
-def _section_patterns(section: Any) -> list[Any]:
+def _section_patterns(section: Any) -> list[str]:
     if section is None:
         return []
     if isinstance(section, list):
         return list(section)
+    out: list[str] = []
     if isinstance(section, dict):
         for key in ("patterns", "paths", "globs", "allowlist", "rules"):
             if isinstance(section.get(key), list):
-                return list(section[key])
-    return []
+                out.extend(section[key])
+    return out
+
+
+def _section_extra_rules(section: Any) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(section, dict):
+        for key in ("suffixes", "basenames", "prefixes", "contains"):
+            if isinstance(section.get(key), list):
+                out.extend(
+                    (key, value) for value in section[key]
+                    if isinstance(value, str) and value and value.strip() == value
+                )
+    return out
+
+
+def _matches_section(path: str, section: Any) -> bool:
+    from fnmatch import fnmatchcase
+
+    ordinary = _section_patterns(section)
+    if ordinary and _matches_any(path, ordinary):
+        return True
+    basename = path.rsplit("/", 1)[-1]
+    for kind, value in _section_extra_rules(section):
+        if kind == "suffixes" and (
+            fnmatchcase(basename, value) or fnmatchcase(path, value)
+        ):
+            return True
+        if kind == "basenames" and basename.casefold() == value.casefold():
+            return True
+        if kind == "prefixes" and basename.startswith(value):
+            return True
+        if kind == "contains" and value.casefold() in path.casefold():
+            return True
+    return False
 
 
 def _validate_pack(pack: Any) -> list[str]:
+    errors = _validate_pack_patterns(pack)
+
+    def validate_extra_rules(value: Any) -> None:
+        if isinstance(value, dict):
+            for key in ("suffixes", "basenames", "prefixes", "contains"):
+                if key in value:
+                    items = value[key]
+                    if not isinstance(items, list) or any(
+                        not isinstance(item, str)
+                        or not item
+                        or item.strip() != item
+                        for item in items
+                    ):
+                        errors.append("invalid_section_" + key)
+            for nested in value.values():
+                validate_extra_rules(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                validate_extra_rules(nested)
+
+    validate_extra_rules(pack)
+    return errors
+
+
+def _validate_pack_patterns(pack: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(pack, dict):
         return ["invalid_governance_pack"]
@@ -427,8 +486,7 @@ def _is_gate_or_test_path(path: str) -> bool:
 def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
     if any(path == p.rstrip("/") or path.startswith(p) for p in _PROTECTED_PREFIXES):
         return "tier3_mark", "tier3_protected_path"
-    tier3_patterns = _section_patterns(_tier_section(tier_rules, "tier3_mark"))
-    if tier3_patterns and _matches_any(path, tier3_patterns):
+    if _matches_section(path, _tier_section(tier_rules, "tier3_mark")):
         return "tier3_mark", "tier3_protected_path"
     if path in ("pyproject.toml",) or path.rsplit("/", 1)[-1] in ("pyproject.toml", "setup.py", "setup.cfg"):
         return "tier2_governance", "tier2_basename"
@@ -437,17 +495,15 @@ def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
     if path.endswith(".toml"):
         if path.startswith(("src/", "")) or "/" not in path or path.startswith("src/"):
             return "tier2_governance", "tier2_basename"
-    tier2_patterns = _section_patterns(_tier_section(tier_rules, "tier2_governance"))
-    if tier2_patterns and _matches_any(path, tier2_patterns):
+    if _matches_section(path, _tier_section(tier_rules, "tier2_governance")):
         return "tier2_governance", "tier2_governance_path"
     if path.casefold() == "readme.md":
         return "tier1_auto", "tier1_auto_path"
-    tier1_patterns = _section_patterns(_tier_section(tier_rules, "tier1_auto"))
-    candidate_tier1 = list(_TIER1_PATTERNS)
-    for pat in tier1_patterns:
-        if isinstance(pat, str) and pat.strip() == pat:
-            candidate_tier1.append(pat)
-    if _matches_any(path, candidate_tier1):
+    if _matches_any(
+        path,
+        list(_TIER1_PATTERNS)
+        + list(_tier_section(tier_rules, "tier1_auto").get("patterns", [])),
+    ):
         if _is_gate_or_test_path(path):
             return "tier2_governance", "tier2_governance_path"
         if path.endswith(".py") and not (
@@ -459,7 +515,12 @@ def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
     if path.endswith(".py"):
         if path.startswith(("tests/", "src/", "scripts/")) or "/tests/" in path:
             return "tier2_governance", "tier2_governance_path"
-    return "tier3_mark", "default_deny"
+    default_tier = "tier3_mark"
+    if isinstance(tier_rules, dict):
+        configured = tier_rules.get("default_tier", "tier3_mark")
+        if isinstance(configured, str) and configured in _TIER_RANK:
+            default_tier = configured
+    return default_tier, "default_deny" if default_tier == "tier3_mark" else "default_tier"
 
 
 def classify_tier(paths: Any, tier_rules: Any) -> tuple[str, list[str]]:

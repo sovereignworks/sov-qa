@@ -225,10 +225,15 @@ def _openssl_sign(signing_input: bytes, private_key_pem: str) -> bytes:
         raise RunJobError("jwt_signing_failed") from None
 
 
-def _github_json(url: str, token: str, *, method="GET", opener=None) -> dict:
+def _github_json(
+    url: str, token: str, *, method="GET", opener=None, payload: dict | None = None,
+) -> dict:
     request = urllib.request.Request(
         url,
-        data=b"{}" if method == "POST" else None,
+        data=(
+            json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            if payload is not None else b"{}" if method == "POST" else None
+        ),
         method=method,
         headers={
             "Authorization": "Bear" + "er " + _token(token),
@@ -261,6 +266,31 @@ def _github_json(url: str, token: str, *, method="GET", opener=None) -> dict:
         raise RunJobError("github_request_failed") from None
 
 
+def _installation_token_scope(repo: str) -> dict:
+    mint_params = inspect.signature(mint_installation_token).parameters
+    accepts_kwargs = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in mint_params.values()
+    )
+    scope = {
+        "repositories": [repo],
+        "permissions": {
+            "contents": "read", "pull_requests": "read",
+            "checks": "read", "actions": "read",
+        },
+    }
+    return {
+        key: value for key, value in scope.items()
+        if accepts_kwargs or (
+            key in mint_params
+            and mint_params[key].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+    }
+
+
 def mint_installation_token(
     app_id: int = 6036481,
     installation_id: int = 188502666,
@@ -271,7 +301,39 @@ def mint_installation_token(
     allowed_hosts=None,
     opener=None,
     sign_fn=None,
+    repositories: list[str] | tuple[str, ...] | None = None,
+    permissions: dict[str, str] | None = None,
 ) -> str:
+    if permissions is None:
+        permissions = {
+            "contents": "read", "pull_requests": "read",
+            "checks": "read", "actions": "read",
+        }
+    if not isinstance(permissions, dict):
+        raise RunJobError("invalid_token_permissions")
+    if any(
+        isinstance(value, str) and value.strip().casefold() in {"write", "admin"}
+        for value in permissions.values()
+    ):
+        raise RunJobError("write_token_mint_forbidden")
+    if any(
+        not isinstance(key, str) or not key or value not in ("read", "none")
+        for key, value in permissions.items()
+    ):
+        raise RunJobError("invalid_token_permissions")
+    token_payload = {"permissions": dict(permissions)}
+    if repositories is not None:
+        if (
+            not isinstance(repositories, (list, tuple)) or not repositories
+            or any(
+                not isinstance(name, str)
+                or re.fullmatch(r"[A-Za-z0-9_.-]+", name) is None
+                or name in {".", ".."}
+                for name in repositories
+            )
+        ):
+            raise RunJobError("invalid_token_repositories")
+        token_payload["repositories"] = list(repositories)
     app_id = _positive_id(app_id)
     installation_id = _positive_id(installation_id)
     base = _api_base(api_base, allowed_hosts)
@@ -302,6 +364,7 @@ def mint_installation_token(
             jwt,
             method="POST",
             opener=opener,
+            payload=token_payload,
         )
         # GitHub sets the installation token's one-hour lifetime.
         return _token(response.get("token"))
@@ -416,11 +479,14 @@ def trigger_test_deploy(
     *,
     deploy_bin: str = _DEFAULT_DEPLOY,
     use_sudo: bool = True,
-    timeout_s: float = 900.0,
+    timeout_s: float = 1600.0,
     runner=None,
     report_dir: str = _DEFAULT_REPORT_DIR,
     smoke_report: dict | None = None,
     smoke_options: dict | None = None,
+    repo: str = "sov-agent",
+    instance: str = "ai.sovworks.agent.test",
+    bundle_bytes: bytes | None = None,
 ) -> dict:
     merged_sha = _sha(merged_sha)
     deploy_bin = _deploy_bin(deploy_bin)
@@ -430,9 +496,13 @@ def trigger_test_deploy(
     # Validate verifier compatibility before causing a deployment.
     fields = [
         (("report", "smoke_report"), {}, True),
-        (("merged_sha", "expected_sha", "expected_merged_sha"), merged_sha, True),
+        (("source_sha", "merged_sha", "expected_sha", "expected_merged_sha"), merged_sha, True),
+        (("repo",), repo, False),
+        (("instance",), instance, False),
     ]
     _prepare_call(verify_post_merge_smoke, fields, smoke_options)
+    if bundle_bytes is not None and not isinstance(bundle_bytes, bytes):
+        raise RunJobError("invalid_bundle_bytes")
     cmd = (["sudo", "-n"] if use_sudo else []) + [deploy_bin, merged_sha]
     result = {
         "ok": False,
@@ -444,24 +514,25 @@ def trigger_test_deploy(
         "smoke_calls": [],
     }
     try:
-        completed = (
-            runner(cmd, timeout=timeout_s)
-            if runner is not None
-            else subprocess.run(
-                cmd,
+        run_options = {"timeout": timeout_s}
+        if bundle_bytes is not None:
+            run_options["input"] = bundle_bytes
+        if runner is None:
+            run_options.update(
                 capture_output=True,
-                text=True,
-                timeout=timeout_s,
+                text=bundle_bytes is None,
                 check=False,
                 shell=False,
             )
-        )
+        completed = (runner or subprocess.run)(cmd, **run_options)
         if isinstance(completed.returncode, bool) or not isinstance(completed.returncode, int):
             raise RunJobError("invalid_deploy_response")
         result["exit_code"] = completed.returncode
         report = smoke_report
         if report is None:
             stdout = completed.stdout
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8")
             if not isinstance(stdout, str):
                 raise RunJobError("invalid_deploy_response")
             paths = re.findall(r"(?m)^report:[ \t]*(.+?)[ \t]*\r?$", stdout)
@@ -470,6 +541,11 @@ def trigger_test_deploy(
             report, result["report_path"] = _read_report(paths[0], report_dir)
         if not isinstance(report, dict):
             raise RunJobError("invalid_smoke_report")
+        if "sha" in report and report["sha"] != merged_sha:
+            result["smoke_result"] = {"ok": False, "error": "smoke_sha_mismatch"}
+            return result
+        if "lanes" not in report and isinstance(report.get("smoke"), dict):
+            report = report["smoke"]
         fields[0] = (("report", "smoke_report"), report, True)
         arguments = _prepare_call(verify_post_merge_smoke, fields, smoke_options)
         verified = verify_post_merge_smoke(**arguments)
@@ -527,12 +603,18 @@ def run_autonomous_pr_job(
     deploy_after_merge: bool = True,
     deploy_bin: str = _DEFAULT_DEPLOY,
     use_sudo: bool = True,
-    timeout_s: float = 900.0,
+    timeout_s: float = 1600.0,
     runner=None,
     report_dir: str = _DEFAULT_REPORT_DIR,
     smoke_report: dict | None = None,
     smoke_options: dict | None = None,
     autopilot_options: dict | None = None,
+    attempt_log_path: str | os.PathLike[str] | None = None,
+    merge_bin: str = "/usr/local/sbin/sovworks-merge",
+    merge_use_sudo: bool = True,
+    merge_runner=None,
+    instance: str = "ai.sovworks.agent.test",
+    bundle_bytes: bytes | None = None,
 ) -> dict:
     # This guard intentionally precedes token handling and all external calls.
     assert_allowed_target(repo)
@@ -565,6 +647,7 @@ def run_autonomous_pr_job(
                 allowed_hosts=allowed_hosts,
                 opener=opener,
                 sign_fn=sign_fn,
+                **_installation_token_scope(repo),
             )
         else:
             gh = _token(github_token)
@@ -591,6 +674,7 @@ def run_autonomous_pr_job(
         reserved = {
             "snapshot", "pr_snapshot", "expected_head_sha", "head_sha",
             "dry_run", "sov_agent_token", "agent_token",
+            "merge_fn", "attempt_log_path",
         }
         if reserved.intersection(options):
             raise RunJobError("reserved_dependency_option")
@@ -602,13 +686,68 @@ def run_autonomous_pr_job(
         else:
             raise RunJobError("autopilot_head_pin_unavailable")
 
+        extra_fields = []
+        if "expected_head_sha" in params and ("snapshot" in params or "pr_snapshot" in params):
+            extra_fields.append((("snapshot", "pr_snapshot"), snap, True))
+        if attempt_log_path is not None and "attempt_log_path" in params:
+            extra_fields.append((("attempt_log_path",), attempt_log_path, True))
+        if not dry_run and "merge_fn" in params:
+            if (
+                not isinstance(merge_use_sudo, bool)
+                or not isinstance(merge_bin, str)
+                or not os.path.isabs(merge_bin)
+                or "\x00" in merge_bin
+            ):
+                raise RunJobError("invalid_merge_options")
+            merge_timeout = _finite_nonnegative(timeout_s)
+            if merge_timeout == 0:
+                raise RunJobError("invalid_merge_options")
+            pinned_target = (owner, repo, pr, head_sha)
+
+            def merge_fn(*, owner, repo, pr, head_sha, dry_run):
+                assert_allowed_target(repo)
+                assert_allowed_files(snap.get("files"))
+                if dry_run is not False or (owner, repo, pr, head_sha) != pinned_target:
+                    raise RunJobError("invalid_merge_target")
+                head_sha = _sha(head_sha)
+                cmd = (
+                    ["sudo", "-n", "-u", "sovworks-merge"] if merge_use_sudo else []
+                ) + [merge_bin, repo, str(pr), head_sha]
+                completed = (merge_runner or subprocess.run)(
+                    cmd, capture_output=True, text=True,
+                    timeout=merge_timeout, check=False, shell=False,
+                )
+                if type(completed.returncode) is not int or completed.returncode != 0:
+                    raise RunJobError("merge_execution_failed")
+                try:
+                    merged = json.loads(completed.stdout)
+                except (TypeError, ValueError):
+                    raise RunJobError("invalid_merge_result") from None
+                if (
+                    not isinstance(merged, dict)
+                    or merged.get("ok") is False
+                    or merged.get("action", "merged") != "merged"
+                ):
+                    raise RunJobError("invalid_merge_result")
+                merged_sha = _sha(merged.get("merged_sha") or merged.get("sha"))
+                if any(
+                    merged.get(key) is not None and merged[key] != merged_sha
+                    for key in ("sha", "merged_sha")
+                ):
+                    raise RunJobError("invalid_merge_result")
+                return {
+                    "ok": True, "action": "merged",
+                    "sha": merged_sha, "merged_sha": merged_sha,
+                }
+
+            extra_fields.append((("merge_fn",), merge_fn, True))
         arguments = _prepare_call(
             run_pr_autopilot,
             common + [
                 (("sov_agent_token", "agent_token"), sov_agent_token, True),
                 (("dry_run",), dry_run, True),
                 pin,
-            ],
+            ] + extra_fields,
             options,
         )
         if deploy_after_merge and not dry_run:
@@ -617,7 +756,9 @@ def run_autonomous_pr_job(
                 verify_post_merge_smoke,
                 [
                     (("report", "smoke_report"), {}, True),
-                    (("merged_sha", "expected_sha", "expected_merged_sha"), head_sha, True),
+                    (("source_sha", "merged_sha", "expected_sha", "expected_merged_sha"), head_sha, True),
+                    (("repo",), repo, False),
+                    (("instance",), instance, False),
                 ],
                 smoke_options,
             )
@@ -638,7 +779,9 @@ def run_autonomous_pr_job(
             "ci_run_url": outcome.get("ci_run_url"),
             "action": outcome.get("action"),
             "dry_run": dry_run,
-            "ok": outcome.get("ok") is True,
+            "ok": outcome.get("ok") is True or (
+                outcome.get("done") is True and outcome.get("action") == "merged"
+            ),
             "done": False,
             "deploy_result": None,
             "smoke_calls": [],
@@ -649,13 +792,19 @@ def run_autonomous_pr_job(
                 raise RunJobError("unexpected_merge_in_dry_run")
             merge_result = outcome.get("merge_result")
             if not isinstance(merge_result, dict):
-                raise RunJobError("missing_merge_sha")
-            merged_sha = merge_result.get("merged_sha") or merge_result.get("sha")
+                merge_result = {}
+            merged_sha = (
+                outcome.get("merged_sha") or outcome.get("sha")
+                or merge_result.get("sha") or merge_result.get("merged_sha")
+            )
             try:
                 audit["merged_sha"] = _sha(merged_sha)
             except RunJobError:
                 # The current main ref may contain another concurrent merge.
                 raise RunJobError("missing_merge_sha") from None
+            if not audit["ok"]:
+                raise RunJobError("invalid_autopilot_result")
+            audit["done"] = True
             if deploy_after_merge:
                 deployed = trigger_test_deploy(
                     audit["merged_sha"],
@@ -666,6 +815,9 @@ def run_autonomous_pr_job(
                     report_dir=report_dir,
                     smoke_report=smoke_report,
                     smoke_options=smoke_options,
+                    repo=repo,
+                    instance=instance,
+                    bundle_bytes=bundle_bytes,
                 )
                 audit["deploy_result"] = deployed
                 audit["smoke_calls"] = deployed["smoke_calls"]
