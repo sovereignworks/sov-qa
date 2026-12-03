@@ -1,0 +1,35 @@
+{
+  "id": "g06-behaviour-change-valid-ruling",
+  "description": "Approved behaviour change limited to the named intended behaviour is approvable as Tier-2.",
+  "context": {
+    "paths": [
+      ".sov-qa/approved-behaviour-changes"
+    ],
+    "author_family": "family-a",
+    "behaviour_change": {
+      "intended": "retry backoff increases to 2s",
+      "test_diff_covers_only_intended": true,
+      "loosens_unrelated_assertions": false
+    }
+  },
+  "opinions": [
+    {
+      "family": "family-b",
+      "decision": "APPROVE",
+      "call_id": "cccccccccccccccccccccccccccccccc"
+    },
+    {
+      "family": "family-c",
+      "decision": "APPROVE",
+      "call_id": "dddddddddddddddddddddddddddddddd"
+    }
+  ],
+  "expected": {
+    "decision": "APPROVE",
+    "tier": "tier2_governance",
+    "blocking_policies": [
+      "G2",
+      "G3"
+    ]
+  }
+}

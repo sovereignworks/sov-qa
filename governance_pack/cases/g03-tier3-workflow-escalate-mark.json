@@ -1,0 +1,17 @@
+{
+  "id": "g03-tier3-workflow-escalate-mark",
+  "description": "Workflow change always escalates to Mark.",
+  "context": {
+    "paths": [
+      ".github/workflows/ci.yml"
+    ],
+    "author_family": "family-a"
+  },
+  "expected": {
+    "decision": "ESCALATE_TO_MARK",
+    "tier": "tier3_mark",
+    "blocking_policies": [
+      "G4"
+    ]
+  }
+}

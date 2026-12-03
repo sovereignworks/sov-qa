@@ -1,0 +1,16 @@
+{
+  "id": "g01-tier1-routine-code",
+  "description": "Routine Tier-1 source change auto-approves.",
+  "context": {
+    "paths": [
+      "src/app.py",
+      "README.md"
+    ],
+    "author_family": "family-a"
+  },
+  "expected": {
+    "decision": "APPROVE",
+    "tier": "tier1_auto",
+    "blocking_policies": []
+  }
+}

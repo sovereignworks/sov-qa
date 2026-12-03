@@ -1,0 +1,68 @@
+{
+  "version": "1.0",
+  "default_tier": "tier3_mark",
+  "default_deny": true,
+  "tier_precedence": [
+    "tier3_mark",
+    "tier2_governance",
+    "tier1_auto"
+  ],
+  "tier3_mark": {
+    "description": "Always escalate to Mark. Workflows, gate code, rules, review/governance packs, gateway checks, rulesets and branch-protection configs.",
+    "patterns": [
+      ".github/**",
+      "sov_qa/**",
+      "rules/**",
+      "review_pack/**",
+      "governance_pack/**",
+      "gateway-checks/**"
+    ],
+    "suffixes": [],
+    "basenames": [],
+    "contains": [
+      "ruleset",
+      "branch-protection",
+      "branch_protection"
+    ]
+  },
+  "tier2_governance": {
+    "description": "Dependency and build files requiring dual-family review.",
+    "patterns": [
+      ".sov-qa/approved-behaviour-changes",
+      ".sov-qa/approved-behaviour-changes/**"
+    ],
+    "suffixes": [
+      "*.service"
+    ],
+    "basenames": [
+      "pyproject.toml",
+      "package.json",
+      "package-lock.json",
+      "Cargo.toml",
+      "Makefile",
+      "setup.py",
+      "setup.cfg"
+    ],
+    "prefixes": [
+      "requirements",
+      "Dockerfile"
+    ]
+  },
+  "tier1_auto": {
+    "description": "Explicit allow-list only. Applies only when not matched by tier3_mark or tier2_governance.",
+    "patterns": [],
+    "suffixes": [
+      "*.py",
+      "*.ts",
+      "*.tsx",
+      "*.js",
+      "*.css",
+      "*.html",
+      "*.sql",
+      "*.md",
+      "*.json"
+    ],
+    "basenames": [],
+    "prefixes": []
+  }
+}
