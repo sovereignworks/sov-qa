@@ -123,6 +123,11 @@
             "gate_stage": {
               "type": "string",
               "pattern": "\\S"
+            },
+            "tested_main_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The main sha the PR was last tested against (E13). The merge step requires it to equal main at merge time."
             }
           }
         },

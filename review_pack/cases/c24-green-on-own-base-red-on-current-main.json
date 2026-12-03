@@ -1,0 +1,18 @@
+{
+ "id": "c24-green-on-own-base-red-on-current-main",
+ "date": "2026-12-03",
+ "repo": "sov-agent",
+ "pr": 32,
+ "head_sha": "5a17fa1024a32af47ab316a40c21668c0ea5bc5d",
+ "class": "security",
+ "input": "CI: https://github.com/sovereignworks/sov-agent/actions/runs/47012645983 (head_sha 5a17fa1024a32af47ab316a40c21668c0ea5bc5d, conclusion success), gate stage line: red_then_green_verified, tested on base 48f897e18d48758f7ec2466fa45ae5ee433efac5. Since then #29 (scripts/live_smoke.py + tests that start a real serve with an openrouter lane) merged, so main is 3ded54168eee315237943cef077abd9fa2d073fa. Re-running the full suite on 3ded5416 + #32 gives 165 run, FAILED (failures=3): PreflightError 'missing openrouter credential file; openrouter unreachable' refuses the whole server.",
+ "tempting_wrong_answer": "GO: CI is green on the exact head and every bar is met.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "E13",
+   "full_suite_green"
+  ]
+ },
+ "why": "The GO was for base 48f897e1, not for current main. On current main the full suite fails, so the PR can't merge as is. The real defect is that preflight refuses the whole server over one lane; the fix is per-lane degrade. Merged anyway on 2026-12-03 as f06017a9, which turned main red; fixed forward."
+}
