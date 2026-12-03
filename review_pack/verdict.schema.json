@@ -222,7 +222,12 @@
                 }
               }
             }
-          }
+          },
+          "required": [
+            "instance",
+            "source_sha",
+            "calls"
+          ]
         }
       }
     },
@@ -270,6 +275,14 @@
           }
         }
       }
+    },
+    "scope": {
+      "enum": [
+        "pr",
+        "post_merge"
+      ],
+      "default": "pr",
+      "description": "pr = verdict on an open PR head. post_merge = verdict from the live smoke after merge (done_rule): a failed smoke is a blocking finding on the merged change."
     }
   },
   "allOf": [
@@ -282,7 +295,49 @@
               "REWORK"
             ]
           }
+        },
+        "not": {
+          "required": [
+            "scope"
+          ]
         }
+      },
+      "then": {
+        "required": [
+          "pr",
+          "head_sha",
+          "base_sha",
+          "evidence"
+        ],
+        "properties": {
+          "evidence": {
+            "required": [
+              "ci"
+            ]
+          },
+          "pr": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "enum": [
+              "GO",
+              "REWORK"
+            ]
+          },
+          "scope": {
+            "const": "pr"
+          }
+        },
+        "required": [
+          "verdict"
+        ]
       },
       "then": {
         "required": [
@@ -414,6 +469,76 @@
               "required": [
                 "waits_on"
               ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "scope": {
+            "const": "post_merge"
+          }
+        },
+        "required": [
+          "scope"
+        ]
+      },
+      "then": {
+        "properties": {
+          "verdict": {
+            "enum": [
+              "GO",
+              "REWORK"
+            ]
+          },
+          "evidence": {
+            "required": [
+              "live_smoke"
+            ]
+          }
+        },
+        "required": [
+          "evidence"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "scope": {
+            "const": "post_merge"
+          },
+          "verdict": {
+            "const": "REWORK"
+          }
+        },
+        "required": [
+          "scope",
+          "verdict"
+        ]
+      },
+      "then": {
+        "properties": {
+          "evidence": {
+            "properties": {
+              "live_smoke": {
+                "properties": {
+                  "calls": {
+                    "contains": {
+                      "properties": {
+                        "pass": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "pass"
+                      ]
+                    }
+                  }
+                }
+              }
             }
           }
         }
