@@ -13,12 +13,9 @@ from ._red_green_diff import (
     load_repo_behaviour_approvals,
 )
 from ._mutate_strengthen import verify_tests_only_strengthening
+from ._env_scrub import BLOCKED_ENV_PARTS, build_scrubbed_env
 
 _TAIL = 12000
-BLOCKED_ENV_PARTS = (
-    'TOKEN', 'SECRET', 'PASSWORD', 'CREDENTIAL', 'API_KEY',
-    'APIKEY', 'PRIVATE_KEY', 'PEM',
-)
 
 
 def _git(repo, *args):
@@ -188,19 +185,7 @@ def _validate_existing_approvals(labels):
 
 def _run(command, tree, timeout_s, pass_env=()):
     # Trusted commands require external filesystem and network isolation.
-    runtime = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'LD_LIBRARY_PATH',
-               'DYLD_LIBRARY_PATH', 'VIRTUAL_ENV', 'SSL_CERT_FILE')
-    env = {}
-    for key in os.environ:
-        if not (key in runtime or key.endswith(('_TEST_DSN', '_RUNTIME_DSN'))
-                or key in pass_env):
-            continue
-        upper = key.upper()
-        if upper.startswith('PYTHON') or any(part in upper for part in BLOCKED_ENV_PARTS):
-            continue
-        env[key] = os.environ[key]
-    env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1',
-               HOME=str(tree), TMPDIR=str(tree), TEMP=str(tree), TMP=str(tree))
+    env = build_scrubbed_env(tree, pass_env=pass_env)
     try:
         with subprocess.Popen(command, cwd=tree, env=env, start_new_session=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:

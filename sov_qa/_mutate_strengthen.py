@@ -7,12 +7,14 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import tokenize
 from pathlib import Path
 
+from ._env_scrub import build_scrubbed_env
 from ._red_green_diff import _is_test
 
 _TRACE_SCRIPT = r'''
@@ -1005,7 +1007,7 @@ def _status_from_inspect(passed, failures, errors, methods):
     return status, passed_set, clean_failures, error_set
 
 
-def _discover_test_methods_with_status(tree, selected_test_files=None):
+def _discover_test_methods_with_status(tree, selected_test_files=None, pass_env=()):
     """Discover via unittest.defaultTestLoader.discover in a subprocess.
 
     Returns (methods, ok, errors). ok is False -- and methods is [] -- on
@@ -1022,16 +1024,29 @@ def _discover_test_methods_with_status(tree, selected_test_files=None):
         if not selected:
             return [], True, []
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _DISCOVER_SCRIPT],
-            cwd=str(root), capture_output=True, text=True, timeout=120,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
-                 "PYTHONPATH": str(root.resolve())})
+        env = build_scrubbed_env(
+            root, pass_env=pass_env,
+            extra_env={"PYTHONPATH": str(root.resolve())})
+        with subprocess.Popen(
+                [sys.executable, "-c", _DISCOVER_SCRIPT],
+                cwd=str(root), env=env, start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=120)
+            except subprocess.TimeoutExpired as exc:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+                exc.output = stdout
+                exc.stderr = stderr
+                raise
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         return [], False, [f"discovery subprocess failed: {exc!r}"]
     if type(proc.returncode) is not int or proc.returncode != 0:
         return [], False, [f"discovery subprocess exit: {proc.returncode!r}"]
-    raw = proc.stdout or ""
+    raw = stdout or ""
     if not raw.strip():
         return [], False, ["discovery produced no result"]
     try:
@@ -1304,7 +1319,7 @@ def verify_tests_only_strengthening(base_tree, head_tree, new_methods, existing_
         try:
             with _disposable_tree(base_tree) as clean_base:
                 discovered_base_methods, _discovery_ok, _discovery_errors = (
-                    _discover_test_methods_with_status(clean_base))
+                    _discover_test_methods_with_status(clean_base, pass_env=pass_env))
                 if not _discovery_ok:
                     # Any discovery exception, _FailedTest, out-of-tree
                     # module, non-reconstructible test or pytest omission:
