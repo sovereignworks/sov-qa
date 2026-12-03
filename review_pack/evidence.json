@@ -61,6 +61,11 @@
       "id": "E12",
       "rule": "Freeze: during a feature freeze, a new-feature PR (not a rework or live-run bug fix) gets verdict FROZEN and no review.",
       "source": "Mark 2026-12-02: 'we have to actually execute all of SovWorks - otherwise we'll just stack up bug after bug'"
+    },
+    {
+      "id": "E13",
+      "rule": "Before merging, record the exact PR head SHA, the target main SHA, and evidence that the FULL suite passed on the prospective merge of those two commits. Keep E1's exact-head evidence, and link the integration result separately if it ran on a synthetic merge commit. Merge only through an operation that guarantees both SHAs still match when the merge is applied (head-guarded merge plus an unchanged-main check). Missing, stale or failing integration evidence blocks the merge. If either SHA changes, rerun the full suite on the new pair. A merge queue or 'require branch up to date' does this mechanically; until one exists, do it by hand.",
+      "source": "Helm 2026-12-03 after sov-agent #29 and #32, each green on base 48f897e1, turned main red together (f06017a9: #32 preflight refused the whole server for #29's test openrouter lane)"
     }
   ]
 }

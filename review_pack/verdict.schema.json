@@ -123,6 +123,16 @@
             "gate_stage": {
               "type": "string",
               "pattern": "\\S"
+            },
+            "tested_main_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Target main commit used for the full-suite integration result (E13)."
+            },
+            "integration_result_ref": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Where the full-suite integration result lives: a CI run URL, or a log reference for a hand run, for the pair (head_sha, tested_main_sha). The E13 merge check requires this and tested_main_sha, verifies the result passed, and checks that both SHAs still match live."
             }
           }
         },

@@ -63,7 +63,8 @@
         "exact_assertions_on_refusals",
         "cross_family_review",
         "no_weakened_or_removed_assertions",
-        "symlink_targets_stay_in_root"
+        "symlink_targets_stay_in_root",
+        "full_suite_green"
       ],
       "checklist": [
         "Every new refusal (raise/if guard) on a line the PR adds is killed by an assertion failure in the full suite. List survivors and crash-only mutants by file:kind@line.",

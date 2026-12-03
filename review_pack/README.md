@@ -5,9 +5,9 @@ This is what RM-Aule checked by hand, written down as data, so that scripts, CI 
 | File | What it is |
 |---|---|
 | `classes.json` | Code classes in strictness order: gate, security, broker-core, wiring, product, tests-only, docs. Each class has its bar (named checks) and a checklist of questions a reviewer must answer. |
-| `evidence.json` | Rules for what counts as evidence (E1 to E12). Example: a "verified" claim needs the Actions run URL for the exact head sha plus the gate stage line. |
+| `evidence.json` | Rules for what counts as evidence (E1 to E13). Example: a "verified" claim needs the Actions run URL for the exact head sha plus the gate stage line. |
 | `verdict.schema.json` | The JSON a reviewer returns: class, verdict, reviewer family and call_id, CI evidence, mutation survivors, live-smoke call ids, and findings. A GO with a blocking finding, or with CI not green, is invalid. |
-| `cases/*.json` | 23 real catches from 2026-11-28 to 2026-12-03. Each has the input, the tempting wrong answer, the expected verdict, and the rule that decides it. |
+| `cases/*.json` | 24 real catches from 2026-11-28 to 2026-12-03. Each has the input, the tempting wrong answer, the expected verdict, and the rule that decides it. |
 
 ## How a reviewer uses it
 1. Classify every changed file with `classes.json`. The PR takes the strictest class among its files.
