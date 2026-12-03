@@ -282,7 +282,7 @@
         "post_merge"
       ],
       "default": "pr",
-      "description": "pr = verdict on an open PR head. post_merge = verdict from the live smoke after merge (done_rule): a failed smoke is a blocking finding on the merged change."
+      "description": "pr = verdict on an open PR head (GO is the merge bar). post_merge = REWORK raised by a failed live smoke after merge (done_rule); post_merge verdicts are always REWORK."
     }
   },
   "allOf": [
@@ -488,10 +488,7 @@
       "then": {
         "properties": {
           "verdict": {
-            "enum": [
-              "GO",
-              "REWORK"
-            ]
+            "const": "REWORK"
           },
           "evidence": {
             "required": [
