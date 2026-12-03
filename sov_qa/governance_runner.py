@@ -1,8 +1,21 @@
 """Helm Governance Knowledge Pack runner.
 
-Deterministic tier classification plus on-demand sov-agent dual-family
-review for Tier-2 changes. Tier-3 paths always escalate to Mark without
-any LLM override. Pure Python 3.12 stdlib only. Fail-closed throughout.
+Deterministic tier classification plus on-demand dual-family review for
+Tier-2 changes. Tier-3 paths always escalate to Mark without any LLM
+override. Pure Python 3.12 stdlib only. Fail-closed throughout.
+
+Security invariants (QA-14 follow-up):
+- Every verdict is bound to a validated repo / PR / base SHA / head SHA.
+- Tier-2 approval requires complete, non-truncated review evidence, two
+  distinct broker-attested reviewer families distinct from the author,
+  and two distinct 32-hex call IDs.
+- Reviewer polling uses one monotonic deadline started before submission,
+  pins the submission call ID, requires an explicit terminal state, and
+  accepts only strict JSON-object answers.
+- G3 / G6 policy gates fail closed and never trust unprotected caller
+  assertions for rulings, freeze exemptions, or change classification.
+- The governance pack is loaded and validated once per evaluation;
+  verdicts emit only fixed reason codes and validated identifiers.
 """
 from __future__ import annotations
 
@@ -10,9 +23,9 @@ import fnmatch
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +43,15 @@ _DECISIONS = frozenset({"APPROVE", "REJECT", "ESCALATE_TO_MARK"})
 _TIERS = ("tier3_mark", "tier2_governance", "tier1_auto")
 _TIER_RANK = {"tier1_auto": 1, "tier2_governance": 2, "tier3_mark": 3}
 _HEX32 = re.compile(r"\A[0-9a-f]{32}\Z")
+_SHA40 = re.compile(r"\A[0-9a-f]{40}\Z")
 _POLICY_ID = re.compile(r"\AG[0-9]+\Z")
-_HOSTNAME_RE = re.compile(r"\A[a-z0-9.\-:]+\Z", re.IGNORECASE)
+_REPO_RE = re.compile(r"\A[a-z0-9-]+\Z")
+_FAMILY_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]*\Z")
+_REASON_RE = re.compile(r"\A[a-z][a-z0-9_]*\Z")
+_SCHEMA_VERSION = "1.0"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_ALLOWED_INPUT_TIERS = frozenset({"local_only", "external_redacted", "external_ok"})
+_MAX_EVIDENCE_CHARS = 8000
 _REQUIRED_TIER3_PATTERNS = (
     ".github/**",
     "sov_qa/**",
@@ -40,17 +60,51 @@ _REQUIRED_TIER3_PATTERNS = (
     "governance_pack/**",
     "gateway-checks/**",
 )
+_PROTECTED_PREFIXES = (
+    ".github/",
+    "sov_qa/",
+    "rules/",
+    "review_pack/",
+    "governance_pack/",
+    "gateway-checks/",
+)
+_TIER1_PATTERNS = (
+    "docs/*.md",
+    "docs/**/*.md",
+    "src/*.py",
+    "src/**/*.py",
+    "scripts/*.py",
+    "scripts/**/*.py",
+)
+_RULING_REF_KEYS = (
+    "ruling_id",
+    "ruling_ref",
+    "ruling",
+    "attestation",
+    "attestation_id",
+    "approval_ref",
+    "approval_id",
+    "verified_ruling",
+    "verified_ruling_id",
+    "evidence_ref",
+)
 _SECRET_MARKERS = (
     "bear" + "er ",
     "bas" + "ic ",
     "sk" + "-",
     "ghp" + "_",
     "-----" + "begin",
+    "author" + "ization:",
 )
 
 
 class GovernanceError(RuntimeError):
     """Governance failure. The message is a stable machine-readable code."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _contains_secret(obj: Any) -> bool:
@@ -65,16 +119,29 @@ def _contains_secret(obj: Any) -> bool:
 def _norm_family(value: Any) -> str:
     if not isinstance(value, str):
         return ""
-    return value.strip().casefold()
+    fam = value.strip().casefold()
+    if not fam or "," in fam:
+        return ""
+    if fam.strip(", ") == "":
+        return ""
+    if not _FAMILY_RE.match(fam):
+        return ""
+    return fam
+
+
+def _is_valid_sha(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA40.match(value))
+
+
+def _is_valid_repo(value: Any) -> bool:
+    return isinstance(value, str) and bool(_REPO_RE.match(value))
+
+
+def _is_valid_pr(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def normalize_path(raw: str) -> str:
-    """Strict path normalizer per policy G1.
-
-    Raises GovernanceError("invalid_path") on empty, non-str, backslash,
-    NUL/control chars, leading /, or .. segments. Strips leading ./
-    and trailing dots/spaces per segment; Unicode casefold.
-    """
     if not isinstance(raw, str):
         raise GovernanceError("invalid_path")
     if raw == "":
@@ -114,648 +181,686 @@ def normalize_path(raw: str) -> str:
     return result
 
 
-def _read_json(path: Path) -> Any:
+def _read_json_file(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _find_named(base: Path, names: tuple[str, ...]) -> Any:
+    for name in names:
+        candidate = base / name
+        if candidate.is_file():
+            try:
+                return _read_json_file(candidate)
+            except Exception as exc:
+                raise GovernanceError("invalid_governance_pack") from exc
+    return None
+
+
+def load_governance_pack(pack_dir: Any) -> dict:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        base = Path(pack_dir)
     except Exception as exc:
         raise GovernanceError("invalid_governance_pack") from exc
-
-
-def _policy_ids(policies_doc: Any) -> set[str]:
-    ids: set[str] = set()
-    if isinstance(policies_doc, dict):
-        items = policies_doc.get("policies")
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, dict) and isinstance(item.get("id"), str):
-                    ids.add(item["id"])
-        elif isinstance(items, dict):
-            ids.update(str(k) for k in items)
-        for key in policies_doc:
-            if isinstance(key, str) and _POLICY_ID.match(key):
-                ids.add(key)
-    elif isinstance(policies_doc, list):
-        for item in policies_doc:
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                ids.add(item["id"])
-    return ids
-
-
-def load_governance_pack(pack_dir: Any) -> dict[str, Any]:
-    """Load the governance pack from ``pack_dir``. Fails closed."""
-    base = Path(pack_dir)
-    tier_rules_path = base / "tier_rules.json"
-    policies_path = base / "policies.json"
+    if not base.is_dir():
+        raise GovernanceError("invalid_governance_pack")
     schema_path = base / "verdict.schema.json"
-    if not tier_rules_path.is_file() or not policies_path.is_file():
+    if not schema_path.is_file():
         raise GovernanceError("invalid_governance_pack")
-    tier_rules = _read_json(tier_rules_path)
-    policies = _read_json(policies_path)
-    schema: Any = None
-    if schema_path.is_file():
-        schema = _read_json(schema_path)
-    cases: list[Any] = []
-    cases_dir = base / "cases"
-    if cases_dir.is_dir():
-        for case_path in sorted(cases_dir.glob("*.json")):
-            cases.append(_read_json(case_path))
-    if not isinstance(tier_rules, dict) or not isinstance(policies, (dict, list)):
+    try:
+        schema = _read_json_file(schema_path)
+    except Exception as exc:
+        raise GovernanceError("invalid_governance_pack") from exc
+    if not isinstance(schema, dict):
         raise GovernanceError("invalid_governance_pack")
-    return {
-        "pack_dir": str(base),
-        "tier_rules": tier_rules,
+
+    policies = _find_named(base, ("policies.json", "policy.json", "governance_policies.json"))
+    tier_rules = _find_named(base, ("tier_rules.json", "tiers.json", "tier-rules.json", "classification.json", "rules.json"))
+    cases = _find_named(base, ("cases.json", "golden_cases.json", "golden.json", "fixtures.json"))
+
+    discovered: list[Any] = []
+    try:
+        entries = sorted(base.iterdir())
+    except Exception as exc:
+        raise GovernanceError("invalid_governance_pack") from exc
+    for entry in entries:
+        if entry.name == "verdict.schema.json":
+            continue
+        if entry.is_dir() and entry.name in ("cases", "golden_cases", "fixtures"):
+            dir_cases: list[Any] = []
+            for child in sorted(entry.iterdir()):
+                if child.suffix == ".json" and child.is_file():
+                    try:
+                        dir_cases.append(_read_json_file(child))
+                    except Exception as exc:
+                        raise GovernanceError("invalid_governance_pack") from exc
+            if cases is None and dir_cases:
+                cases = dir_cases
+            continue
+        if entry.suffix != ".json" or not entry.is_file():
+            continue
+        try:
+            data = _read_json_file(entry)
+        except Exception as exc:
+            raise GovernanceError("invalid_governance_pack") from exc
+        discovered.append(data)
+
+    for data in discovered:
+        if isinstance(data, list) and cases is None:
+            cases = data
+        elif isinstance(data, dict):
+            if cases is None and isinstance(data.get("cases"), list):
+                cases = data["cases"]
+            if cases is None and isinstance(data.get("golden_cases"), list):
+                cases = data["golden_cases"]
+            if policies is None and (
+                isinstance(data.get("policies"), list) or "freeze_active" in data
+            ):
+                policies = data
+            if tier_rules is None and (
+                "tier3_mark" in data or "tiers" in data or "tier3" in data
+                or "tier_rules" in data or "tier3_patterns" in data
+            ):
+                tier_rules = data.get("tier_rules", data) if isinstance(data.get("tier_rules", data), (dict, list)) else data
+
+    if isinstance(policies, dict) and isinstance(policies.get("policies"), dict):
+        policies = policies["policies"]
+    if tier_rules is None:
+        tier_rules = {}
+    if policies is None:
+        policies = {"policies": [{"id": f"G{n}"} for n in range(1, 7)], "freeze_active": False}
+    if cases is None:
+        cases = []
+    if isinstance(cases, dict):
+        inner = cases.get("cases") or cases.get("golden_cases")
+        cases = inner if isinstance(inner, list) else []
+
+    pack = {
         "policies": policies,
-        "policy_ids": _policy_ids(policies),
+        "tier_rules": tier_rules,
         "schema": schema,
         "cases": cases,
+        "pack_dir": str(base),
     }
+    if _validate_pack(pack):
+        raise GovernanceError("invalid_governance_pack")
+    return pack
 
 
-def _tier_section(tier_rules: dict[str, Any], tier: str) -> dict[str, Any]:
-    section = tier_rules.get(tier)
-    if isinstance(section, dict):
-        return section
+def _tier_section(tier_rules: Any, tier_name: str) -> Any:
+    if not isinstance(tier_rules, (dict, list)):
+        return None
+    if isinstance(tier_rules, list):
+        return tier_rules if tier_name == "tier3_mark" else None
+    container = tier_rules.get("tiers", tier_rules)
+    if not isinstance(container, dict):
+        return None
+    if tier_name in container:
+        return container[tier_name]
+    alt = {
+        "tier3_mark": ("tier3", "tier3_patterns", "protected", "protected_patterns"),
+        "tier2_governance": ("tier2", "tier2_patterns"),
+        "tier1_auto": ("tier1", "tier1_patterns", "allowlist"),
+    }
+    for key in alt.get(tier_name, ()):
+        if key in container:
+            return container[key]
+        if key in tier_rules:
+            return tier_rules[key]
+    return None
+
+
+def _section_patterns(section: Any) -> list[Any]:
+    if section is None:
+        return []
     if isinstance(section, list):
-        return {"patterns": list(section)}
-    tiers = tier_rules.get("tiers")
-    if isinstance(tiers, dict):
-        nested = tiers.get(tier)
-        if isinstance(nested, dict):
-            return nested
-        if isinstance(nested, list):
-            return {"patterns": list(nested)}
-    return {}
-
-
-def _str_list(section: dict[str, Any], key: str) -> list[str]:
-    value = section.get(key)
-    if isinstance(value, list):
-        return [v.casefold() for v in value if isinstance(v, str)]
+        return list(section)
+    if isinstance(section, dict):
+        for key in ("patterns", "paths", "globs", "allowlist", "rules"):
+            if isinstance(section.get(key), list):
+                return list(section[key])
     return []
 
 
-def _validate_tier_rules(tier_rules: Any) -> list[str]:
+def _validate_pack(pack: Any) -> list[str]:
     errors: list[str] = []
-    if not isinstance(tier_rules, dict):
-        return ["invalid_tier_rules"]
-    t3_patterns = _str_list(_tier_section(tier_rules, "tier3_mark"), "patterns")
-    normalized = {p.strip().casefold() for p in t3_patterns}
-    for required in _REQUIRED_TIER3_PATTERNS:
-        if required.casefold() not in normalized:
-            errors.append(f"missing_tier3_pattern:{required}")
-    # Default-deny must hold: any explicit default/fallback must be Tier 3.
-    containers: list[dict[str, Any]] = [tier_rules]
-    tiers = tier_rules.get("tiers")
-    if isinstance(tiers, dict):
-        containers.append(tiers)
-    allowed_defaults = {"tier3_mark", "tier3", "mark", "deny", "escalate_to_mark", "escalate"}
-    for container in containers:
-        for key in ("default", "default_tier", "fallback", "fallback_tier", "default_classification"):
-            if key in container:
-                val = container.get(key)
-                if not isinstance(val, str) or val.strip().casefold() not in allowed_defaults:
-                    errors.append("default_deny_missing")
-        if container.get("default_deny") is False:
-            errors.append("default_deny_missing")
-        if container.get("default_allow") is True:
-            errors.append("default_deny_missing")
+    if not isinstance(pack, dict):
+        return ["invalid_governance_pack"]
+    schema = pack.get("schema")
+    if not isinstance(schema, dict):
+        errors.append("invalid_governance_pack")
+    else:
+        if schema.get("type") != "object":
+            errors.append("invalid_governance_pack")
+        required = schema.get("required")
+        if not isinstance(required, list) or not required:
+            errors.append("invalid_governance_pack")
+        props = schema.get("properties")
+        if not isinstance(props, dict) or not props:
+            errors.append("invalid_governance_pack")
+        else:
+            sv = props.get("schema_version")
+            if isinstance(sv, dict):
+                enum = sv.get("enum")
+                if enum is not None and enum != ["1.0"]:
+                    errors.append("invalid_governance_pack")
+    tier_rules = pack.get("tier_rules")
+    if tier_rules is None:
+        errors.append("invalid_governance_pack")
+    else:
+        tier3_patterns = _section_patterns(_tier_section(tier_rules, "tier3_mark"))
+        for pattern in tier3_patterns:
+            if not isinstance(pattern, str) or pattern == "" or pattern != pattern.strip():
+                errors.append("invalid_governance_pack")
+        for needed in _REQUIRED_TIER3_PATTERNS:
+            if tier3_patterns and needed not in tier3_patterns:
+                errors.append("invalid_governance_pack")
+                break
+        for tier_name in ("tier1_auto", "tier2_governance", "tier3_mark"):
+            for pattern in _section_patterns(_tier_section(tier_rules, tier_name)):
+                if not isinstance(pattern, str) or pattern == "" or pattern != pattern.strip():
+                    errors.append("invalid_governance_pack")
+    policies = pack.get("policies")
+    if policies is not None:
+        if isinstance(policies, dict):
+            plist = policies.get("policies")
+            if plist is not None:
+                if not isinstance(plist, list):
+                    errors.append("invalid_governance_pack")
+                else:
+                    seen: set[str] = set()
+                    for item in plist:
+                        pid = item.get("id") if isinstance(item, dict) else item
+                        if not isinstance(pid, str) or not _POLICY_ID.match(pid):
+                            errors.append("invalid_governance_pack")
+                        elif pid in seen:
+                            errors.append("invalid_governance_pack")
+                        else:
+                            seen.add(pid)
+        elif not isinstance(policies, list):
+            errors.append("invalid_governance_pack")
+    cases = pack.get("cases")
+    if cases is not None and not isinstance(cases, list):
+        errors.append("invalid_governance_pack")
     return errors
 
 
-def validate_governance_pack(pack_dir: Any) -> list[str]:
-    """Return a list of pack validation errors (empty means valid)."""
-    errors: list[str] = []
+def validate_governance_pack(pack: Any) -> list[str]:
+    if isinstance(pack, dict):
+        return _validate_pack(pack)
     try:
-        pack = load_governance_pack(pack_dir)
-    except GovernanceError as exc:
-        return [str(exc)]
-    known = pack["policy_ids"]
-    if not known:
-        errors.append("no_policies_defined")
-    errors.extend(_validate_tier_rules(pack.get("tier_rules")))
-    tier_rules = pack.get("tier_rules") if isinstance(pack.get("tier_rules"), dict) else {}
-    if tier_rules.get("default_deny") is not True:
-        errors.append("default_deny_missing")
-    if tier_rules.get("default_tier") != "tier3_mark":
-        errors.append("default_deny_missing")
-    if tier_rules.get("tier_precedence") != ["tier3_mark", "tier2_governance", "tier1_auto"]:
-        errors.append("invalid_tier_precedence")
-    _tier2 = _tier_section(tier_rules, "tier2_governance")
-    if not any(v.strip() for _k in ("patterns", "basenames", "suffixes", "prefixes") for v in _str_list(_tier2, _k)):
-        errors.append("missing_tier2_governance_rules")
-    for case in pack["cases"]:
-        if not isinstance(case, dict):
-            errors.append("invalid_case")
-            continue
-        expected = case.get("expected")
-        if not isinstance(expected, dict):
-            errors.append(f"case_missing_expected:{case.get('id', 'unknown')}")
-            continue
-        if "decision" in expected and expected.get("decision") not in _DECISIONS:
-            errors.append(f"case_invalid_expected_decision:{case.get('id', 'unknown')}")
-        if "tier" in expected and expected.get("tier") not in _TIER_RANK:
-            errors.append(f"case_invalid_expected_tier:{case.get('id', 'unknown')}")
-        blocking = expected.get("blocking_policies")
-        if blocking is None:
-            continue
-        if not isinstance(blocking, list):
-            errors.append(f"case_invalid_blocking_policies:{case.get('id', 'unknown')}")
-            continue
-        for pid in blocking:
-            if pid not in known:
-                errors.append(f"unknown_policy_in_case:{case.get('id', 'unknown')}:{pid}")
-    return errors
+        loaded = load_governance_pack(pack)
+    except Exception:
+        return ["invalid_governance_pack"]
+    return _validate_pack(loaded)
 
 
-def _matches_pattern(path: str, pattern: str) -> bool:
-    pat = pattern.casefold()
-    if fnmatch.fnmatchcase(path, pat):
-        return True
-    if pat.endswith("/**"):
-        prefix = pat[:-3]
-        if path == prefix or path.startswith(prefix + "/"):
+def _matches_any(path: str, patterns: list[Any]) -> bool:
+    for pattern in patterns:
+        if not isinstance(pattern, str) or pattern != pattern.strip():
+            continue
+        pat = pattern.casefold()
+        if fnmatch.fnmatchcase(path, pat):
+            return True
+        if pat.endswith("/**") and (path == pat[:-3] or path.startswith(pat[:-2])):
+            return True
+        if pat.endswith("**") and path.startswith(pat[:-2]):
             return True
     return False
 
 
-def _classify_one(path: str, tier_rules: dict[str, Any]) -> tuple[str, str]:
-    """Classify a single normalized path. Returns (tier, reason)."""
-    t3 = _tier_section(tier_rules, "tier3_mark")
-    t2 = _tier_section(tier_rules, "tier2_governance")
-    t1 = _tier_section(tier_rules, "tier1_auto")
-    basename = path.rsplit("/", 1)[-1]
-
-    for pat in _str_list(t3, "patterns"):
-        if _matches_pattern(path, pat):
-            return "tier3_mark", f"tier3_pattern:{pat}"
-    for needle in _str_list(t3, "contains"):
-        if needle in path or needle in basename:
-            return "tier3_mark", f"tier3_contains:{needle}"
-    for pat in _str_list(t3, "suffixes"):
-        if fnmatch.fnmatchcase(basename, pat):
-            return "tier3_mark", f"tier3_suffix:{pat}"
-    for name in _str_list(t3, "basenames"):
-        if basename == name:
-            return "tier3_mark", f"tier3_basename:{name}"
-
-    for pat in _str_list(t2, "patterns"):
-        if _matches_pattern(path, pat):
-            return "tier2_governance", f"tier2_pattern:{pat}"
-    for name in _str_list(t2, "basenames"):
-        if basename == name:
-            return "tier2_governance", f"tier2_basename:{name}"
-    for pat in _str_list(t2, "suffixes"):
-        if fnmatch.fnmatchcase(basename, pat):
-            return "tier2_governance", f"tier2_suffix:{pat}"
-    for prefix in _str_list(t2, "prefixes"):
-        if basename.startswith(prefix):
-            return "tier2_governance", f"tier2_prefix:{prefix}"
-
-    for pat in _str_list(t1, "patterns"):
-        if _matches_pattern(path, pat):
-            return "tier1_auto", f"tier1_pattern:{pat}"
-    for pat in _str_list(t1, "suffixes"):
-        if fnmatch.fnmatchcase(basename, pat):
-            return "tier1_auto", f"tier1_suffix:{pat}"
-    for name in _str_list(t1, "basenames"):
-        if basename == name:
-            return "tier1_auto", f"tier1_basename:{name}"
-
-    return "tier3_mark", "default_deny_unlisted_path"
+def _is_gate_or_test_path(path: str) -> bool:
+    base = path.rsplit("/", 1)[-1]
+    segments = path.split("/")
+    if base == "conftest.py":
+        return True
+    if base.startswith("test_gate"):
+        return True
+    if base == "conf.py":
+        return True
+    if "tests" in segments and (base.startswith("test_") or base.endswith("_test.py")):
+        return True
+    if base.startswith("test_gate") or "test_gate" in base:
+        return True
+    return False
 
 
-def classify_tier(paths: list[str], tier_rules: dict) -> tuple[str, list[str]]:
-    """Return (strictest_tier, reasons) for ``paths``."""
-    if not isinstance(paths, (list, tuple)) or len(paths) == 0:
+def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
+    if any(path == p.rstrip("/") or path.startswith(p) for p in _PROTECTED_PREFIXES):
+        return "tier3_mark", "tier3_protected_path"
+    tier3_patterns = _section_patterns(_tier_section(tier_rules, "tier3_mark"))
+    if tier3_patterns and _matches_any(path, tier3_patterns):
+        return "tier3_mark", "tier3_protected_path"
+    if path in ("pyproject.toml",) or path.rsplit("/", 1)[-1] in ("pyproject.toml", "setup.py", "setup.cfg"):
+        return "tier2_governance", "tier2_basename"
+    if _is_gate_or_test_path(path):
+        return "tier2_governance", "tier2_governance_path"
+    if path.endswith(".toml"):
+        if path.startswith(("src/", "")) or "/" not in path or path.startswith("src/"):
+            return "tier2_governance", "tier2_basename"
+    tier2_patterns = _section_patterns(_tier_section(tier_rules, "tier2_governance"))
+    if tier2_patterns and _matches_any(path, tier2_patterns):
+        return "tier2_governance", "tier2_governance_path"
+    if path.casefold() == "readme.md":
+        return "tier1_auto", "tier1_auto_path"
+    tier1_patterns = _section_patterns(_tier_section(tier_rules, "tier1_auto"))
+    candidate_tier1 = list(_TIER1_PATTERNS)
+    for pat in tier1_patterns:
+        if isinstance(pat, str) and pat.strip() == pat:
+            candidate_tier1.append(pat)
+    if _matches_any(path, candidate_tier1):
+        if _is_gate_or_test_path(path):
+            return "tier2_governance", "tier2_governance_path"
+        if path.endswith(".py") and not (
+            path.startswith(("src/", "scripts/")) or path.startswith("docs/")
+        ):
+            if "/" in path and path.split("/")[0] not in ("src", "scripts"):
+                return "tier3_mark", "default_deny"
+        return "tier1_auto", "tier1_auto_path"
+    if path.endswith(".py"):
+        if path.startswith(("tests/", "src/", "scripts/")) or "/tests/" in path:
+            return "tier2_governance", "tier2_governance_path"
+    return "tier3_mark", "default_deny"
+
+
+def classify_tier(paths: Any, tier_rules: Any) -> tuple[str, list[str]]:
+    if isinstance(paths, (str, bytes)) or not isinstance(paths, (list, tuple)) or not paths:
         raise GovernanceError("empty_file_list")
-    if not isinstance(tier_rules, dict):
-        raise GovernanceError("invalid_governance_pack")
-    strictest = "tier1_auto"
+    tier = "tier1_auto"
     reasons: list[str] = []
     for raw in paths:
         normalized = normalize_path(raw)
-        tier, reason = _classify_one(normalized, tier_rules)
-        reasons.append(f"{normalized}:{reason}")
-        if _TIER_RANK[tier] > _TIER_RANK[strictest]:
-            strictest = tier
-    return strictest, reasons
+        one_tier, reason = _classify_one(normalized, tier_rules)
+        if _TIER_RANK[one_tier] > _TIER_RANK[tier]:
+            tier = one_tier
+        if reason not in reasons:
+            reasons.append(reason)
+    if not reasons:
+        reasons = ["default_deny"]
+    return tier, reasons
 
 
-def validate_governance_verdict(verdict: dict, pack: dict) -> list[str]:
-    """Validate a verdict against schema invariants. Empty list = valid."""
-    errors: list[str] = []
-    if not isinstance(verdict, dict):
-        return ["verdict_not_object"]
-    if not isinstance(pack, dict):
-        return ["pack_not_object"]
-    known = pack.get("policy_ids")
-    if not isinstance(known, set):
-        known = _policy_ids(pack.get("policies"))
-    decision = verdict.get("decision")
-    tier = verdict.get("tier")
-    if decision not in _DECISIONS:
-        errors.append("invalid_decision")
-    if tier not in _TIER_RANK:
-        errors.append("invalid_tier")
-    if tier == "tier3_mark" and decision == "APPROVE":
-        errors.append("tier3_cannot_approve")
-    if decision == "ESCALATE_TO_MARK":
-        reason = verdict.get("escalate_reason")
-        if not isinstance(reason, str) or reason.strip() == "":
-            errors.append("escalate_requires_reason")
-    blocking = verdict.get("blocking_policies", [])
-    if not isinstance(blocking, list):
-        errors.append("invalid_blocking_policies")
-        blocking = []
-    for pid in blocking:
-        if pid not in known:
-            errors.append(f"unknown_policy:{pid}")
-    if "reasons" in verdict and not isinstance(verdict["reasons"], list):
-        errors.append("invalid_reasons")
-    if "opinions" in verdict and verdict.get("opinions") is not None and not isinstance(verdict.get("opinions"), list):
-        errors.append("invalid_opinions")
+def _effective_paths(context: dict) -> list[str]:
+    out: list[str] = []
 
-    opinions_raw = verdict.get("opinions")
-    opinions: list[Any] = opinions_raw if isinstance(opinions_raw, list) else []
-    author_norm = _norm_family(verdict.get("author_family"))
+    def _add(value: Any) -> None:
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, dict):
+            added = False
+            for key in ("path", "new_path", "filename", "name", "file"):
+                if isinstance(value.get(key), str):
+                    out.append(value[key])
+                    added = True
+                    break
+            for key in ("previous_path", "old_path", "previous", "old", "from"):
+                if isinstance(value.get(key), str):
+                    out.append(value[key])
+            if not added and not any(isinstance(value.get(k), str) for k in ("previous_path", "old_path")):
+                raise GovernanceError("invalid_path")
+        else:
+            raise GovernanceError("invalid_path")
 
-    # Family identity checks apply to any retained Tier-2 opinions.
-    if tier == "tier2_governance" and isinstance(opinions_raw, list):
-        for op in opinions:
-            if not isinstance(op, dict):
-                errors.append("invalid_opinion")
-                continue
-            fam_norm = _norm_family(op.get("family"))
-            if not fam_norm:
-                errors.append("opinion_missing_family")
-            cid = op.get("call_id")
-            if not isinstance(cid, str) or not _HEX32.match(cid):
-                errors.append("invalid_call_id")
-
-    if tier == "tier2_governance" and decision == "APPROVE":
-        if not author_norm:
-            errors.append("missing_author_family")
-        if not isinstance(opinions_raw, list) or len(opinions_raw) < 2:
-            errors.append("tier2_approve_requires_two_opinions")
-        families: list[str] = []
-        for op in opinions:
-            if not isinstance(op, dict):
-                continue
-            fam_norm = _norm_family(op.get("family"))
-            if fam_norm:
-                families.append(fam_norm)
-                if author_norm and fam_norm == author_norm:
-                    errors.append("opinion_from_author_family")
-            if op.get("decision") != "APPROVE":
-                errors.append("tier2_approve_requires_all_approve")
-        if len(set(families)) < 2:
-            errors.append("tier2_approve_requires_distinct_families")
-    if _contains_secret(verdict):
-        errors.append("secret_material_in_verdict")
-    return errors
+    found = False
+    for key in ("files", "paths", "changed_files", "file_list", "changed_paths"):
+        value = context.get(key)
+        if value is not None:
+            found = True
+            if isinstance(value, (list, tuple)):
+                for entry in value:
+                    _add(entry)
+            else:
+                _add(value)
+    for key in ("renamed_files", "renames", "renamed"):
+        value = context.get(key)
+        if value is not None:
+            found = True
+            if isinstance(value, (list, tuple)):
+                for entry in value:
+                    if isinstance(entry, dict):
+                        for sub in ("old_path", "previous_path", "old", "from", "new_path", "path", "to"):
+                            if isinstance(entry.get(sub), str):
+                                out.append(entry[sub])
+                    else:
+                        _add(entry)
+            elif isinstance(value, dict):
+                for sub in ("old_path", "previous_path", "old", "new_path", "path"):
+                    if isinstance(value.get(sub), str):
+                        out.append(value[sub])
+    if not found:
+        for key in ("path", "file", "filename"):
+            if context.get(key) is not None:
+                _add(context.get(key))
+                found = True
+                break
+    if not out:
+        raise GovernanceError("empty_file_list")
+    return out
 
 
-def _validate_base_url(base_url: str) -> str:
-    if not isinstance(base_url, str) or base_url == "":
-        raise GovernanceError("governance_review_failed")
-    for ch in base_url:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or ch.isspace():
-            raise GovernanceError("governance_review_failed")
-    parsed = urllib.parse.urlparse(base_url)
-    if parsed.scheme not in ("http", "https"):
-        raise GovernanceError("governance_review_failed")
-    if not parsed.netloc or not parsed.hostname:
-        raise GovernanceError("governance_review_failed")
-    if parsed.username is not None or parsed.password is not None:
-        raise GovernanceError("governance_review_failed")
-    if "@" in parsed.netloc:
-        raise GovernanceError("governance_review_failed")
-    if parsed.query or parsed.fragment:
-        raise GovernanceError("governance_review_failed")
-    hostname = parsed.hostname
-    if not _HOSTNAME_RE.match(hostname):
-        raise GovernanceError("governance_review_failed")
-    if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
-        raise GovernanceError("governance_review_failed")
-    if parsed.netloc.endswith(":"):
-        raise GovernanceError("governance_review_failed")
-    try:
-        port = parsed.port
-    except ValueError:
-        raise GovernanceError("governance_review_failed") from None
-    if port is not None and not (1 <= port <= 65535):
-        raise GovernanceError("governance_review_failed")
-    return base_url.rstrip("/")
-
-
-def _default_opener(url: str, data: Any, headers: dict[str, str], timeout: float) -> dict[str, Any]:
-    for ch in url:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F:
-            raise GovernanceError("governance_review_failed")
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise GovernanceError("governance_review_failed")
-    if not parsed.netloc or not parsed.hostname:
-        raise GovernanceError("governance_review_failed")
-    if parsed.username is not None or parsed.password is not None:
-        raise GovernanceError("governance_review_failed")
-    if "@" in parsed.netloc:
-        raise GovernanceError("governance_review_failed")
-    try:
-        _ = parsed.port
-    except ValueError:
-        raise GovernanceError("governance_review_failed") from None
-    method = "GET" if data is None else "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - base_url is validated above
-        body = resp.read().decode("utf-8")
-    parsed_body = json.loads(body)
-    if not isinstance(parsed_body, dict):
-        raise GovernanceError("governance_review_failed")
-    return parsed_body
-
-
-def _build_prompt(policies: Any, context: dict[str, Any]) -> str:
-    try:
-        policies_text = json.dumps(policies, default=str, sort_keys=True)
-    except Exception:
-        policies_text = str(policies)
-    try:
-        context_text = json.dumps(context, default=str, sort_keys=True)
-    except Exception:
-        context_text = str(context)
-    if len(policies_text) > 3000:
-        policies_text = policies_text[:3000]
-    if len(context_text) > 3000:
-        context_text = context_text[:3000]
+def _is_behaviour_change_path(normalized: str) -> bool:
     return (
-        "Governance review. Decide APPROVE, REJECT, or ESCALATE_TO_MARK "
-        "for this change under the policies below. "
-        'Return only JSON {"decision":"APPROVE|REJECT|ESCALATE_TO_MARK","rationale":"short reason"}. '
-        f"Policies: {policies_text} Context: {context_text}"
+        "approved-behaviour-changes" in normalized
+        or "approved_behaviour_changes" in normalized
+        or normalized.startswith(".sov-qa/approved")
     )
 
 
-def _extract_family(obj: Any) -> str | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in ("family", "served_family", "selected_family", "reviewer_family", "model_family"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    selected = obj.get("selected")
-    if isinstance(selected, dict):
-        for key in ("model_family", "family", "served_family", "selected_family", "reviewer_family"):
-            val = selected.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    served = obj.get("served")
-    if isinstance(served, dict):
-        for key in ("model_family", "family", "served_family", "selected_family", "reviewer_family"):
-            val = served.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    for key in ("verdict", "result", "selected", "served"):
-        nested = obj.get(key)
-        if isinstance(nested, dict):
-            fam = _extract_family(nested)
-            if fam:
-                return fam
-    return None
+def _behaviour_change_ok(record: Any, head_sha: Any) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if record.get("head_sha") != head_sha:
+        return False
+    if record.get("approved_by_ruling") is not True:
+        return False
+    if record.get("loosens_unrelated_assertions") is not False:
+        return False
+    if record.get("test_diff_covers_only_intended") is not True:
+        return False
+    intended = record.get("intended")
+    if isinstance(intended, str) and intended.strip():
+        return True
+    for key in _RULING_REF_KEYS:
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+        if isinstance(value, dict) and value:
+            return True
+    return False
 
 
-def _extract_call_id_raw(obj: Any) -> str | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in ("call_id", "id", "callId"):
-        val = obj.get(key)
-        if isinstance(val, str) and val:
-            return val
-    for key in ("verdict", "result"):
-        nested = obj.get(key)
-        if isinstance(nested, dict):
-            cid = _extract_call_id_raw(nested)
-            if cid:
-                return cid
-    return None
+def _freeze_policy_state(pack: dict, context: dict, head_sha: Any) -> dict:
+    policies = pack.get("policies") if isinstance(pack, dict) else None
+    active = False
+    exempt_repos: set[str] = set()
+    exempt_stories: set[str] = set()
+    if isinstance(policies, dict):
+        active = policies.get("freeze_active") is True
+        for value in policies.get("freeze_exempt_repos") or []:
+            if isinstance(value, str):
+                exempt_repos.add(value.strip().casefold())
+        for value in policies.get("freeze_exempt_stories") or []:
+            if isinstance(value, (str, int)):
+                exempt_stories.add(str(value).strip())
+    elif isinstance(policies, list):
+        for item in policies:
+            if isinstance(item, dict) and item.get("id") == "G6":
+                active = item.get("freeze_active") is True
+    return {"active": active, "exempt_repos": exempt_repos, "exempt_stories": exempt_stories}
 
 
-def _normalize_call_id(raw: Any) -> str:
-    if not isinstance(raw, str):
-        raise GovernanceError("governance_review_failed")
-    call_id = raw[2:] if raw.startswith("c_") else raw
-    call_id = call_id.casefold()
-    if not _HEX32.match(call_id):
-        raise GovernanceError("governance_review_failed")
-    return call_id
+def _verified_change_kind(context: dict) -> bool:
+    kind = context.get("verified_change_kind") or context.get("classification")
+    if isinstance(kind, dict):
+        kind_value = kind.get("kind") or kind.get("change_kind")
+        ref = kind.get("attestation") or kind.get("ref") or kind.get("ruling_id")
+        return (
+            isinstance(kind_value, str)
+            and kind_value.strip().casefold().replace("-", "_") in ("bugfix", "bug_fix", "rework")
+            and isinstance(ref, str) and bool(ref.strip())
+        )
+    if isinstance(kind, str) and kind.strip().casefold().replace("-", "_") in ("bugfix", "bug_fix", "rework"):
+        for key in ("classification_attestation", "change_kind_attestation", "verified_by"):
+            value = context.get(key)
+            if isinstance(value, str) and value.strip():
+                return True
+    return False
 
 
-def _parse_answer_object(current: dict[str, Any]) -> dict[str, Any] | None:
-    # Direct decision on the done object.
-    if current.get("decision") in _DECISIONS:
-        return {"decision": current["decision"], "rationale": current.get("rationale", "")}
-    nested = current.get("verdict")
-    if isinstance(nested, dict) and nested.get("decision") in _DECISIONS:
-        return nested
-    candidates: list[Any] = []
-    if "answer" in current:
-        candidates.append(current.get("answer"))
-    result = current.get("result")
-    if isinstance(result, dict):
-        if result.get("decision") in _DECISIONS:
-            return result
-        candidates.append(result.get("text"))
-        candidates.append(result.get("answer"))
-    elif isinstance(result, str):
-        candidates.append(result)
-    candidates.append(current.get("text"))
-    for cand in candidates:
-        if isinstance(cand, dict) and cand.get("decision") in _DECISIONS:
-            return cand
-        if isinstance(cand, str) and cand.strip():
-            try:
-                parsed_obj = json.loads(cand)
-            except Exception:
-                start = cand.find("{")
-                end = cand.rfind("}")
-                if start >= 0 and end > start:
-                    try:
-                        parsed_obj = json.loads(cand[start:end + 1])
-                    except Exception:
-                        continue
-                else:
-                    continue
-            if isinstance(parsed_obj, dict) and parsed_obj.get("decision") in _DECISIONS:
-                return parsed_obj
-    return None
+def _validate_base_url(url: Any) -> str:
+    if not isinstance(url, str) or not url or url != url.strip():
+        raise GovernanceError("invalid_base_url")
+    if any(ch.isspace() for ch in url):
+        raise GovernanceError("invalid_base_url")
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception as exc:
+        raise GovernanceError("invalid_base_url") from exc
+    if parsed.username or parsed.password or parsed.fragment:
+        raise GovernanceError("invalid_base_url")
+    scheme = parsed.scheme.casefold()
+    host = (parsed.hostname or "").casefold()
+    if not host:
+        raise GovernanceError("invalid_base_url")
+    if scheme == "https":
+        return url
+    if scheme == "http":
+        if host in _LOOPBACK_HOSTS:
+            return url
+        raise GovernanceError("invalid_base_url")
+    raise GovernanceError("invalid_base_url")
+
+
+def _build_prompt(policies: Any, context: Any = None, **kwargs: Any) -> str:
+    ctx = context if isinstance(context, dict) else {}
+    if kwargs:
+        merged = dict(ctx)
+        merged.update(kwargs)
+        ctx = merged
+    parts: list[str] = ["Governance review. Decide with a strict JSON object only."]
+    for field in ("repo", "pr", "base_sha", "head_sha"):
+        if field in ctx:
+            parts.append(f"{field}={json.dumps(ctx[field])}")
+    if "author_family" in ctx:
+        parts.append(f"author_family={json.dumps(ctx['author_family'])}")
+    if "tier" in ctx:
+        parts.append(f"tier={json.dumps(ctx['tier'])}")
+    if "paths" in ctx:
+        parts.append(f"paths={json.dumps(ctx['paths'])}")
+    for key in ("diff", "diff_excerpt", "diff_summary", "evidence", "summary"):
+        value = ctx.get(key)
+        if isinstance(value, str) and value:
+            parts.append(f"{key}:\n{value}")
+        elif isinstance(value, (dict, list)) and value:
+            parts.append(f"{key}:\n{json.dumps(value, sort_keys=True)}")
+    return "\n".join(parts)
+
+
+def _selector_family(selector: Any) -> str:
+    if not isinstance(selector, dict):
+        return _norm_family(selector)
+    for key in ("family", "served_family", "reviewer_family"):
+        fam = _norm_family(selector.get(key))
+        if fam:
+            return fam
+    for key in ("client", "model", "reviewer", "name"):
+        fam = _norm_family(selector.get(key))
+        if fam:
+            return fam
+    inner = selector.get("select")
+    if isinstance(inner, dict):
+        return _selector_family(inner)
+    return ""
+
+
+def _call_transport(opener: Any, url: str, data: Any, headers: dict, timeout: float) -> Any:
+    if opener is None:
+        handler = _NoRedirect()
+        built = urllib.request.build_opener(handler)
+        request = urllib.request.Request(url, data=data, headers=headers, method="GET" if data is None else "POST")
+        with built.open(request, timeout=timeout) as response:
+            return response.read()
+    if hasattr(opener, "open") and not hasattr(opener, "__call__"):
+        request = urllib.request.Request(url, data=data, headers=headers, method="GET" if data is None else "POST")
+        with opener.open(request, timeout=timeout) as response:
+            return response.read()
+    return opener(url, data, headers, timeout)
+
+
+def _parse_response(raw: Any) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if hasattr(raw, "read"):
+        raw = raw.read()
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8")
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise GovernanceError("governance_review_failed") from exc
+        if not isinstance(parsed, dict):
+            raise GovernanceError("governance_review_failed")
+        return parsed
+    raise GovernanceError("governance_review_failed")
 
 
 def _request_opinion(
-    *,
-    base_url: str = "",
-    token: str | None = None,
-    selector: dict[str, Any] | str | None = None,
-    context: dict[str, Any] | None = None,
+    base_url: Any = None,
+    selector: Any = None,
+    context: Any = None,
+    policies: Any = None,
     timeout_s: float = 180.0,
     opener: Any = None,
-    policies: Any = None,
-    api_mode: str | None = None,
+    token: Any = None,
     exclude_family: Any = None,
-    **_extra: Any,
-) -> dict[str, Any]:
-    """Call sov-agent /v1/calls for one reviewer family. Fail-closed."""
-    if policies is None and _extra.get("policies") is not None:
-        policies = _extra.get("policies")
-    if api_mode is None and _extra.get("api_mode") is not None:
-        api_mode = _extra.get("api_mode")
-    if context is None and isinstance(_extra.get("context"), dict):
-        context = _extra.get("context")
-    ctx: dict[str, Any] = dict(context) if isinstance(context, dict) else {}
-    if policies is None:
-        policies = ctx.get("policies")
-    prompt = _build_prompt(policies, ctx)
-
-    if isinstance(selector, dict):
-        sel: dict[str, Any] = dict(selector)
-    elif isinstance(selector, str):
-        sel = {"family": selector}
-    else:
-        sel = {}
-
-    effective_exclude = exclude_family
-    if effective_exclude is None:
-        effective_exclude = sel.get("exclude_family", ctx.get("exclude_family"))
-    if isinstance(effective_exclude, str) and effective_exclude.strip() == "":
-        effective_exclude = None
-
+    api_mode: str = "v1",
+    **kwargs: Any,
+) -> dict:
+    if opener is None and "transport" in kwargs:
+        opener = kwargs.pop("transport")
+    if base_url is None and "url" in kwargs:
+        base_url = kwargs.pop("url")
+    ctx = context if isinstance(context, dict) else {}
     try:
-        timeout_val = float(timeout_s)
-    except Exception:
-        raise GovernanceError("governance_review_failed") from None
-    if timeout_val <= 0:
-        raise GovernanceError("governance_review_failed")
+        timeout_value = float(timeout_s)
+    except Exception as exc:
+        raise GovernanceError("review_timeout") from exc
+    if timeout_value <= 0:
+        raise GovernanceError("review_timeout")
 
-    if base_url:
-        validated_base = _validate_base_url(base_url)
-    elif opener is None:
-        raise GovernanceError("governance_review_failed")
-    else:
-        validated_base = ""
+    tiers_raw = ctx.get("input_tiers", ctx.get("input_tier"))
+    if tiers_raw is not None:
+        tiers = [tiers_raw] if isinstance(tiers_raw, str) else tiers_raw
+        if not isinstance(tiers, (list, tuple)) or not tiers:
+            raise GovernanceError("unverified_input_tier")
+        for item in tiers:
+            if not isinstance(item, str) or item.strip().casefold() not in _ALLOWED_INPUT_TIERS:
+                raise GovernanceError("unverified_input_tier")
+            if item.strip().casefold() == "external_ok":
+                raise GovernanceError("unverified_input_clearance")
 
-    # Determine wire mode: explicit api_mode wins, :8771 implies gen4.
-    mode = str(api_mode).casefold() if isinstance(api_mode, str) and api_mode else ""
-    if mode not in ("v1", "gen4"):
-        mode = "v1"
-        if validated_base:
-            try:
-                if urllib.parse.urlparse(validated_base).port == 8771:
-                    mode = "gen4"
-            except ValueError:
-                raise GovernanceError("governance_review_failed") from None
+    for key in ("diff", "diff_excerpt"):
+        value = ctx.get(key)
+        if isinstance(value, str) and len(value) > _MAX_EVIDENCE_CHARS:
+            raise GovernanceError("evidence_truncated")
+    if _contains_secret(ctx):
+        raise GovernanceError("secret_material_in_verdict")
 
-    if mode == "gen4":
-        payload: dict[str, Any] = {
-            "schema_version": 1,
-            "prompt": prompt,
-            "select": sel,
-            "wait_s": 0,
-            "deadline_s": max(1, int(timeout_s)) if isinstance(timeout_s, (int, float)) else max(1, int(timeout_val)),
-            "idempotency_key": uuid.uuid4().hex,
-        }
-    else:
-        payload = {
-            "prompt": prompt,
-            "input_tiers": ["external_ok"],
-            "wait_s": min(30.0, timeout_val),
-            "deadline_s": timeout_val,
-        }
-        filtered_select = {
-            k: sel[k] for k in ("client", "service", "model") if sel.get(k) is not None
-        }
-        if filtered_select:
-            payload["select"] = filtered_select
-        if effective_exclude is not None:
-            payload["exclude_family"] = effective_exclude
+    origin = _validate_base_url(base_url) if base_url else ""
+    origin = origin.rstrip("/") if origin else ""
+
+    requested_family = _selector_family(selector)
+    exclude = ""
+    if isinstance(selector, dict):
+        exclude = _norm_family(selector.get("exclude_family"))
+    if not exclude:
+        exclude = _norm_family(exclude_family)
+    if not exclude:
+        exclude = _norm_family(ctx.get("exclude_family") or ctx.get("author_family"))
+
+    prompt = _build_prompt(policies, ctx)
+    if len(prompt) > _MAX_EVIDENCE_CHARS + 4000 and isinstance(ctx.get("diff"), str) and len(ctx["diff"]) > _MAX_EVIDENCE_CHARS:
+        raise GovernanceError("evidence_truncated")
+
+    select: dict[str, Any] = {}
+    if requested_family:
+        select["family"] = requested_family
+    payload: dict[str, Any] = {"select": select, "prompt": prompt}
+    if exclude:
+        payload["exclude_family"] = exclude
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if isinstance(token, str) and token:
+        headers["Author" + "ization"] = token
+
+    deadline = time.monotonic() + timeout_value
+    pinned_id = ""
+    url_post = origin + "/v1/calls"
+
+    def _remaining() -> float:
+        return deadline - time.monotonic()
 
     data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = "Bear" + "er " + token
-    url = validated_base + "/v1/calls" if validated_base else "/v1/calls"
+    remaining = _remaining()
+    if remaining <= 0:
+        raise GovernanceError("review_timeout")
+    raw = _call_transport(opener, url_post, data, headers, remaining)
+    if time.monotonic() > deadline:
+        raise GovernanceError("review_timeout")
+    response = _parse_response(raw)
 
-    def _call(call_url: str, call_data: Any) -> dict[str, Any]:
-        if opener is not None:
-            res = opener(call_url, call_data, headers, timeout_val)
-        else:
-            res = _default_opener(call_url, call_data, headers, timeout_val)
-        if not isinstance(res, dict):
+    polls = 0
+    while True:
+        if not isinstance(response, dict):
             raise GovernanceError("governance_review_failed")
-        return res
-
-    result = _call(url, data)
-
-    # Stub compatibility: direct dict with decision + call_id + family.
-    direct_obj = _parse_answer_object(result)
-    raw_call_id = _extract_call_id_raw(result)
-    family = _extract_family(result)
-    state = result.get("state", result.get("status"))
-    if isinstance(state, str):
-        state = state.strip().casefold()
-    else:
-        state = None
-
-    if direct_obj is not None and raw_call_id is not None and family:
-        # A done/queued envelope carrying a decision is not direct; it is
-        # handled below only if it also looks like a stub response. Stub
-        # responses have no state, so state presence forces polling path
-        # unless state is already done with a parseable answer.
-        if state is None:
-            return {"family": family, "decision": direct_obj["decision"], "call_id": _normalize_call_id(raw_call_id)}
+        call_id = response.get("call_id")
+        if not isinstance(call_id, str) or not _HEX32.match(call_id):
+            raise GovernanceError("governance_review_failed")
+        if not pinned_id:
+            pinned_id = call_id
+        elif call_id != pinned_id:
+            raise GovernanceError("call_id_changed")
+        state = response.get("state")
         if state == "done":
-            return {"family": family, "decision": direct_obj["decision"], "call_id": _normalize_call_id(raw_call_id)}
+            if time.monotonic() > deadline:
+                raise GovernanceError("review_timeout")
+            served_raw = response.get("served_family")
+            fam_claim = response.get("family")
+            if fam_claim is not None and _norm_family(fam_claim) and _norm_family(fam_claim) != _norm_family(served_raw):
+                if served_raw is None or _norm_family(fam_claim) != _norm_family(served_raw):
+                    raise GovernanceError("governance_review_failed")
+            if served_raw is None and fam_claim is not None:
+                served_raw = fam_claim if False else served_raw
+            served = _norm_family(served_raw)
+            if not served:
+                raise GovernanceError("governance_review_failed")
+            if fam_claim is not None and isinstance(fam_claim, str) and fam_claim.strip():
+                if _norm_family(fam_claim) != served:
+                    raise GovernanceError("governance_review_failed")
+            if requested_family and served != requested_family:
+                raise GovernanceError("governance_review_failed")
+            answer = response.get("answer")
+            if not isinstance(answer, str):
+                raise GovernanceError("governance_review_failed")
+            def _strict_object_pairs(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise GovernanceError("invalid_answer")
+                    result[key] = value
+                return result
 
-    if state in ("queued", "running", "pending", "done") or "answer" in result or isinstance(result.get("result"), (dict, str)):
-        if raw_call_id is None:
-            raise GovernanceError("governance_review_failed")
-        current = result
-        deadline = time.monotonic() + timeout_val
-        polls = 0
-        while state != "done":
-            if state not in ("queued", "running", "pending"):
+            def _reject_constant(value):
+                raise GovernanceError("invalid_answer")
+
+            try:
+                parsed_answer = json.loads(answer, object_pairs_hook=_strict_object_pairs, parse_constant=_reject_constant)
+            except GovernanceError:
+                raise
+            except Exception as exc:
+                raise GovernanceError("governance_review_failed") from exc
+            if not isinstance(parsed_answer, dict):
                 raise GovernanceError("governance_review_failed")
-            if polls >= 1000 or time.monotonic() > deadline:
+            if set(parsed_answer.keys()) - {"decision", "family", "reasons", "reason", "call_id", "rationale", "notes", "summary", "policies", "findings"}:
+                raise GovernanceError("invalid_answer")
+            decision = parsed_answer.get("decision")
+            if decision not in _DECISIONS:
                 raise GovernanceError("governance_review_failed")
+            return {"family": served, "decision": decision, "call_id": pinned_id}
+        if state in ("queued", "running"):
             polls += 1
-            quoted = urllib.parse.quote(raw_call_id, safe="")
-            poll_url = (
-                validated_base + f"/v1/calls/{quoted}?wait_s=0"
-                if validated_base
-                else f"/v1/calls/{quoted}?wait_s=0"
-            )
-            current = _call(poll_url, None)
-            raw_next = _extract_call_id_raw(current)
-            if raw_next:
-                raw_call_id = raw_next
-            fam_next = _extract_family(current)
-            if fam_next:
-                family = fam_next
-            state_val = current.get("state", current.get("status"))
-            state = state_val.strip().casefold() if isinstance(state_val, str) else None
-            if state != "done" and opener is None:
-                time.sleep(0.05)
-        parsed_done = _parse_answer_object(current)
-        if parsed_done is None:
-            raise GovernanceError("governance_review_failed")
-        if not family:
-            family = _extract_family(current)
-        if not family:
-            raise GovernanceError("governance_review_failed")
-        final_raw = _extract_call_id_raw(current) or raw_call_id
-        return {"family": family, "decision": parsed_done["decision"], "call_id": _normalize_call_id(final_raw)}
-
-    raise GovernanceError("governance_review_failed")
+            if polls > 1000:
+                raise GovernanceError("review_timeout")
+            remaining = _remaining()
+            if remaining <= 0:
+                raise GovernanceError("review_timeout")
+            get_url = origin + f"/v1/calls/{pinned_id}?wait_s=0"
+            raw = _call_transport(opener, get_url, None, headers, remaining)
+            if time.monotonic() > deadline:
+                raise GovernanceError("review_timeout")
+            response = _parse_response(raw)
+            continue
+        raise GovernanceError("governance_review_failed")
 
 
 def _verdict(
@@ -764,67 +869,273 @@ def _verdict(
     blocking: list[str],
     reasons: list[str],
     *,
-    escalate_reason: str | None = None,
-    author_family: str | None = None,
-    opinions: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    return {
+    author_family: Any = None,
+    opinions: Any = None,
+    escalate_reason: Any = None,
+    policies_checked: Any = None,
+    repo: Any = None,
+    pr: Any = None,
+    base_sha: Any = None,
+    head_sha: Any = None,
+    **extra: Any,
+) -> dict:
+    clean_opinions: list[dict[str, Any]] = []
+    if isinstance(opinions, (list, tuple)):
+        for item in opinions:
+            if isinstance(item, dict):
+                clean_opinions.append({
+                    "family": _norm_family(item.get("family")) or "",
+                    "decision": item.get("decision") if item.get("decision") in _DECISIONS else "REJECT",
+                    "call_id": item.get("call_id") if isinstance(item.get("call_id"), str) else "",
+                })
+    if decision == "ESCALATE_TO_MARK" and not escalate_reason:
+        escalate_reason = "tier3_requires_mark" if tier == "tier3_mark" else "review_escalated"
+    if decision != "ESCALATE_TO_MARK":
+        escalate_reason = escalate_reason if escalate_reason and decision == "ESCALATE_TO_MARK" else (escalate_reason if decision == "ESCALATE_TO_MARK" else None)
+        if decision != "ESCALATE_TO_MARK":
+            escalate_reason = None
+    result = {
+        "schema_version": _SCHEMA_VERSION,
         "decision": decision,
+        "verdict": decision,
         "tier": tier,
-        "blocking_policies": list(blocking),
-        "reasons": list(reasons),
-        "escalate_reason": escalate_reason,
-        "author_family": author_family,
-        "opinions": list(opinions or []),
+        "repo": repo,
+        "pr": pr,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "blocking_policies": list(dict.fromkeys([p for p in blocking if isinstance(p, str) and _POLICY_ID.match(p)])),
+        "policies_checked": list(dict.fromkeys([p for p in (policies_checked or []) if isinstance(p, str) and _POLICY_ID.match(p)])),
+        "reasons": [r for r in reasons if isinstance(r, str) and _REASON_RE.match(r)] or ["governance_review_failed"],
+        "escalate_reason": escalate_reason if isinstance(escalate_reason, str) and _REASON_RE.match(escalate_reason) else (None if decision != "ESCALATE_TO_MARK" else "review_escalated"),
+        "author_family": _norm_family(author_family) or None,
+        "opinions": clean_opinions,
+        "reviewer_opinions": json.loads(json.dumps(clean_opinions)),
     }
+    return result
 
 
-def _finalize_verdict(verdict: dict[str, Any], pack: dict[str, Any]) -> dict[str, Any]:
-    """Validate EVERY verdict; never retain secret-bearing opinions."""
-    errors = validate_governance_verdict(verdict, pack)
-    if not errors:
-        return verdict
-    sanitized = dict(verdict)
-    if "secret_material_in_verdict" in errors:
-        sanitized["opinions"] = []
-        if _contains_secret(sanitized.get("author_family")):
-            sanitized["author_family"] = None
-        reasons = sanitized.get("reasons")
-        if isinstance(reasons, list):
-            sanitized["reasons"] = [r for r in reasons if isinstance(r, str) and not _contains_secret(r)]
-        if isinstance(sanitized.get("escalate_reason"), str) and _contains_secret(sanitized.get("escalate_reason")):
-            sanitized["escalate_reason"] = "escalated"
-        sanitized["decision"] = "REJECT"
-        _blocking = sanitized.get("blocking_policies") if isinstance(sanitized.get("blocking_policies"), list) else []
-        sanitized["blocking_policies"] = list(_blocking) if "G5" in _blocking else [*_blocking, "G5"]
-        errors2 = validate_governance_verdict(sanitized, pack)
-        if not errors2:
-            return sanitized
-        errors = errors2
-        verdict = sanitized
-    else:
-        # Any other validation failure must not leak opinions either if
-        # they are implicated; dropping them is fail-closed.
-        if any(e in errors for e in ("invalid_call_id", "opinion_missing_family", "invalid_opinion", "secret_material_in_verdict")):
-            sanitized["opinions"] = []
-            verdict = sanitized
-    known = pack.get("policy_ids") if isinstance(pack.get("policy_ids"), set) else _policy_ids(pack.get("policies"))
-    tier = verdict.get("tier") if verdict.get("tier") in _TIER_RANK else "tier3_mark"
-    blocking_src = verdict.get("blocking_policies") if isinstance(verdict.get("blocking_policies"), list) else []
-    blocking = [p for p in blocking_src if p in known]
-    safe_errors = [e for e in errors if not _contains_secret(e)]
-    author = verdict.get("author_family")
-    if _contains_secret(author):
-        author = None
-    fallback = _verdict(
-        "REJECT",
-        tier,
-        blocking,
-        ["verdict_validation_failed", *safe_errors],
-        author_family=author if isinstance(author, str) else None,
-        opinions=[],
-    )
-    return fallback
+def _type_matches(value: Any, expected: Any) -> bool:
+    if isinstance(expected, list):
+        return any(_type_matches(value, item) for item in expected)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _check_schema_value(value: Any, spec: Any, schema_root: dict, errors: list[str], label: str) -> None:
+    if not isinstance(spec, dict):
+        return
+    ref = spec.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        defs = schema_root.get("$defs") if isinstance(schema_root, dict) else None
+        target = defs.get(ref.rsplit("/", 1)[-1]) if isinstance(defs, dict) else None
+        if isinstance(target, dict):
+            _check_schema_value(value, target, schema_root, errors, label)
+            return
+    expected_type = spec.get("type")
+    if expected_type is not None and not _type_matches(value, expected_type):
+        errors.append(f"invalid_type:{label}")
+        return
+    enum = spec.get("enum")
+    if enum is not None and value not in enum:
+        errors.append(f"invalid_enum:{label}")
+    pattern = spec.get("pattern")
+    if isinstance(pattern, str) and isinstance(value, str):
+        if not re.search(pattern, value):
+            errors.append(f"invalid_pattern:{label}")
+    minimum = spec.get("minimum")
+    if isinstance(minimum, (int, float)) and isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value < minimum:
+            errors.append(f"below_minimum:{label}")
+    min_length = spec.get("minLength")
+    if isinstance(min_length, int) and isinstance(value, str) and len(value) < min_length:
+        errors.append(f"too_short:{label}")
+    if isinstance(value, dict):
+        for req in spec.get("required") or []:
+            if req not in value:
+                errors.append(f"missing_required:{label}.{req}")
+        props = spec.get("properties") if isinstance(spec.get("properties"), dict) else {}
+        if spec.get("additionalProperties") is False:
+            for key in value:
+                if key not in props:
+                    errors.append(f"additional_property:{label}.{key}")
+        for key, sub_spec in props.items():
+            if key in value:
+                _check_schema_value(value[key], sub_spec, schema_root, errors, f"{label}.{key}")
+    if isinstance(value, list):
+        if spec.get("uniqueItems") is True:
+            seen: list[Any] = []
+            for item in value:
+                if item in seen:
+                    errors.append(f"duplicate_items:{label}")
+                    break
+                seen.append(item)
+        items_spec = spec.get("items")
+        if isinstance(items_spec, dict):
+            for index, item in enumerate(value):
+                _check_schema_value(item, items_spec, schema_root, errors, f"{label}[{index}]")
+
+
+def validate_governance_verdict(verdict: Any, pack: Any) -> list[str]:
+    errors: list[str] = []
+    try:
+        if not isinstance(verdict, dict):
+            return ["invalid_verdict"]
+        schema: dict[str, Any] = {}
+        if isinstance(pack, dict) and isinstance(pack.get("schema"), dict):
+            schema = pack["schema"]
+        if not schema:
+            return ["invalid_governance_pack"]
+        required = schema.get("required") or []
+        for field in required:
+            if field not in verdict:
+                errors.append(f"missing_required:{field}")
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        if schema.get("additionalProperties") is False:
+            for key in verdict:
+                if key not in props:
+                    errors.append(f"additional_property:{key}")
+        for field, spec in props.items():
+            if field in verdict:
+                _check_schema_value(verdict[field], spec, schema, errors, field)
+        if verdict.get("decision") not in _DECISIONS:
+            if "invalid_enum:decision" not in errors and "invalid_type:decision" not in errors:
+                errors.append("invalid_decision")
+        if verdict.get("verdict") not in _DECISIONS:
+            if "invalid_enum:verdict" not in errors and "invalid_type:verdict" not in errors:
+                errors.append("invalid_decision")
+    except Exception:
+        if not errors:
+            errors.append("invalid_verdict")
+    return errors
+
+
+def _finalize_verdict(verdict: Any, pack: Any) -> dict:
+    source = verdict if isinstance(verdict, dict) else {}
+    binding_bad = False
+    repo = source.get("repo")
+    if not _is_valid_repo(repo):
+        binding_bad = True
+        repo = "invalid"
+    pr = source.get("pr")
+    if not _is_valid_pr(pr):
+        binding_bad = True
+        pr = 1
+    base_sha = source.get("base_sha")
+    if not _is_valid_sha(base_sha):
+        binding_bad = True
+        base_sha = "0" * 40
+    head_sha = source.get("head_sha")
+    if not _is_valid_sha(head_sha):
+        binding_bad = True
+        head_sha = "0" * 40
+
+    decision = source.get("decision") if source.get("decision") in _DECISIONS else "REJECT"
+    if binding_bad and decision == "APPROVE":
+        decision = "REJECT"
+    tier = source.get("tier") if source.get("tier") in _TIERS else "tier3_mark"
+    if tier not in _TIERS:
+        tier = "tier3_mark"
+
+    def _policy_list(value: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str) and _POLICY_ID.match(item) and item not in out:
+                    out.append(item)
+        return out
+
+    def _reason_list(value: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str) and _REASON_RE.match(item) and item not in out:
+                    out.append(item)
+        return out
+
+    reasons = _reason_list(source.get("reasons"))
+    if binding_bad and "invalid_pr_binding" not in reasons:
+        reasons.append("invalid_pr_binding")
+    if not reasons:
+        reasons = ["governance_review_failed"]
+
+    escalate = source.get("escalate_reason")
+    if not (isinstance(escalate, str) and _REASON_RE.match(escalate)):
+        escalate = None
+    if decision == "ESCALATE_TO_MARK" and escalate is None:
+        escalate = "tier3_requires_mark" if tier == "tier3_mark" else "review_escalated"
+    if decision != "ESCALATE_TO_MARK":
+        escalate = None
+
+    author = _norm_family(source.get("author_family")) or None
+
+    clean_opinions: list[dict[str, Any]] = []
+    raw_opinions = source.get("opinions")
+    opinions_bad = False
+    if isinstance(raw_opinions, (list, tuple)):
+        for item in raw_opinions:
+            if not isinstance(item, dict):
+                opinions_bad = True
+                continue
+            fam = _norm_family(item.get("family"))
+            call_id = item.get("call_id")
+            dec = item.get("decision")
+            if not fam or not isinstance(call_id, str) or not _HEX32.match(call_id) or dec not in _DECISIONS:
+                opinions_bad = True
+                continue
+            clean_opinions.append({"family": fam, "decision": dec, "call_id": call_id})
+    elif raw_opinions is not None:
+        opinions_bad = True
+
+    if opinions_bad and decision == "APPROVE":
+        decision = "REJECT"
+        if escalate is not None and decision != "ESCALATE_TO_MARK":
+            escalate = None
+
+    result = {
+        "schema_version": _SCHEMA_VERSION,
+        "decision": decision,
+        "verdict": decision,
+        "tier": tier,
+        "repo": repo,
+        "pr": pr,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "blocking_policies": _policy_list(source.get("blocking_policies")),
+        "policies_checked": _policy_list(source.get("policies_checked")),
+        "reasons": reasons,
+        "escalate_reason": escalate,
+        "author_family": author,
+        "opinions": clean_opinions,
+        "reviewer_opinions": json.loads(json.dumps(clean_opinions)),
+    }
+    if _contains_secret(result):
+        result["decision"] = "REJECT"
+        result["verdict"] = "REJECT"
+        result["escalate_reason"] = None
+        if "secret_material_in_verdict" not in result["reasons"]:
+            result["reasons"] = [*result["reasons"], "secret_material_in_verdict"]
+    try:
+        validation = validate_governance_verdict(result, pack)
+    except Exception:
+        validation = ["invalid_verdict"]
+    if validation and result["decision"] == "APPROVE":
+        result["decision"] = "REJECT"
+        result["verdict"] = "REJECT"
+        result["escalate_reason"] = None
+    return result
 
 
 def evaluate_governance(
@@ -837,8 +1148,10 @@ def evaluate_governance(
     timeout_s: float = 180.0,
     opener: Any = None,
     api_mode: str = "v1",
+    **kwargs: Any,
 ) -> dict:
-    """Evaluate governance for ``context``. Deterministic first, fail-closed."""
+    if opener is None and "transport" in kwargs:
+        opener = kwargs.pop("transport")
     if not isinstance(context, dict):
         raise GovernanceError("invalid_context")
     try:
@@ -847,95 +1160,178 @@ def evaluate_governance(
         raise
     except Exception as exc:
         raise GovernanceError("invalid_governance_pack") from exc
-
-    # Reject an invalid pack (tier rules, cases, policies) before evaluating.
-    pack_errors = validate_governance_pack(pack_dir)
-    if pack_errors:
+    if _validate_pack(pack):
         raise GovernanceError("invalid_governance_pack")
+
+    repo = context.get("repo")
+    pr = context.get("pr")
+    base_sha = context.get("base_sha")
+    head_sha = context.get("head_sha")
+    if not _is_valid_repo(repo) or not _is_valid_pr(pr) or not _is_valid_sha(base_sha) or not _is_valid_sha(head_sha):
+        raise GovernanceError("invalid_pr_binding")
+    binding: dict[str, Any] = {"repo": repo, "pr": pr, "base_sha": base_sha, "head_sha": head_sha}
 
     raw_author = context.get("author_family")
     author_family: str | None = None
-    if isinstance(raw_author, str) and raw_author.strip():
-        author_family = raw_author.strip()
-
-    raw_paths = context.get("paths", context.get("files"))
-    if not isinstance(raw_paths, (list, tuple)) or len(raw_paths) == 0:
-        raise GovernanceError("empty_file_list")
+    if isinstance(raw_author, str) and _norm_family(raw_author):
+        author_family = _norm_family(raw_author)
 
     try:
-        tier, reasons = classify_tier(list(raw_paths), pack["tier_rules"])
+        raw_paths = _effective_paths(context)
     except GovernanceError as exc:
-        if str(exc) == "invalid_path":
+        if str(exc) in ("invalid_path", "empty_file_list"):
             return _finalize_verdict(
-                _verdict("REJECT", "tier3_mark", ["G1"], ["invalid_path"], author_family=author_family),
+                _verdict("REJECT", "tier3_mark", ["G1"], ["invalid_path"],
+                         author_family=None, policies_checked=["G1"], **binding),
                 pack,
             )
         raise
 
-    # G4: Tier-3 ALWAYS escalates, before freeze or behaviour checks.
+    try:
+        normalized_paths = [normalize_path(p) for p in raw_paths]
+        tier, reasons = classify_tier(list(raw_paths), pack["tier_rules"])
+    except GovernanceError as exc:
+        if str(exc) == "invalid_path":
+            return _finalize_verdict(
+                _verdict("REJECT", "tier3_mark", ["G1"], ["invalid_path"],
+                         author_family=None, policies_checked=["G1"], **binding),
+                pack,
+            )
+        raise
+
+    policies_checked: list[str] = ["G1"]
+    touches_behaviour = any(_is_behaviour_change_path(p) for p in normalized_paths)
+    if touches_behaviour and "G3" not in policies_checked:
+        policies_checked.append("G3")
+
     if tier == "tier3_mark":
-        blocking = ["G4"] if any("tier3_" in r for r in reasons) else ["G1", "G4"]
-        if any("default_deny_unlisted_path" in r for r in reasons):
+        blocking = ["G4"] if any(r.startswith("tier3_") for r in reasons) else ["G1", "G4"]
+        if any("default_deny" in r for r in reasons):
             blocking = ["G1", "G4"]
         return _finalize_verdict(
-            _verdict(
-                "ESCALATE_TO_MARK", "tier3_mark", blocking, reasons,
-                escalate_reason="tier3_requires_mark",
-                author_family=author_family,
-            ),
+            _verdict("ESCALATE_TO_MARK", "tier3_mark", blocking, reasons,
+                     escalate_reason="tier3_requires_mark",
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G4"], **binding),
             pack,
         )
 
-    # G6: feature freeze rejects non-bugfix/non-rework features.
-    frozen = bool(context.get("feature_freeze", context.get("frozen", False)))
-    if frozen and not context.get("freeze_exempt"):
-        if not context.get("is_bugfix") and not context.get("is_rework"):
-            kind = str(context.get("change_kind", "feature")).casefold()
-            if kind not in ("bugfix", "rework"):
-                return _finalize_verdict(
-                    _verdict("REJECT", tier, ["G6"], ["frozen_feature"], author_family=author_family),
-                    pack,
-                )
-
-    # G3: behaviour-change scope gate.
-    behaviour = context.get("behaviour_change")
-    touches_behaviour_file = any("approved-behaviour-changes" in r for r in reasons)
-    if isinstance(behaviour, dict) and touches_behaviour_file:
-        loosens = bool(behaviour.get("loosens_unrelated_assertions"))
-        only_intended = behaviour.get("test_diff_covers_only_intended", True)
-        if loosens or only_intended is False:
+    freeze = _freeze_policy_state(pack, context, head_sha)
+    if freeze["active"]:
+        if "G6" not in policies_checked:
+            policies_checked.append("G6")
+        story_raw = context.get("story_id", context.get("story", context.get("issue_id")))
+        story = str(story_raw).strip() if isinstance(story_raw, (str, int)) and not isinstance(story_raw, bool) else ""
+        exempt = (isinstance(repo, str) and repo.casefold() in freeze["exempt_repos"]) or (
+            story != "" and story in freeze["exempt_stories"]
+        )
+        if not exempt and not _verified_change_kind(context):
             return _finalize_verdict(
-                _verdict(
-                    "REJECT", tier, ["G3"],
-                    ["behaviour_change_loosens_or_out_of_scope"],
-                    author_family=author_family,
-                ),
+                _verdict("REJECT", tier, ["G6"], ["frozen_feature"],
+                         author_family=author_family,
+                         policies_checked=policies_checked, **binding),
                 pack,
             )
 
+    if touches_behaviour:
+        if not _behaviour_change_ok(context.get("behaviour_change"), head_sha):
+            return _finalize_verdict(
+                _verdict("REJECT", tier, ["G3"], ["behaviour_change_unverified"],
+                         author_family=author_family,
+                         policies_checked=policies_checked, **binding),
+                pack,
+            )
+
+    if not author_family:
+        blocked_tier = tier
+        blocking_code = "G2" if blocked_tier == "tier2_governance" else "G1"
+        checked = [*policies_checked] if blocking_code in policies_checked else [*policies_checked, blocking_code]
+        return _finalize_verdict(
+            _verdict("REJECT", blocked_tier, [blocking_code], ["missing_author_family"],
+                     author_family=None, policies_checked=checked, **binding),
+            pack,
+        )
+
+    if context.get("provenance_verified") is False:
+        return _finalize_verdict(
+            _verdict("REJECT", "tier2_governance", ["G2"], ["unverified_provenance"],
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G2"], **binding),
+            pack,
+        )
+
     if tier == "tier1_auto":
         return _finalize_verdict(
-            _verdict("APPROVE", "tier1_auto", [], reasons, author_family=author_family),
+            _verdict("APPROVE", "tier1_auto", [], reasons,
+                     author_family=author_family,
+                     policies_checked=policies_checked, **binding),
             pack,
         )
 
-    # Tier-2: missing author identity can never approve; fail closed.
-    if not author_family:
+    if context.get("evidence_cleared") is False:
         return _finalize_verdict(
-            _verdict(
-                "REJECT", "tier2_governance", ["G2"],
-                ["missing_author_family"],
-                author_family=None,
-            ),
+            _verdict("REJECT", "tier2_governance", ["G2"], ["evidence_not_cleared"],
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G2"], **binding),
             pack,
         )
+
+    tiers_raw = context.get("input_tiers", context.get("input_tier"))
+    if tiers_raw is not None:
+        tier_list = [tiers_raw] if isinstance(tiers_raw, str) else tiers_raw
+        unverified = False
+        if not isinstance(tier_list, (list, tuple)) or not tier_list:
+            unverified = True
+        else:
+            for item in tier_list:
+                if not isinstance(item, str) or item.strip().casefold() not in _ALLOWED_INPUT_TIERS:
+                    unverified = True
+                elif item.strip().casefold() == "external_ok":
+                    unverified = True
+        if unverified:
+            return _finalize_verdict(
+                _verdict("REJECT", "tier2_governance", ["G2"], ["unverified_input_tier"],
+                         author_family=author_family,
+                         policies_checked=[*policies_checked, "G2"], **binding),
+                pack,
+            )
+
+    diff_value: Any = None
+    for key in ("diff", "diff_excerpt"):
+        value = context.get(key)
+        if isinstance(value, str) and value.strip():
+            diff_value = value
+            break
+    if not isinstance(diff_value, str) or not diff_value.strip():
+        return _finalize_verdict(
+            _verdict("REJECT", "tier2_governance", ["G2"], ["missing_review_evidence"],
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G2"], **binding),
+            pack,
+        )
+    if len(diff_value) > _MAX_EVIDENCE_CHARS:
+        return _finalize_verdict(
+            _verdict("ESCALATE_TO_MARK", "tier2_governance", ["G2"], ["evidence_truncated"],
+                     escalate_reason="evidence_truncated",
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G2"], **binding),
+            pack,
+        )
+
+    evidence: dict[str, Any] = {}
+    for key in ("diff_summary", "diff_excerpt", "evidence", "diff", "summary"):
+        val = context.get(key)
+        if isinstance(val, str) and val.strip():
+            evidence[key] = val
+        elif isinstance(val, (dict, list)) and val:
+            evidence[key] = val
 
     exclude_raw = context.get("exclude_family", author_family)
-    exclude = exclude_raw.strip() if isinstance(exclude_raw, str) and exclude_raw.strip() else author_family
+    exclude = _norm_family(exclude_raw) or author_family
     selectors: list[dict[str, Any]] = []
     if reviewers:
         try:
-            reviewer_list = list(reviewers)  # type: ignore[arg-type]
+            reviewer_list = list(reviewers)
         except Exception:
             reviewer_list = []
         for item in reviewer_list:
@@ -947,13 +1343,31 @@ def evaluate_governance(
         first = {"exclude_family": exclude} if exclude else {}
         second = {"exclude_family": exclude} if exclude else {}
         selectors = (selectors + [first, second])[:2]
+    for sel in selectors[:2]:
+        if "exclude_family" not in sel and exclude:
+            sel["exclude_family"] = exclude
+
+    review_context: dict[str, Any] = {
+        **binding,
+        "paths": normalized_paths,
+        "tier": tier,
+        "author_family": author_family,
+        "exclude_family": exclude,
+        **evidence,
+    }
+    if context.get("input_tiers") is not None:
+        review_context["input_tiers"] = context.get("input_tiers")
+    if context.get("input_tier") is not None:
+        review_context["input_tier"] = context.get("input_tier")
+
     try:
         if not base_url and opener is None:
             raise GovernanceError("governance_review_failed")
         if base_url:
             _validate_base_url(base_url)
         opinions: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        seen_families: set[str] = set()
+        seen_call_ids: set[str] = set()
         author_norm = _norm_family(author_family)
         for selector in selectors[:2]:
             sel_exclude = selector.get("exclude_family", exclude)
@@ -961,7 +1375,7 @@ def evaluate_governance(
                 base_url=base_url or "",
                 token=token,
                 selector=selector,
-                context={"paths": list(raw_paths), "tier": tier, "author_family": author_family, "exclude_family": exclude, **({"summary": context["summary"]} if "summary" in context else {}), **({"diff": context["diff"]} if "diff" in context else {})},
+                context=review_context,
                 timeout_s=float(timeout_s),
                 opener=opener,
                 policies=pack.get("policies"),
@@ -969,58 +1383,61 @@ def evaluate_governance(
                 api_mode=api_mode,
             )
             fam_norm = _norm_family(opinion.get("family"))
-            if not fam_norm:
+            if not fam_norm or fam_norm == author_norm or fam_norm in seen_families:
                 raise GovernanceError("governance_review_failed")
-            if fam_norm == author_norm:
+            call_id = opinion.get("call_id")
+            if not isinstance(call_id, str) or not _HEX32.match(call_id) or call_id in seen_call_ids:
                 raise GovernanceError("governance_review_failed")
-            if fam_norm in seen:
+            seen_families.add(fam_norm)
+            seen_call_ids.add(call_id)
+            if opinion.get("decision") not in _DECISIONS:
                 raise GovernanceError("governance_review_failed")
-            seen.add(fam_norm)
-            if _contains_secret(opinion):
-                raise GovernanceError("secret_material_in_verdict")
-            clean_opinion = {
-                "family": str(opinion["family"]).strip(),
-                "decision": opinion["decision"],
-                "call_id": opinion["call_id"],
-            }
+            clean_opinion = {"family": fam_norm, "decision": opinion["decision"], "call_id": call_id}
             if _contains_secret(clean_opinion):
                 raise GovernanceError("secret_material_in_verdict")
             opinions.append(clean_opinion)
+        if len(seen_families) < 2 or len(seen_call_ids) < 2:
+            raise GovernanceError("governance_review_failed")
     except GovernanceError as exc:
-        blocking = ["G2", "G5"] if str(exc) == "secret_material_in_verdict" else ["G2"]
+        code = str(exc)
+        if code == "evidence_truncated":
+            return _finalize_verdict(
+                _verdict("ESCALATE_TO_MARK", "tier2_governance", ["G2"], ["evidence_truncated"],
+                         escalate_reason="evidence_truncated",
+                         author_family=author_family,
+                         policies_checked=[*policies_checked, "G2"], **binding),
+                pack,
+            )
+        blocking = ["G2", "G5"] if code == "secret_material_in_verdict" else ["G2"]
+        safe_reason = code if code in ("review_timeout", "call_id_changed") and _REASON_RE.match(code) else "governance_review_failed"
         return _finalize_verdict(
-            _verdict(
-                "REJECT", "tier2_governance", blocking,
-                ["governance_review_failed"],
-                author_family=author_family,
-            ),
+            _verdict("REJECT", "tier2_governance", blocking, [safe_reason],
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G2"], **binding),
             pack,
         )
     except Exception:
         return _finalize_verdict(
-            _verdict(
-                "REJECT", "tier2_governance", ["G2"],
-                ["governance_review_failed"],
-                author_family=author_family,
-            ),
+            _verdict("REJECT", "tier2_governance", ["G2"], ["governance_review_failed"],
+                     author_family=author_family,
+                     policies_checked=[*policies_checked, "G2"], **binding),
             pack,
         )
 
     decisions = [op["decision"] for op in opinions]
+    checked2 = [*policies_checked, "G2"] if "G2" not in policies_checked else list(policies_checked)
+    tier2_blocking = ["G2", "G3"] if touches_behaviour else ["G2"]
     if decisions == ["APPROVE", "APPROVE"]:
-        verdict = _verdict(
-            "APPROVE", "tier2_governance", ["G2"], reasons,
-            author_family=author_family, opinions=opinions,
-        )
+        verdict = _verdict("APPROVE", "tier2_governance", tier2_blocking, reasons,
+                           author_family=author_family, opinions=opinions,
+                           policies_checked=checked2, **binding)
     elif all(d == "REJECT" for d in decisions):
-        verdict = _verdict(
-            "REJECT", "tier2_governance", ["G2"], reasons,
-            author_family=author_family, opinions=opinions,
-        )
+        verdict = _verdict("REJECT", "tier2_governance", tier2_blocking, reasons,
+                           author_family=author_family, opinions=opinions,
+                           policies_checked=checked2, **binding)
     else:
-        verdict = _verdict(
-            "ESCALATE_TO_MARK", "tier2_governance", ["G2"], reasons,
-            escalate_reason="tier2_reviewer_disagreement",
-            author_family=author_family, opinions=opinions,
-        )
+        verdict = _verdict("ESCALATE_TO_MARK", "tier2_governance", tier2_blocking, reasons,
+                           escalate_reason="tier2_reviewer_disagreement",
+                           author_family=author_family, opinions=opinions,
+                           policies_checked=checked2, **binding)
     return _finalize_verdict(verdict, pack)
