@@ -120,7 +120,17 @@ def _tautology(node):
         return _truth(node.test) is True or _comparison(node.test) is True
     if not isinstance(node, ast.Call):
         return False
-    name, args = _name(node.func).split('.')[-1], node.args
+    name = _name(node.func).split('.')[-1]
+    keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+    parameter_names = (('expr',),) if name in ('assertTrue', 'assertFalse') else (
+        ('first', 'a'), ('second', 'b'))
+    args = []
+    for index, names in enumerate(parameter_names):
+        value = node.args[index] if index < len(node.args) else next(
+            (keywords[key] for key in names if key in keywords), None)
+        if value is None:
+            break
+        args.append(value)
     operations = {'assertEqual': ast.Eq, 'assertNotEqual': ast.NotEq,
                   'assertIs': ast.Is, 'assertIsNot': ast.IsNot}
     if name in operations and len(args) >= 2:
@@ -181,8 +191,14 @@ def scan_test_file(path: Path) -> list[dict]:
     except (SyntaxError, UnicodeError, OSError) as exc:
         return [dict(file=str(path), line=getattr(exc, 'lineno', None) or 1,
                      rule='parse_error', message=str(exc))]
-    pragmas = {token.start[0] for token in tokenize.generate_tokens(io.StringIO(source).readline)
-               if token.type == tokenize.COMMENT and 'test_gate: allow-source-read' in token.string}
+    test_functions = {node for node in ast.walk(tree)
+                      if isinstance(node, _FUNCTIONS) and node.name.startswith('test')}
+    if path.name == 'conftest.py' or 'tests' in path.parts:
+        # Include helper scopes in the existing test-scope checks. Preserve the
+        # original test identities for the test-only assertion requirement.
+        for node in ast.walk(tree):
+            if isinstance(node, _FUNCTIONS) and node not in test_functions:
+                node.name = 'test_helper_' + node.name
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     aliases = {}
     for node in ast.walk(tree):
@@ -277,7 +293,7 @@ def scan_test_file(path: Path) -> list[dict]:
                     skip |= name == 'unittest.skipUnless' and condition is False
                     if skip:
                         report(decorator, 'unconditional_skip', 'Unconditional test skip.')
-            if isinstance(node, _FUNCTIONS) and node.name.startswith('test'):
+            if node in test_functions:
                 if not any(assertion(part) for part in _nodes(node)):
                     report(node, 'zero_assertions', 'Test has no assertion or recognized verification call.')
         if isinstance(node, ast.ExceptHandler):
@@ -320,16 +336,18 @@ def scan_test_file(path: Path) -> list[dict]:
         name = resolved(node.func)
         if (name == 'pytest.skip' or _name(node.func) == 'self.skipTest') and not conditional(node):
             report(node, 'unconditional_skip', 'Unconditional test skip.')
-        allowed = any(line in pragmas for line in range(node.lineno - 1, node.end_lineno + 1))
-        allowed |= any(isinstance(part, _FUNCTIONS) and (
-            part.lineno in pragmas or part.lineno - 1 in pragmas) for part in ancestors(node))
         read = name in ('inspect.getsource', 'inspect.getsourcelines')
-        read |= name in ('open', 'builtins.open', 'io.open') and bool(node.args) and python_path(node.args[0])
+        readers = ('open', 'builtins.open', 'io.open', 'tokenize.open',
+                   'codecs.open', 'io.FileIO', 'os.open', 'linecache.getlines')
+        paths = list(node.args[:1]) + [
+            keyword.value for keyword in node.keywords
+            if keyword.arg in ('file', 'path', 'filename')]
+        read |= name in readers and any(python_path(value) for value in paths)
         read |= (isinstance(node.func, ast.Attribute)
                  and node.func.attr in ('read_text', 'read_bytes', 'open')
                  and python_path(node.func.value))
-        if read and not allowed:
-            report(node, 'source_grep_test', 'Test reads Python source; justify with allow-source-read pragma.')
+        if read:
+            report(node, 'source_grep_test', 'Test reads Python source.')
         if name in ('patch', 'patch.object', 'patch.multiple', 'unittest.mock.patch',
                     'unittest.mock.patch.object', 'unittest.mock.patch.multiple',
                     'mock.patch', 'mock.patch.object', 'mock.patch.multiple'):
@@ -349,7 +367,8 @@ def scan_tests(target: Path) -> dict:
             file=str(target), line=1, rule='input_error', message='Path does not exist.')])
     files = [target] if target.is_file() else sorted(
         path for path in target.rglob('*.py')
-        if (path.name.startswith('test') or path.name.endswith('_test.py'))
+        if (path.name.startswith('test') or path.name.endswith('_test.py')
+            or path.name == 'conftest.py' or 'tests' in path.parts)
         and not {'.git', '__pycache__', '.venv'}.intersection(path.relative_to(target).parts))
     findings = [finding for path in files for finding in scan_test_file(path)]
     return dict(ok=not findings, files_scanned=len(files), findings=findings)

@@ -39,7 +39,7 @@ def _caught(raw, expected, words):
 def _result(name, details, skipped=False, reason=''):
     failed = sum(1 for item in details if not item.get('ok'))
     passed = sum(1 for item in details if item.get('ok'))
-    return dict(name=name, ok=not failed, skipped=skipped, passed=passed, failed=failed, details=details, **({'reason': reason} if reason else {}))
+    return dict(name=name, ok=not skipped and not failed, skipped=skipped, passed=passed, failed=failed, details=details, **({'reason': reason} if reason else {}))
 
 def _write_skill(base, folder, expires='2999-01-01', body=None, make_ref=True):
     skill = Path(base) / folder
@@ -73,8 +73,8 @@ def eval_skill_gate() -> dict:
                 ('bad_kebab_name', 'bad_name', ('kebab', 'invalid_name', 'bad_name', 'name'), validate_skill_dir(bad)),
                 ('expired_expires_at', 'expired', ('expir', 'expires_at'), validate_skill_dir(expired)),
                 ('broken_relative_reference', 'broken_reference', ('broken', 'missing', 'reference', 'not_found', 'unresolved'), validate_skill_dir(broken)),
-                ('path_traversal', 'path_traversal', ('traversal', 'escape', 'outside', 'parent', 'etc'), validate_skill_dir(travel)),
-                ('privacy_leak', 'privacy_leak', ('privacy', 'private', 'leak', 'ts', 'tailnet', 'public'), validate_skill_dir(leak)),
+                ('path_traversal', 'path_traversal', ('path_traversal', 'traversal', 'escape', 'outside', 'parent'), validate_skill_dir(travel)),
+                ('privacy_leak', 'privacy_leak', ('privacy_leak', 'privacy', 'private', 'tailnet', 'ts.net'), validate_skill_dir(leak)),
                 ('vault_missing_local_only', 'missing_local_only', ('local_only', 'local', 'vault'), validate_vault(vault)),
             ]
             details = [dict(name=label, expected=code, ok=_caught(raw, code, words), actual=_text(raw)) for label, code, words, raw in cases]

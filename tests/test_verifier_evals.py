@@ -39,7 +39,7 @@ class VerifierEvalsTests(unittest.TestCase):
             missing = Path(directory) / 'no-such-pub-kit'
             result = eval_pub_kit_verifiers(missing)
             self.assertTrue(result['skipped'], result)
-            self.assertTrue(result['ok'], result)
+            self.assertFalse(result['ok'], result)
         absent = eval_pub_kit_verifiers(None)
         if absent.get('details'):
             self.assertIn('skipped', absent)

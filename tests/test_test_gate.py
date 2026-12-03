@@ -133,8 +133,7 @@ class TestGateTests(unittest.TestCase):
                 data = open(__file__).read()  # test_gate: allow-source-read
                 self.assertIn('x', data)
             ''')
-        self.assertNotIn('source_grep_test', found)
-        self.assertEqual(found, set())
+        self.assertIn('source_grep_test', found)
 
     def test_patch_object_psycopg(self):
         found = self.rules('''
