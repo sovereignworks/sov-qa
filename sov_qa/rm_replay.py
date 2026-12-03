@@ -7,6 +7,7 @@ No credentials are read and no requests are sent at import time.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -98,7 +99,6 @@ def run_replay(
     api_mode: str = "v1",
     case_ids: list[str] | None = None,
     select: dict | None = None,
-    fallback_family: str | None = None,
     author_family: str = "test-author",
     timeout_s: float = 180.0,
     opener=None,
@@ -109,7 +109,9 @@ def run_replay(
         raise ReviewSkillError("invalid_review_pack") from None
     if _pack_errors(pack):
         raise ReviewSkillError("invalid_review_pack")
-    if type(author_family) is not str:
+    if type(author_family) is not str or any(
+        not part.strip() for part in author_family.split(",")
+    ):
         raise ReviewSkillError("invalid_author_family")
 
     cases = pack["cases"]
@@ -134,23 +136,36 @@ def run_replay(
     input_keys = {
         "repo", "pr", "head_sha", "base_sha", "class", "input", "scope",
         "files", "ci", "mutation", "diff", "live_smoke",
+        "full_suite", "red_on_base", "author_family",
     }
     for case in cases:
         context = {key: value for key, value in case.items() if key in input_keys}
-        context["author_family"] = author_family
+        context.setdefault("author_family", author_family)
         if context.get("scope", "pr") == "pr" and "head_sha" in context and "base_sha" not in context:
             context["base_sha"] = "0" * 40
         try:
+            extra_kwargs = {}
+            try:
+                parameters = inspect.signature(review_with_skill).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            if "require_top_tier" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            ):
+                extra_kwargs["require_top_tier"] = False
             verdict = review_with_skill(
                 context,
                 pack_dir=pack_dir,
                 base_url=base_url,
                 token=token,
                 select=select,
-                fallback_family=fallback_family,
                 timeout_s=timeout_s,
                 api_mode=api_mode,
                 opener=opener,
+                require_files=False,
+                allow_prose_rework_evidence=True,
+                **extra_kwargs,
             )
             results.append(score_case_result(case, verdict, pack))
         except ReviewSkillError as exc:
@@ -161,8 +176,8 @@ def run_replay(
                 "invalid_class_order", "invalid_path", "empty_file_list",
                 "class_understates_files", "invalid_author_family",
                 "invalid_url", "invalid_timeout", "invalid_poll_interval",
-                "invalid_token", "invalid_prompt", "invalid_require_family",
-                "invalid_fallback_family", "invalid_exclude_families",
+                "invalid_token", "invalid_prompt", "invalid_api_mode",
+                "invalid_exclude_families",
                 "invalid_selection", "invalid_opener", "review_timeout",
                 "http_refused", "redirect_refused", "invalid_service_response",
                 "service_request_failed", "invalid_call_id", "call_id_mismatch",
@@ -170,7 +185,11 @@ def run_replay(
                 "missing_reviewer_family", "excluded_reviewer_family",
                 "invalid_answer", "call_not_done", "invalid_verdict_json",
                 "invalid_reviewer", "invalid_verdict", "review_target_mismatch",
-                "review_evidence_mismatch",
+                "review_evidence_mismatch", "reviewer_model_below_top_tier",
+                "reviewer_tier_below_top", "missing_reviewer_model_attestation",
+                "rework_shopping_blocked", "conflicting_reviewer_model_attestation",
+                "invalid_reviewer_model_attestation", "invalid_review_attempt_log",
+                "invalid_review_attempt_record", "invalid_require_top_tier",
             }
             results.append(_failure(
                 case, code if code in safe_codes else "review_failed"
@@ -263,7 +282,6 @@ def main(argv=None) -> int:
     parser.add_argument("--client")
     parser.add_argument("--service")
     parser.add_argument("--model")
-    parser.add_argument("--fallback-family")
     parser.add_argument("--timeout-s", type=float, default=180.0)
     parser.add_argument("--api-mode", choices=("v1", "gen4"), default="v1")
     try:
@@ -298,7 +316,7 @@ def main(argv=None) -> int:
                 token=token,
                 case_ids=args.case_ids,
                 select=select,
-                fallback_family=args.fallback_family,
+                api_mode=args.api_mode,
                 timeout_s=args.timeout_s,
             )
         finally:

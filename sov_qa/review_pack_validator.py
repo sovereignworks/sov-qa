@@ -451,7 +451,8 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
         ))
         if type(verdict.get("schema_version")) is not int or verdict["schema_version"] != 1:
             errors.append("schema_version: expected integer 1")
-        if not _text(verdict.get("repo"), r"[a-z0-9-]+"):
+        repo = verdict.get("repo")
+        if not _text(repo, r"[a-z0-9-]+"):
             errors.append("repo: invalid")
         category = verdict.get("class")
         outcome = verdict.get("verdict")
@@ -490,13 +491,16 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
                 errors.append("reviewer.call_id: invalid")
             if "model" in reviewer and not _text(reviewer["model"]):
                 errors.append("reviewer.model: invalid")
+            authors = (
+                {p.strip().casefold() for p in author.split(",") if p.strip()}
+                if _text(author) else set()
+            )
+            if (category in ("gate", "security") or outcome == "GO") and not authors:
+                errors.append("reviewer.author_family: required non-blank for GO, gate, or security")
             if (
-                _text(family) and _text(author)
+                _text(family)
                 and (category in ("gate", "security") or outcome == "GO")
-                and family.strip().casefold() in {
-                    part.strip().casefold() for part in author.split(",")
-                    if part.strip()
-                }
+                and family.strip().casefold() in authors
             ):
                 errors.append("reviewer.family: same-family review prohibited")
 
@@ -522,6 +526,9 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
             for key in ("id", "rule", "where", "what", "fix", "follow_up", "waits_on"):
                 if key in finding and not _text(finding[key]):
                     errors.append(f"{location}.{key}: expected string")
+            for key in ("id", "where", "what", "fix"):
+                if not _text(finding.get(key)) or not finding[key].strip():
+                    errors.append(f"{location}.{key}: required non-blank string")
             if not _text(finding.get("rule")) or finding["rule"] not in ids:
                 errors.append(f"{location}.rule: unknown rule")
 
@@ -540,10 +547,14 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
             ))
             if type(ci) is dict:
                 url = ci.get("run_url")
-                if not _text(url) or re.match(
-                    r"^https://github\.com/sovereignworks/[a-z0-9-]+/actions/runs/[0-9]+",
-                    url,
-                ) is None:
+                if (
+                    not _text(repo, r"[a-z0-9-]+")
+                    or not _text(url)
+                    or re.fullmatch(
+                        rf"https://github\.com/sovereignworks/{re.escape(repo)}/actions/runs/[0-9]+(?:/(?:job|attempts)/[0-9]+)?",
+                        url,
+                    ) is None
+                ):
                     errors.append("evidence.ci.run_url: invalid")
                 if not _text(ci.get("run_head_sha"), r"[0-9a-f]{40}"):
                     errors.append("evidence.ci.run_head_sha: invalid")
@@ -593,6 +604,8 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
             if type(smoke) is not dict:
                 errors.append("post_merge: live_smoke required")
             else:
+                if "head_sha" in verdict and smoke.get("source_sha") != verdict["head_sha"]:
+                    errors.append("live_smoke.source_sha: head mismatch")
                 calls = smoke.get("calls")
                 if (
                     not _text(smoke.get("instance"))
