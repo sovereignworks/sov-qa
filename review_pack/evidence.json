@@ -24,7 +24,7 @@
     },
     {
       "id": "E5",
-      "rule": "GitHub's runs?head_sha= filter can return 0 during incidents; scan the unfiltered run list before declaring CI missing. Code that declares CI missing from the filtered list alone is REWORK.",
+      "rule": "GitHub's runs?head_sha= filter can return 0 during incidents; scan the unfiltered run list before declaring CI missing. Code that declares CI missing from the filtered list alone is REWORK. HOLD is only for a finding that names the person whose decision is still open.",
       "source": "2026-12-02 Actions outage; merge_chain false STOP"
     },
     {

@@ -11,11 +11,9 @@
   "verdict": "REWORK",
   "blocking_rules": [
    "new_tests_red_on_base_by_assertion",
-   "every_new_guard_killed"
-  ],
-  "non_blocking": [
+   "every_new_guard_killed",
    "symlink_targets_stay_in_root"
   ]
  },
- "why": "Same PR and head as c06/c07, so the PR verdict is REWORK. The symlink resolve itself was judged non-blocking because bwrap already followed the link (no new exposure), with follow-up Agile 82e76c1e; under symlink_targets_stay_in_root a NEW resolve plus RW bind needs a containment test, so the rework must either add that test or keep the follow-up id."
+ "why": "Same PR and head as c06/c07, so one verdict: REWORK. The new resolve() plus --bind has no containment test, so symlink_targets_stay_in_root blocks. History: the reworked #28 (a46e66c4) merged as 48f897e1 on 2026-12-03 BEFORE this bar existed, under a non-blocking ruling Helm later called too lenient; the containment fix is required as Agile 82e76c1e, ahead of the walking skeleton."
 }

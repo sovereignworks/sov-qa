@@ -295,6 +295,10 @@
             "required": [
               "ci"
             ]
+          },
+          "pr": {
+            "type": "integer",
+            "minimum": 1
           }
         }
       }
@@ -381,6 +385,13 @@
               },
               "required": [
                 "rule"
+              ]
+            }
+          },
+          "evidence": {
+            "not": {
+              "required": [
+                "ci"
               ]
             }
           }

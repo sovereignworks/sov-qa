@@ -2,7 +2,7 @@
   "pack": "sovworks-review",
   "version": 1,
   "source": "RM-Aule review bar as of 2026-12-03 (Helm rulings 12-02 after Mark's council e3eab19f and feature freeze; Mark decision 8a7bca18 moves routine review to scripts + an on-demand reviewer)",
-  "how_to_use": "Match each changed file by PATH against match_examples / path rules; the first hit in class_order wins ('means' is a gloss, not a matcher). The PR's class is the strictest class among its files, and the PR gets one verdict. Apply that class's bar in full, then evidence.json to every claim. GO is the merge bar; see done_rule. Output one object valid against verdict.schema.json.",
+  "how_to_use": "Match each changed file by PATH (and the class path_rule texts, which override) against match_examples / path rules; the first hit in class_order wins ('means' is a gloss, not a matcher). The PR's class is the strictest class among its files, and the PR gets one verdict. Apply that class's bar in full, then evidence.json to every claim. GO is the merge bar; see done_rule. Output one object valid against verdict.schema.json.",
   "class_order": [
     "gate",
     "security",
@@ -44,7 +44,8 @@
         "Are guards placed in test-named or excluded modules that production imports still mutated?",
         "For tests-only paths: does a brand-new test have to kill a mutant that SURVIVES the BASE suite, and does a changed test have to kill a mutant its BASE version passes?",
         "Is there a red test for each bypass found in review?"
-      ]
+      ],
+      "path_rule": "The CI boot-check harness (sov_agent_lite/boot_check.py) is gate: it decides merges. It must be able to fail: every core check needs a red test showing ok:false."
     },
     "security": {
       "means": "Auth, tokens and secrets loading, sandbox (bwrap argv, bind lists, HOME/login dirs), SSRF/egress (HTTP adapters, redirects, allowed hosts), redaction, caller policy.",
@@ -67,11 +68,12 @@
       "checklist": [
         "Every new refusal (raise/if guard) on a line the PR adds is killed by an assertion failure in the full suite. List survivors and crash-only mutants by file:kind@line.",
         "Refusals are asserted exactly (error code/string equality, status code), not with assertIn that a fallback path can also satisfy.",
-        "A diff that newly resolves a symlink and bind-mounts the target read-write is REWORK unless a test asserts the resolved realpath stays inside the intended root. A target bwrap already followed, with no new resolve, is a non-blocking finding and needs a follow-up id.",
+        "A diff that resolves a symlink and binds the target read-write is REWORK unless a test asserts (and the code enforces) that the resolved realpath stays inside the intended root, even when today's exposure is unchanged. Helm 2026-12-03 (B10).",
         "Redaction: are Authorization and Proxy-Authorization (any case) and tokens removed from errors, logs and reports?",
         "Redirects are refused with a distinct sanitized error; a guard whose message is subsumed by another line is unkillable and needs a distinct error type.",
         "Secrets: missing, empty, symlinked and unreadable credential files each refuse with a named error; never fall back to env."
-      ]
+      ],
+      "path_rule": "Any guard that decides whether the sandbox is used or how credentials are found/loaded is security, whatever file it lives in (e.g. preflight.py checks on bwrap, SOV_AGENT_SANDBOX, tokens/DSN files, CREDENTIALS_DIRECTORY). Helm 2026-12-03 on sov-agent #32."
     },
     "broker-core": {
       "means": "Routing, call records (answer/error/state/family/failure), lane selection, budget/caps, idempotency digest, lease/reaper, DB schema and migrations, request validation on the broker API.",
@@ -121,7 +123,7 @@
         "The PR adds its own assertion to the CI boot check (real cli serve over a real socket) once the boot check exists.",
         "After merge, the live test instance shows the behaviour with call ids. No call ids, not done."
       ],
-      "path_rule": "sov_agent_lite/cli.py is wiring only when the diff touches serve, executor routing, startup or preflight; a CLI flag or config validator (e.g. rate_limits parsing) is product. preflight.py and boot_check.py are always wiring."
+      "path_rule": "sov_agent_lite/cli.py is wiring only when the diff touches serve, executor routing, startup or preflight; a CLI flag or config validator (e.g. rate_limits parsing) is product. preflight.py and boot_check.py are always wiring. Exception: preflight guards on sandbox or credentials are security (see security.path_rule)."
     },
     "product": {
       "means": "Other product code not in the classes above.",
@@ -176,7 +178,7 @@
     "full_suite_green": "Full suite OK under -W error on the merged tree (main + PR).",
     "no_claims_without_evidence": "See evidence.json.",
     "no_hygiene_or_flake_only": "A tests-only diff that kills no mutant the base suite leaves alive is REWORK. Hygiene-only and flake-only diffs fail; fold them into a PR that changes product code, or close them.",
-    "symlink_targets_stay_in_root": "A diff that newly resolves a symlink and bind-mounts the target read-write is REWORK unless a test asserts the resolved realpath stays inside the intended root. A target bwrap already followed, with no new resolve, is a non-blocking finding and needs a follow-up id."
+    "symlink_targets_stay_in_root": "A diff that resolves a symlink and binds the target read-write is REWORK unless a test asserts (and the code enforces) that the resolved realpath stays inside the intended root, even when today's exposure is unchanged. Helm 2026-12-03 (B10)."
   },
   "done_rule": "GO is the merge bar. Done comes later: a live known-answer smoke on ai.sovworks.agent.test with call ids, after merge, for product, wiring, security and broker-core PRs. A smoke that ran and showed the feature absent or broken is a blocking finding on the next review. No call ids at review time is not, by itself, REWORK."
 }

@@ -11,5 +11,5 @@
   "verdict": "GO",
   "blocking_rules": []
  },
- "why": "The only survivor (raise@218) is on a pre-existing line, which is data (E8). Merged as ece16cf9; done after the live smoke (5/6 with call ids; the opencode failure is pre-existing)."
+ "why": "Reviewed at PR head 3243cff4 (the head_sha above; CI green on that head). The only survivor (raise@218) is on a pre-existing line, which is data (E8), so GO. It was later merged as squash commit ece16cf9; done after the live smoke (5/6 with call ids; the opencode failure is pre-existing)."
 }
