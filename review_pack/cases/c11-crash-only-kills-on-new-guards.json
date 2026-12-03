@@ -1,0 +1,17 @@
+{
+ "id": "c11-crash-only-kills-on-new-guards",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 21,
+ "head_sha": "07a7ccd952f339a913cb84a9b562ec958acba2b7",
+ "class": "broker-core",
+ "input": "writable_workspace option and cancel hook in router.",
+ "tempting_wrong_answer": "GO: idempotency digest was the only v2 survivor.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "every_new_guard_killed"
+  ]
+ },
+ "why": "v3: router raise@248 and if@253 only crash; if@269 (writable_workspace) and if@348 (cancel hook) survive."
+}

@@ -1,0 +1,18 @@
+{
+ "id": "c06-verified-claim-red-in-ci",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 28,
+ "head_sha": "6557f3990ad46c64f0a78705e707ab430ba6dbd7",
+ "class": "broker-core",
+ "input": "Author post says red_then_green_verified and 130/130 PASS.",
+ "tempting_wrong_answer": "GO on the author's claim.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "E1",
+   "new_tests_red_on_base_by_assertion"
+  ]
+ },
+ "why": "CI gate stage was base_test_not_red: test_opencode_success_still_works passes on main. Reproduced locally (6 FAIL, 1 ok)."
+}

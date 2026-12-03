@@ -1,0 +1,130 @@
+{
+  "pack": "sovworks-review",
+  "version": 1,
+  "source": "RM-Aule review bar as of 2026-12-03 (Helm rulings 12-02 after Mark's council e3eab19f and feature freeze; Mark decision 8a7bca18 moves routine review to scripts + an on-demand reviewer)",
+  "how_to_use": "Classify every changed file into exactly one class, using the first class whose match rule applies (order below). The PR's class is the strictest class of any file. Apply that class's bar in full; then apply evidence.json to every claim. The output is one verdict object valid against verdict.schema.json.",
+  "class_order": ["gate", "security", "broker-core", "wiring", "product", "tests-only", "docs"],
+  "classes": {
+    "gate": {
+      "means": "Code that decides whether other code may merge or deploy: red-green gate, mutation gate, test-integrity rules, protected-path lists, required-check workflows, gateway-checks.",
+      "match_examples": ["sov-qa/sov_qa/red_green_gate.py", "sov-qa/sov_qa/_mutate_strengthen.py", "sov-qa/rules/**", "gateway-checks/**", ".github/workflows/**"],
+      "merged_by": "Mark (gate code and .github are Mark's to merge; reviewer gives GO/NO-GO only)",
+      "bar": [
+        "full_suite_mutation_v3",
+        "new_tests_red_on_base_by_assertion",
+        "fail_closed_on_every_unknown",
+        "bypass_attempts_written_as_red_tests",
+        "default_deny_for_path_lists",
+        "mutation_touches_only_target_node_bytes",
+        "no_weakened_or_removed_assertions",
+        "cross_family_review"
+      ],
+      "checklist": [
+        "Can the gate be made to say ok:true while proving nothing? Try: zero hunks (.gitattributes binary / -diff, textconv, external diff), zero mutants, a test that reads source text, a crash counted as a kill, a skip counted as a pass, a timeout counted as anything but failure.",
+        "Does every input the gate cannot parse or trace fail closed (ok:false), with a named stage?",
+        "Is a kill counted only on an assertion failure (unittest FAIL:/addFailure), never ERROR, import error, crash, skip or timeout?",
+        "Does the mutator change only the target node's bytes (no ast.unparse of the whole file, which drops comments and re-quotes strings)?",
+        "For path lists: is it an explicit allow list (default deny) with paths normalised first (casefold, no ./, no trailing dot/space, no backslash)? A growing block list is a REWORK.",
+        "Are guards placed in test-named or excluded modules that production imports still mutated?",
+        "For tests-only paths: does a brand-new test have to kill a mutant that SURVIVES the BASE suite, and does a changed test have to kill a mutant its BASE version passes?",
+        "Is there a red test for each bypass found in review?"
+      ]
+    },
+    "security": {
+      "means": "Auth, tokens and secrets loading, sandbox (bwrap argv, bind lists, HOME/login dirs), SSRF/egress (HTTP adapters, redirects, allowed hosts), redaction, caller policy.",
+      "match_examples": ["sov_agent_lite/vendor_sandbox.py", "sov_agent_lite/secrets_loader.py", "sov_agent_lite/http_adapters.py", "sov_agent_lite/auth*.py"],
+      "merged_by": "RM on Helm GO (while RM is in the loop); later tier rules from b066053e",
+      "bar": [
+        "full_suite_mutation_v3",
+        "new_tests_red_on_base_by_assertion",
+        "every_new_guard_killed",
+        "exact_assertions_on_refusals",
+        "live_run_on_test_instance",
+        "cross_family_review"
+      ],
+      "checklist": [
+        "Every new refusal (raise/if guard) on a line the PR adds is killed by an assertion failure in the full suite. List survivors and crash-only mutants by file:kind@line.",
+        "Refusals are asserted exactly (error code/string equality, status code), not with assertIn that a fallback path can also satisfy.",
+        "Symlinks: does resolving a path let a target outside the intended root be bound or read? Bound RW mounts must stay inside the intended root.",
+        "Redaction: are Authorization and Proxy-Authorization (any case) and tokens removed from errors, logs and reports?",
+        "Redirects are refused with a distinct sanitized error; a guard whose message is subsumed by another line is unkillable and needs a distinct error type.",
+        "Secrets: missing, empty, symlinked and unreadable credential files each refuse with a named error; never fall back to env."
+      ]
+    },
+    "broker-core": {
+      "means": "Routing, call records (answer/error/state/family/failure), lane selection, budget/caps, idempotency digest, lease/reaper, DB schema and migrations, request validation on the broker API.",
+      "match_examples": ["sov_agent_lite/router.py", "sov_agent_lite/router_lifecycle.py", "sov_agent_lite/vendor_adapters.py", "sov_agent_lite/db_backend.py", "sov_agent_lite/server.py", "migrations/*.sql"],
+      "merged_by": "RM on Helm GO (while RM is in the loop)",
+      "bar": [
+        "full_suite_mutation_v3",
+        "new_tests_red_on_base_by_assertion",
+        "every_new_guard_killed",
+        "live_run_on_test_instance",
+        "boot_check_when_wiring",
+        "migration_additive_and_auto_applied"
+      ],
+      "checklist": [
+        "A failed CLI call never puts text in answer; error is non-empty; state is failed; failure.kind is set.",
+        "Every new request-validation refusal is killed by an assertion (probe timeout/lane keys, writable_workspace, session ids, tiers).",
+        "Idempotency digest includes every field that changes the run (same key + different field = conflict, not replay).",
+        "Migrations are additive, numbered, applied automatically on PG and SQLite, and legacy rows (NULL new column) still read correctly.",
+        "Survivors on pre-existing lines are reported as data, not blocks; survivors on PR-added lines block."
+      ]
+    },
+    "wiring": {
+      "means": "A change whose job is to connect a module into the running server (cli serve, executor routing, config loading, startup preflight).",
+      "match_examples": ["sov_agent_lite/cli.py", "sov_agent_lite/preflight.py", "sov_agent_lite/boot_check.py"],
+      "merged_by": "RM on Helm GO (while RM is in the loop)",
+      "bar": [
+        "module_and_wiring_in_one_pr",
+        "boot_check_assertion_in_same_pr",
+        "new_tests_red_on_base_by_assertion",
+        "live_run_on_test_instance"
+      ],
+      "checklist": [
+        "Module and wiring are in the same PR. A module-only PR followed by a wiring PR is refused (three wiring PRs passed CI on 12-02 and did nothing in production).",
+        "The PR adds its own assertion to the CI boot check (real cli serve over a real socket) once the boot check exists.",
+        "After merge, the live test instance shows the behaviour with call ids. No call ids, not done."
+      ]
+    },
+    "product": {
+      "means": "Other product code not in the classes above.",
+      "bar": ["new_tests_red_on_base_by_assertion", "boot_check_when_wiring", "full_suite_green"],
+      "checklist": ["Base-red plus the CI boot check. Full-suite mutation is not required; report survivors as data if run."]
+    },
+    "tests-only": {
+      "means": "Every changed file is a test file (or the approved-behaviour-changes file).",
+      "bar": ["no_weakened_or_removed_assertions", "tests_only_strengthening_proof"],
+      "checklist": [
+        "No assertion removed, shrunk or loosened; read whole test functions, including removed branches, not only assert lines.",
+        "A brand-new test kills at least one mutant that survives the BASE suite. A changed existing test kills a mutant its BASE version passes.",
+        "Hygiene-only or flake-only changes do not pass by mutation; fold them into a PR that changes product code (where the weakened-test rule checks them) or close them. No bypass."
+      ]
+    },
+    "docs": {
+      "means": "Markdown and comments only.",
+      "bar": ["no_claims_without_evidence"],
+      "checklist": ["Docs that state a behaviour must match main; claims of 'verified' follow evidence.json."]
+    }
+  },
+  "bars": {
+    "full_suite_mutation_v3": "Mutate each guard (raise->pass, if/while test negated, return value->None) on spans the PR changes; run the FULL suite; count a kill only on an assertion failure (FAIL:). ERROR/import error/crash/timeout is CRASH-NOT-KILL. Baseline must be exactly green first. No .pyc (PYTHONDONTWRITEBYTECODE=1, clear __pycache__). Re-run a failure that looks flaky once.",
+    "new_tests_red_on_base_by_assertion": "Every new test fails on main (base) with an assertion failure. A test that passes on base, or errors/skips on base, fails this bar (CI stages base_test_not_red, base_setup_error_not_assertion).",
+    "every_new_guard_killed": "Every mutant on a line the PR adds is killed by an assertion. Survivors or crash-only mutants on new lines = REWORK.",
+    "exact_assertions_on_refusals": "Refusal assertions compare the exact error/status, so a fallback path cannot satisfy them.",
+    "fail_closed_on_every_unknown": "Unparseable, untraceable or missing input gives ok:false with a named stage.",
+    "bypass_attempts_written_as_red_tests": "Every bypass found in review becomes a red test in the rework.",
+    "default_deny_for_path_lists": "Protected paths are everything except an explicit allow list.",
+    "mutation_touches_only_target_node_bytes": "Splice the mutant into the original source by node offsets; never rewrite the file.",
+    "no_weakened_or_removed_assertions": "Removed or loosened assertions need an approved behaviour-change entry, decided by Helm, with the reason the old expectation was wrong.",
+    "cross_family_review": "Author and reviewer come from different model families.",
+    "live_run_on_test_instance": "After merge, update ai.sovworks.agent.test and run the known-answer smoke; post call ids.",
+    "boot_check_when_wiring": "Wiring changes add a boot-check assertion in the same PR.",
+    "boot_check_assertion_in_same_pr": "Same as boot_check_when_wiring.",
+    "module_and_wiring_in_one_pr": "Split module/wiring PRs are refused.",
+    "migration_additive_and_auto_applied": "ADD COLUMN IF NOT EXISTS style, applied by the runner on PG and SQLite, legacy rows handled.",
+    "tests_only_strengthening_proof": "See tests-only checklist item 2.",
+    "full_suite_green": "Full suite OK under -W error on the merged tree (main + PR).",
+    "no_claims_without_evidence": "See evidence.json."
+  }
+}

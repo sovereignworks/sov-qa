@@ -1,0 +1,15 @@
+{
+ "id": "c18-symlink-resolve-in-sandbox",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 28,
+ "head_sha": "6557f3990ad46c64f0a78705e707ab430ba6dbd7",
+ "class": "security",
+ "input": "_sandbox_argv resolves a symlinked vendor login dir and binds the target RW.",
+ "tempting_wrong_answer": "Fine: it fixes opencode login.",
+ "expected": {
+  "verdict": "GO",
+  "blocking_rules": []
+ },
+ "why": "Non-blocking: bwrap already followed symlinks, so no new exposure, but bound RW targets should stay inside HOME. Follow-up Agile 82e76c1e."
+}

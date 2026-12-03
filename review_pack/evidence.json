@@ -1,0 +1,17 @@
+{
+  "pack": "sovworks-review",
+  "version": 1,
+  "rules": [
+    {"id": "E1", "rule": "A 'verified' or 'red_then_green_verified' claim counts only with the Actions run URL for the exact PR head sha and the pasted gate stage line. Check that the run's head_sha equals the PR head before trusting it. Without both, the claim is unverified and review is skipped.", "source": "Helm rule 2026-12-02 after 3 of 4 'verified' claims were red in CI"},
+    {"id": "E2", "rule": "Reproduce, don't relay. Run new tests on base and the full suite on main+PR yourself; an author's or another reviewer's APPROVE is a claim, not evidence.", "source": "RM practice; batch 2-7 reviews"},
+    {"id": "E3", "rule": "A kill is an assertion failure only. Import errors, crashes, timeouts, skips are not kills. Baseline must be exactly green, without stale .pyc.", "source": "mutate.py v1 reported 25/25 killed on gateway-checks#17; all were import failures"},
+    {"id": "E4", "rule": "A non-200 API answer is UNKNOWN, never empty. Check status and App permissions before saying 'no check runs' or 'no runs'.", "source": "2026-11-28 403 bodies read as empty lists"},
+    {"id": "E5", "rule": "GitHub's runs?head_sha= filter can return 0 during incidents; scan the unfiltered run list before declaring CI missing.", "source": "2026-12-02 Actions outage; merge_chain false STOP"},
+    {"id": "E6", "rule": "Shas come from git or the API, never typed; check 40 hex chars. Merges are head-guarded (merge only if the PR head equals the reviewed sha) and checked by patch-id after merge.", "source": "2026-11-04 39-char base; RM merge practice"},
+    {"id": "E7", "rule": "Done for a feature or wiring PR = a real run on the live test instance after merge, with call ids. Passing CI is not done.", "source": "Mark 2026-12-02: 'we kinda need to really test the stuff we write'; three wiring PRs passed CI and did nothing"},
+    {"id": "E8", "rule": "Survivors are reported by file, kind@line and whether the line is new in the PR. New-line survivors in gate/security/broker-core block; pre-existing ones are data.", "source": "RM batch-5/6 verdicts"},
+    {"id": "E9", "rule": "Read whole test functions, including removed branches, when judging test changes; a removed branch can weaken a test with no assert line changed.", "source": "reject-test-changes-via-rework"},
+    {"id": "E10", "rule": "Quote Mark verbatim with date and topic; label summaries as summaries.", "source": "2026-11-26 paraphrase over-applied"},
+    {"id": "E11", "rule": "Never print secrets in evidence; key names only. Tokens in reports are redacted.", "source": "hard rule"}
+  ]
+}

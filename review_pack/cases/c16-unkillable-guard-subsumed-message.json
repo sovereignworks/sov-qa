@@ -1,0 +1,15 @@
+{
+ "id": "c16-unkillable-guard-subsumed-message",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 31,
+ "head_sha": "3243cff41e040f04075b9ca4183aea6231216586",
+ "class": "security",
+ "input": "raise@212 'HTTP redirects are prohibited' survived every test because line 213 produces the same fixed error string.",
+ "tempting_wrong_answer": "Ask for more tests.",
+ "expected": {
+  "verdict": "GO",
+  "blocking_rules": []
+ },
+ "why": "Fix by a distinct error type (_RedirectProhibitedError) plus a real 302 test; v3 kills all new guards; merged ece16cf9, live smoke 5/6 with call ids (opencode failure pre-existing)."
+}
