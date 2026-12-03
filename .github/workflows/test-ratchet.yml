@@ -1,0 +1,66 @@
+name: Test count and skip ratchet
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-ratchet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out HEAD
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned test dependencies
+        run: python3 -m pip install pytest==8.3.5 pytest-xdist==3.6.1 pytest-randomly==3.16.0
+
+      - name: Run HEAD suite
+        id: head_suite
+        continue-on-error: true
+        run: python3 -W error -m pytest -n auto -p randomly --junitxml=head-junit.xml -q
+
+      - name: Run BASE suite
+        id: base_suite
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base-ratchet" "$BASE_SHA"
+          cd "$RUNNER_TEMP/base-ratchet"
+          python3 -W error -m pytest -n auto -p randomly --junitxml="$GITHUB_WORKSPACE/base-junit.xml" -q
+
+      - name: Enforce pull request ratchet
+        if: always() && github.event_name == 'pull_request'
+        run: python3 -W error -m sov_qa.test_ratchet --head-junit head-junit.xml --base-junit base-junit.xml --json
+
+      - name: Enforce main minimum
+        if: always() && github.event_name == 'push'
+        run: python3 -W error -m sov_qa.test_ratchet --head-junit head-junit.xml --min-ran 1 --json
+
+      - name: Require successful test suites
+        if: always()
+        env:
+          HEAD_OUTCOME: ${{ steps.head_suite.outcome }}
+          BASE_OUTCOME: ${{ steps.base_suite.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          test "$HEAD_OUTCOME" = success
+          if [ "$EVENT_NAME" = pull_request ]; then
+            test "$BASE_OUTCOME" = success
+          fi
