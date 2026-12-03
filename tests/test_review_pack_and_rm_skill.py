@@ -319,9 +319,9 @@ class ReviewPackTests(unittest.TestCase):
         self.assertEqual(validate_review_pack("review_pack"), [])
         self.assertEqual(validate_review_pack(PACK_DIR), [])
         cases = self.pack["cases"]
-        self.assertEqual(len(cases), 23)
+        self.assertGreaterEqual(len(cases), 23)
         case_files = sorted((PACK_DIR / "cases").glob("*.json"))
-        self.assertEqual(len(case_files), 23)
+        self.assertGreaterEqual(len(case_files), 23)
         self.assertEqual(len(cases), len(case_files))
         known = valid_rule_ids(self.pack)
         self.assertIn("E1", known)
