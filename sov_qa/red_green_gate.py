@@ -378,7 +378,8 @@ def run_red_green_gate(
             if is_tests_only:
                 ok, details = verify_tests_only_strengthening(
                     base, head, new_methods, existing_methods, base_overlay_files,
-                    _inspect, _run, _safe_file, _copy_file, timeout_s, pass_env)
+                    _inspect, _run, _safe_file, _copy_file, timeout_s, pass_env,
+                    test_cmd=test_cmd, selected_test_files=selected)
                 if ok:
                     return dict(ok=True, stage='tests_only_strengthening_verified', **context,
                                 killed_mutants=details.get('killed_mutants', 0),

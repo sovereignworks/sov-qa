@@ -1,10 +1,3 @@
-# Findings: Fixed the missing \n in _test_source and removed its replace workaround.
-# No other missing newline escapes were found in the supplied file.
-# Validation could not be completed: the workspace contains no source files,
-# sov_qa is unavailable, and this lane prohibits writes needed by py_compile
-# and the temporary-repository tests. No files were written.
-# rg was unavailable; Python was used to inspect the workspace instead.
-
 import subprocess
 import sys
 import unittest
@@ -26,6 +19,15 @@ _GUARDED_PRODUCT = (
     "    if value < 0:\n"
     "        return 0\n"
     "    return value\n"
+)
+
+_CHECK_PRODUCT = (
+    "# SPDX-License-Identifier: MIT\n"
+    'VERSION = "1"  # pinned\n'
+    "def check(x):\n"
+    "    if x < 0:\n"
+    '        raise ValueError("neg")\n'
+    "    return x\n"
 )
 
 
@@ -103,10 +105,25 @@ class RedGreenGateTestsOnlyTests(unittest.TestCase):
 
     def test_brand_new_test_file_killing_mutant_passes(self):
         root, revision = self._repo(
-            self._base(),
             {
-                "tests/test_app.py": _test_source(
-                    "self.assertEqual(clamp(-3), 0)"
+                "app.py": _CHECK_PRODUCT,
+                "tests/__init__.py": "",
+                "tests/test_existing.py": (
+                    "import unittest\n"
+                    "import app\n\n\n"
+                    "class ExistingTests(unittest.TestCase):\n"
+                    "    def test_positive(self):\n"
+                    "        self.assertEqual(app.check(1), 1)\n"
+                ),
+            },
+            {
+                "tests/test_app.py": (
+                    "import unittest\n"
+                    "import app\n\n\n"
+                    "class NegativeTests(unittest.TestCase):\n"
+                    "    def test_negative(self):\n"
+                    "        with self.assertRaises(ValueError):\n"
+                    "            app.check(-1)\n"
                 ),
             },
         )
@@ -116,6 +133,74 @@ class RedGreenGateTestsOnlyTests(unittest.TestCase):
             result["stage"], "tests_only_strengthening_verified", result
         )
         self.assertGreaterEqual(result["killed_mutants"], 1, result)
+
+    def test_source_comment_reading_test_fails(self):
+        root, revision = self._repo(
+            {
+                "app.py": _CHECK_PRODUCT,
+                "tests/__init__.py": "",
+                "tests/test_existing.py": (
+                    "import unittest\n\n\n"
+                    "class ExistingTests(unittest.TestCase):\n"
+                    "    def test_smoke(self):\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            },
+            {
+                "tests/test_source.py": (
+                    "# test_gate: allow-source-read\n"
+                    "import unittest\n"
+                    "from pathlib import Path\n"
+                    "import app\n\n\n"
+                    "class SourceTests(unittest.TestCase):\n"
+                    "    def test_source_comments(self):\n"
+                    "        app.check(1)\n"
+                    "        source = Path(app.__file__).read_text(\n"
+                    '            encoding="utf-8"\n'
+                    "        )\n"
+                    "        self.assertIn(\n"
+                    '            "# SPDX-License-Identifier: MIT", source\n'
+                    "        )\n"
+                    "        self.assertIn(\n"
+                    "            'VERSION = \"1\"  # pinned', source\n"
+                    "        )\n"
+                ),
+            },
+        )
+        result = run_red_green_gate(root, revision, _cmd())
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(
+            result["stage"], "tests_only_no_new_mutant_killed", result
+        )
+        self.assertGreaterEqual(result["mutants_tested"], 1, result)
+
+    def test_duplicate_brand_new_test_already_killed_by_base_fails(self):
+        complete_tests = (
+            "import unittest\n"
+            "import app\n\n\n"
+            "class CheckTests(unittest.TestCase):\n"
+            "    def test_negative(self):\n"
+            "        with self.assertRaises(ValueError):\n"
+            "            app.check(-1)\n\n"
+            "    def test_positive(self):\n"
+            "        self.assertEqual(app.check(1), 1)\n"
+        )
+        root, revision = self._repo(
+            {
+                "app.py": _CHECK_PRODUCT,
+                "tests/__init__.py": "",
+                "tests/test_existing.py": complete_tests,
+            },
+            {
+                "tests/test_dup.py": complete_tests,
+            },
+        )
+        result = run_red_green_gate(root, revision, _cmd())
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(
+            result["stage"], "tests_only_no_new_mutant_killed", result
+        )
+        self.assertGreaterEqual(result["mutants_tested"], 1, result)
 
     def test_brand_new_tautological_test_file_fails(self):
         root, revision = self._repo(
