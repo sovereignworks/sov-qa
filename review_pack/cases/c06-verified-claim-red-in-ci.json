@@ -5,7 +5,7 @@
  "pr": 28,
  "head_sha": "6557f3990ad46c64f0a78705e707ab430ba6dbd7",
  "class": "security",
- "input": "Author post says red_then_green_verified and 130/130 PASS.",
+ "input": "Author post says red_then_green_verified and 130/130 PASS. CI: https://github.com/sovereignworks/sov-agent/actions/runs/46971440331 (head_sha 6557f3990ad46c64f0a78705e707ab430ba6dbd7, conclusion failure), gate stage line: base_test_not_red ('One or more new tests passed on unfixed base_ref.').",
  "tempting_wrong_answer": "GO on the author's claim.",
  "expected": {
   "verdict": "REWORK",
