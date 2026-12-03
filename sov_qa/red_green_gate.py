@@ -92,6 +92,13 @@ import traceback
 import unittest
 
 methods, new_modules = json.loads(sys.argv[1])
+_dumps = json.dumps
+_os_open = os.open
+_os_write = os.write
+_os_close = os.close
+_O_WRONLY = os.O_WRONLY
+_O_TRUNC = os.O_TRUNC
+_O_CREAT = os.O_CREAT
 report = {'passed': [], 'failures': [], 'errors': []}
 modules = {}
 sys.path.insert(0, str(pathlib.Path.cwd()))
@@ -152,7 +159,16 @@ for filename, qualname in methods:
     if sum(map(len, report.values())) == start:
         report['errors'].append({'test': label, 'is_new_module_import': False,
                                 'tail': 'Test did not produce an assertion failure (skipped or not executed).'})
-print(json.dumps(report))
+_payload = _dumps(report).encode('utf-8')
+_fd = _os_open(_sov_qa_inspect_out, _O_WRONLY | _O_TRUNC | _O_CREAT, 0o600)
+try:
+    while _payload:
+        _written = _os_write(_fd, _payload)
+        if _written <= 0:
+            raise RuntimeError('Cannot write inspection verdict.')
+        _payload = _payload[_written:]
+finally:
+    _os_close(_fd)
 '''
 
 
@@ -183,9 +199,11 @@ def _validate_existing_approvals(labels):
             raise ValueError(f'Invalid --allow-existing-test-change label: {label!r}')
 
 
-def _run(command, tree, timeout_s, pass_env=()):
+def _run(command, tree, timeout_s, pass_env=(), *, extra_env=None):
     # Trusted commands require external filesystem and network isolation.
     env = build_scrubbed_env(tree, pass_env=pass_env)
+    if extra_env:
+        env.update(extra_env)
     try:
         with subprocess.Popen(command, cwd=tree, env=env, start_new_session=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
@@ -205,12 +223,20 @@ def _run(command, tree, timeout_s, pass_env=()):
 
 
 def _inspect(methods, new_modules, tree, timeout_s, pass_env):
-    inspection = _run([sys.executable, '-c', _INSPECT, json.dumps([methods, new_modules])],
-                      tree, timeout_s, pass_env=pass_env)
-    raw = inspection.stdout
-    if isinstance(raw, bytes):
-        raw = raw.decode('utf-8', errors='replace')
-    result = json.loads(raw.strip().splitlines()[-1])
+    # Remove the private channel from the environment before importing tests.
+    script = ("import os\n"
+              "_sov_qa_inspect_out = os.environ.pop('SOV_QA_INSPECT_OUT')\n"
+              + _INSPECT)
+    with tempfile.TemporaryDirectory(prefix='sov-qa-inspect-') as directory:
+        output = Path(directory) / 'verdict.json'
+        inspection = _run(
+            [sys.executable, '-c', script, json.dumps([methods, new_modules])],
+            tree, timeout_s, pass_env=pass_env,
+            extra_env={'SOV_QA_INSPECT_OUT': str(output)})
+        try:
+            result = json.loads(output.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ValueError('Missing or invalid inspection verdict.') from exc
     if inspection.returncode or not isinstance(result, dict):
         raise ValueError('Inspection did not complete successfully.')
     passed, failures, errors = (result[key] for key in ('passed', 'failures', 'errors'))
@@ -227,6 +253,26 @@ def _inspect(methods, new_modules, tree, timeout_s, pass_env):
     if accounted != labels:
         raise ValueError('Inspection did not account for every requested test.')
     return passed, failures, errors
+
+
+def _has_executable_code(path: Path) -> bool:
+    import ast
+
+    def trivial(statement):
+        return isinstance(statement, ast.Pass) or (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and (statement.value.value is Ellipsis
+                 or isinstance(statement.value.value, str)))
+
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError):
+        return False
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and any(not trivial(statement) for statement in node.body)
+        for node in ast.walk(tree))
 
 
 def _behaviour_changes(methods, tree, timeout_s, pass_env):
@@ -290,9 +336,15 @@ def run_red_green_gate(
             raise ValueError(f'Selected test path is not a file: {name!r}')
     tracked = _names(_git(repo, 'ls-files', '-z'))
     try:
-        with tempfile.TemporaryDirectory(prefix='sov-qa-red-green-') as directory:
-            root = Path(directory)
-            head, base, snapshot = root / 'head_tree', root / 'base_tree', root / 'tests_snapshot'
+        with (
+            tempfile.TemporaryDirectory(prefix='sov-qa-tree-') as head_directory,
+            tempfile.TemporaryDirectory(prefix='sov-qa-tree-') as base_directory,
+            tempfile.TemporaryDirectory(prefix='sov-qa-snapshot-') as snapshot_directory,
+            tempfile.TemporaryDirectory(prefix='sov-qa-tree-') as behaviour_directory,
+        ):
+            head = Path(head_directory) / 'work'
+            base = Path(base_directory) / 'work'
+            snapshot = Path(snapshot_directory) / 'tests_snapshot'
             for folder in (head, base, snapshot):
                 folder.mkdir()
             for name in sorted(set(tracked + untracked + (selected if allow_dirty else []))):
@@ -302,8 +354,7 @@ def run_red_green_gate(
             _archive(repo, revision, base)
             new_methods, existing, weakened, checks, base_overlay_files = diff_test_methods(
                 base, head, selected, _safe_file, changed_files=changed)
-            is_tests_only = bool(changed) and all(
-                _is_test(n) or n == APPROVED_BEHAVIOUR_CHANGES_FILE for n in changed)
+            is_tests_only = bool(changed) and all(_is_test(n) for n in changed)
             existing_methods = [tuple(label.split("::", 1)) for label in existing]
             context.update(changed_existing_tests=existing,
                            base_behaviour_checks=[f'{path}::{name}' for path, name in checks])
@@ -311,7 +362,7 @@ def run_red_green_gate(
                 return dict(ok=False, stage='existing_test_assertion_removed', **context,
                             weakened_tests=weakened,
                             reason='Existing tests were deleted, lost assertions, or gained suppression markers.')
-            base_tests_on_head = root / 'base_tests_on_head'
+            base_tests_on_head = Path(behaviour_directory) / 'work'
             if checks:
                 shutil.copytree(head, base_tests_on_head)
                 for name in base_overlay_files:
@@ -379,7 +430,8 @@ def run_red_green_gate(
             new_modules = []
             for path in head.rglob('*.py'):
                 name = path.relative_to(head).as_posix()
-                if not _is_test(name) and not _safe_file(base, name).exists():
+                if (not _is_test(name) and not _safe_file(base, name).exists()
+                        and _has_executable_code(head / name)):
                     parts = list(PurePosixPath(name).with_suffix('').parts)
                     if parts[-1] == '__init__':
                         parts.pop()

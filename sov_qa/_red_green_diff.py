@@ -13,32 +13,51 @@ def load_repo_behaviour_approvals(
     repo_root: Path, base: str, head: str = "HEAD",
     rel_path: str = APPROVED_BEHAVIOUR_CHANGES_FILE,
 ) -> tuple[str, ...]:
-    target = repo_root / rel_path
-    if not target.resolve().is_relative_to(repo_root.resolve()):
+    relative = PurePosixPath(rel_path)
+    if (relative.is_absolute() or not relative.parts
+            or '..' in relative.parts or '\\' in rel_path or '\x00' in rel_path):
         raise ValueError("invalid_approval_file")
-    try:
-        mode = os.lstat(target).st_mode
-    except FileNotFoundError:
-        pass
-    else:
-        if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+    repo_root = Path(repo_root).resolve()
+    target = repo_root
+    for index, part in enumerate(relative.parts):
+        target = target / part
+        try:
+            mode = os.lstat(target).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(mode):
             raise ValueError("invalid_approval_file")
+        if index == len(relative.parts) - 1:
+            if not stat.S_ISREG(mode):
+                raise ValueError("invalid_approval_file")
+        elif not stat.S_ISDIR(mode):
+            raise ValueError("invalid_approval_file")
+    if not target.resolve().is_relative_to(repo_root):
+        raise ValueError("invalid_approval_file")
+    rel_path = relative.as_posix()
     try:
-        diff = subprocess.run(
-            ['git', '-C', str(repo_root), 'diff', '--no-color', '--no-renames',
-             '-U0', base, head, '--', rel_path],
+        listing = subprocess.run(
+            ['git', '-C', str(repo_root), 'ls-tree', '-z', base, '--',
+             ':(literal)' + rel_path],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='utf-8').stdout
+        records = [record for record in listing.split('\x00') if record]
+        if not records:
+            return ()
+        if len(records) != 1:
+            raise ValueError("invalid_approval_file")
+        metadata, filename = records[0].split('\t', 1)
+        mode, kind, _oid = metadata.split()
+        if filename != rel_path or mode not in ('100644', '100755') or kind != 'blob':
+            raise ValueError("invalid_approval_file")
+        contents = subprocess.run(
+            ['git', '-C', str(repo_root), 'show', f'{base}:{rel_path}'],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             encoding='utf-8').stdout
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise RuntimeError(f'Cannot read approval diff: {exc}') from exc
-    entries = []
-    for line in diff.splitlines():
-        if not line.startswith('+') or line.startswith('+++'):
-            continue
-        entry = line[1:].strip()
-        if entry and not entry.startswith('#'):
-            entries.append(entry)
-    return tuple(entries)
+        raise RuntimeError(f'Cannot read BASE approval file: {exc}') from exc
+    return tuple(entry for line in contents.splitlines()
+                 if (entry := line.strip()) and not entry.startswith('#'))
 
 def _aliases(path):
     aliases = {}
@@ -68,7 +87,7 @@ def _test_methods(path):
             decorators = class_decorators
             if isinstance(child, ast.ClassDef):
                 decorators += tuple(child.decorator_list)
-            if isinstance(child, _FUNCTIONS) and child.name.startswith('test_'):
+            if isinstance(child, _FUNCTIONS) and child.name.startswith('test'):
                 name = '.'.join(qualname)
                 if name in found:
                     raise ValueError(f'Ambiguous duplicate test method: {path}::{name}')
@@ -93,7 +112,7 @@ def _class_headers(path):
                 header = ast.ClassDef(**{key: value for key, value in ast.iter_fields(child)
                                          if key != 'body'}, body=[])
                 enclosing += (ast.dump(header),)
-            if isinstance(child, _FUNCTIONS) and child.name.startswith('test_'):
+            if isinstance(child, _FUNCTIONS) and child.name.startswith('test'):
                 found['.'.join(qualname)] = enclosing
             visit(child, qualname, enclosing)
 
@@ -107,7 +126,7 @@ def _shared_code(path):
 
     class StripTests(ast.NodeTransformer):
         def visit_FunctionDef(self, node):
-            return None if node.name.startswith('test_') else self.generic_visit(node)
+            return None if node.name.startswith('test') else self.generic_visit(node)
 
         visit_AsyncFunctionDef = visit_FunctionDef
 

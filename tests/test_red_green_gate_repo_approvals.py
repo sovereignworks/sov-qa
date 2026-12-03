@@ -49,7 +49,7 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         self._git(root, "commit", "-qm", "head")
         return root, "HEAD~1"
 
-    def _changed_repo(self, approval_content=None):
+    def _changed_repo(self, approval_content=None, *, approval_on_base=False):
         base = {
             "app.py": "def value():\n    return 400\n",
             "tests/__init__.py": "",
@@ -83,7 +83,8 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
             ),
         }
         if approval_content is not None:
-            head[".sov-qa/approved-behaviour-changes"] = approval_content
+            approval_tree = base if approval_on_base else head
+            approval_tree[".sov-qa/approved-behaviour-changes"] = approval_content
         return self._repo(base, head)
 
     def _main(self, root, base):
@@ -92,9 +93,21 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
                 ["--repo", str(root), "--base", base, "--test-cmd", *_cmd()]
             )
 
-    def test_repo_approval_file_approves_listed_behaviour_change_ignoring_comments(self):
+    def test_pr_cannot_approve_its_own_behaviour_change(self):
         root, base = self._changed_repo(
             "# comment\n\ntests/test_app.py::TestApp.test_value\n"
+        )
+        self.assertEqual(load_repo_behaviour_approvals(root, base), ())
+        result = run_red_green_gate(root, base, _cmd())
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['stage'], 'existing_test_behaviour_changed')
+        self.assertEqual(result['approved_behaviour_changes'], [])
+        self.assertNotEqual(self._main(root, base), 0)
+
+    def test_base_approval_file_approves_listed_behaviour_change_ignoring_comments(self):
+        root, base = self._changed_repo(
+            "# comment\n\ntests/test_app.py::TestApp.test_value\n",
+            approval_on_base=True,
         )
         result = run_red_green_gate(root, base, _cmd())
         self.assertTrue(result["ok"])
@@ -106,7 +119,8 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         self.assertEqual(self._main(root, base), 0)
 
     def test_repo_approval_file_wildcard_rejected(self):
-        root, base = self._changed_repo("tests/test_app.py::*\n*\n")
+        root, base = self._changed_repo(
+            "tests/test_app.py::*\n*\n", approval_on_base=True)
         with self.assertRaises(ValueError) as caught:
             run_red_green_gate(root, base, _cmd())
         self.assertNotEqual(str(caught.exception), "")
@@ -158,14 +172,14 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
 
     def test_unapproved_change_still_fails_when_other_test_approved_in_repo_file(self):
         root, base = self._changed_repo(
-            "tests/test_app.py::TestApp.test_other\n"
+            "tests/test_app.py::TestApp.test_other\n", approval_on_base=True
         )
         result = run_red_green_gate(root, base, _cmd())
         self.assertFalse(result["ok"])
         self.assertEqual(result["stage"], "existing_test_behaviour_changed")
         self.assertEqual(result["base_ref"], base)
 
-    def test_old_approval_entry_on_base_does_not_exempt_future_pr(self):
+    def test_approval_entry_already_on_base_is_accepted(self):
         base = {
             "app.py": "def value():\n    return 400\n",
             "tests/__init__.py": "",
@@ -203,15 +217,15 @@ class RedGreenGateRepoApprovalsTests(unittest.TestCase):
         }
         root, base_ref = self._repo(base, head)
         result = run_red_green_gate(root, base_ref, _cmd())
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["stage"], "existing_test_behaviour_changed")
-        self.assertIn(
-            "tests/test_app.py::TestApp.test_value",
-            [entry["test"] for entry in result["changed_behaviour_tests"]],
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["stage"], "red_then_green_verified")
+        self.assertEqual(
+            load_repo_behaviour_approvals(root, base_ref),
+            ("tests/test_app.py::TestApp.test_value",),
         )
-        self.assertNotIn(
-            "tests/test_app.py::TestApp.test_value",
+        self.assertEqual(
             result["approved_behaviour_changes"],
+            ["tests/test_app.py::TestApp.test_value"],
         )
 
 

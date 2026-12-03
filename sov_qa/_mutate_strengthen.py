@@ -1388,14 +1388,17 @@ def verify_tests_only_strengthening(base_tree, head_tree, new_methods, existing_
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(mutated_bytes)
                     _clear_pyc_safely(mut_head, rel, safe_file_fn)
-                    head_status, head_violation = _execute_methods(
-                        mut_head, new_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                    try:
+                        head_status, head_violation = _execute_methods(
+                            mut_head, new_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                    except subprocess.TimeoutExpired:
+                        head_status = {label: 'timeout' for label in _labels(new_methods)}
                 if head_violation:
                     violated_any = True
                     return failure("source_introspection_violation: "
                                    "changed tests inspected mutated source; no mutation credit given")
                 expected_new = set(_labels(new_methods))
-                if expected_new and set(head_status) >= expected_new and any(head_status.get(l) == "fail" for l in expected_new):
+                if expected_new and set(head_status) >= expected_new and any(head_status.get(l) in ('fail', 'timeout') for l in expected_new):
                     if test_cmd:
                         if base_inventory_inconclusive:
                             return failure("base_suite_inconclusive: "
@@ -1419,8 +1422,12 @@ def verify_tests_only_strengthening(base_tree, head_tree, new_methods, existing_
                                 _clear_pyc_safely(mut_base, rel, safe_file_fn)
                                 if clean_base_passing_ids:
                                     inv_methods = [m for m in discovered_base_methods if _label(*m) in clean_base_passing_ids]
-                                    base_status, base_violation = _execute_methods(
-                                        mut_base, inv_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                                    try:
+                                        base_status, base_violation = _execute_methods(
+                                            mut_base, inv_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                                    except subprocess.TimeoutExpired:
+                                        # BASE also fails to finish: no strengthening credit.
+                                        continue
                                     if base_violation:
                                         violated_any = True
                                         return failure("source_introspection_violation: "
@@ -1438,7 +1445,10 @@ def verify_tests_only_strengthening(base_tree, head_tree, new_methods, existing_
                                                        "mutated BASE run was inconclusive")
                                 else:
                                     with _rooted_env(mut_base):
-                                        base_proc = run_fn(test_cmd, mut_base, timeout_s, _augmented_pass_env(pass_env))
+                                        try:
+                                            base_proc = run_fn(test_cmd, mut_base, timeout_s, _augmented_pass_env(pass_env))
+                                        except subprocess.TimeoutExpired:
+                                            continue
                                     if _is_exact_zero_returncode(base_proc):
                                         need_new = False
                                         killed_this = True
@@ -1466,15 +1476,22 @@ def verify_tests_only_strengthening(base_tree, head_tree, new_methods, existing_
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(mutated_bytes)
                         _clear_pyc_safely(mut_head, rel, safe_file_fn)
-                        head_status, head_violation = _execute_methods(
-                            mut_head, existing_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                        try:
+                            head_status, head_violation = _execute_methods(
+                                mut_head, existing_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                        except subprocess.TimeoutExpired:
+                            head_status = {label: 'timeout' for label in _labels(existing_methods)}
                     with _disposable_tree(base_tree) as mut_base:
                         target = safe_file_fn(mut_base, rel)
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(base_mutated_bytes)
                         _clear_pyc_safely(mut_base, rel, safe_file_fn)
-                        base_status, base_violation = _execute_methods(
-                            mut_base, existing_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                        try:
+                            base_status, base_violation = _execute_methods(
+                                mut_base, existing_methods, [rel], timeout_s, pass_env, run_fn, inspect_fn)
+                        except subprocess.TimeoutExpired:
+                            # A timeout on both versions does not establish improvement.
+                            continue
                 if head_violation or base_violation:
                     violated_any = True
                     return failure("source_introspection_violation: "
@@ -1489,7 +1506,7 @@ def verify_tests_only_strengthening(base_tree, head_tree, new_methods, existing_
                                        "changed-test BASE run skipped or errored")
                     if any(v == "error" for v in head_status.values()):
                         crashed_mutants += 1
-                    if any(head_status.get(label) == "fail" and base_status.get(label) == "pass"
+                    if any(head_status.get(label) in ('fail', 'timeout') and base_status.get(label) == "pass"
                            for label in expected_existing):
                         need_existing = False
                         killed_this = True
