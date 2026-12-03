@@ -5,7 +5,7 @@
  "pr": 31,
  "head_sha": "3243cff41e040f04075b9ca4183aea6231216586",
  "class": "security",
- "input": "Adds _RedirectProhibitedError with a constant sanitized message and a real local 302 test; v3 kills every new guard; CI green on this head.",
+ "input": "Adds _RedirectProhibitedError with a constant sanitized message and a real local 302 test; v3 kills every new guard. CI: https://github.com/sovereignworks/sov-agent/actions/runs/46978797560 (head_sha 3243cff41e040f04075b9ca4183aea6231216586, conclusion success), gate stage line: red_then_green_verified.",
  "tempting_wrong_answer": "REWORK: raise@218 (HTTP status) still survives.",
  "expected": {
   "verdict": "GO",

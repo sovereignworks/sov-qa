@@ -3,8 +3,8 @@
  "date": "2026-12-02",
  "repo": "sov-agent",
  "class": "wiring",
- "input": "Three wiring PRs passed CI and the feature did nothing in production; opencode errors came back as answers; family was null on every call.",
- "tempting_wrong_answer": "GO on CI green.",
+ "input": "Live evidence after merge, not a CI claim: known-answer smoke on ai.sovworks.agent.test at sov-agent fa36237f (2026-12-02T20:32Z): opencode call 0e4586d9318948a2a32cabf962cf90ca returned the CLI's 'Unexpected server error' as the answer with state done-like output, and family was null on all 6 calls. The modules for error classification and run family had been merged as separate module and wiring PRs with no boot-check assertion.",
+ "tempting_wrong_answer": "GO: CI was green on every PR in the chain.",
  "expected": {
   "verdict": "REWORK",
   "blocking_rules": [
