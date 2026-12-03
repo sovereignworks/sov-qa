@@ -121,7 +121,8 @@
               ]
             },
             "gate_stage": {
-              "type": "string"
+              "type": "string",
+              "pattern": "\\S"
             }
           }
         },

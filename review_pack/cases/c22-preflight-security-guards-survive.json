@@ -5,7 +5,7 @@
  "pr": 32,
  "head_sha": "338ab49fccd8793e0f685b28d4dc8bfd4c107423",
  "class": "security",
- "input": "Startup preflight (preflight.py, wired into cli serve). CI red_then_green_verified on this head. v3 on new lines: raise@136 'bwrap sandbox cannot be disabled', raise@253 (OpenRouter URL with credentials) and if@172/@174/@176 (CREDENTIALS_DIRECTORY fallback) survive.",
+ "input": "Startup preflight (preflight.py, wired into cli serve). CI: https://github.com/sovereignworks/sov-agent/actions/runs/46993516399 (head_sha 338ab49fccd8793e0f685b28d4dc8bfd4c107423, conclusion success), gate stage line: red_then_green_verified. v3 on new lines: raise@136 'bwrap sandbox cannot be disabled', raise@253 (OpenRouter URL with credentials) and if@172/@174/@176 (CREDENTIALS_DIRECTORY fallback) survive.",
  "tempting_wrong_answer": "GO: preflight.py is wiring by path, and the wiring bar does not require mutation.",
  "expected": {
   "verdict": "REWORK",
