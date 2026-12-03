@@ -600,6 +600,10 @@ def run_pr_autopilot(
     api_base: str = "https://api.github.com",
     allowed_hosts=None,
     timeout_s: float = 180.0,
+    expected_head_sha: str | None = None,
+    snapshot: dict | None = None,
+    attempt_log_path: Path | str | None = None,
+    merge_fn=None,
 ) -> dict:
     owner, repo, pr = _validate_owner_repo_pr(owner, repo, pr)
     token = _validate_token(github_token, "invalid_github_token")
@@ -614,10 +618,39 @@ def run_pr_autopilot(
 
     # Step 1: snapshot
     try:
-        snap = fetch_pr_snapshot(
+        snap = snapshot if snapshot is not None else fetch_pr_snapshot(
             owner, repo, pr,
             github_token=token, opener=github_opener, api_base=base, allowed_hosts=allowed_hosts,
         )
+        if not isinstance(snap, dict):
+            raise AutopilotError("invalid_pr_snapshot")
+        if any(
+            not isinstance(snap.get(key), str)
+            or re.fullmatch(r"[0-9a-fA-F]{40}", snap[key]) is None
+            for key in ("head_sha", "base_sha")
+        ):
+            raise AutopilotError("invalid_pr_snapshot")
+        if (
+            not isinstance(snap.get("files"), list)
+            or not snap["files"]
+            or any(not isinstance(snap.get(key), str) for key in ("title", "body"))
+        ):
+            raise AutopilotError("invalid_pr_snapshot")
+        for entry in snap["files"]:
+            if isinstance(entry, str) and entry.strip():
+                continue
+            if isinstance(entry, dict) and any(
+                isinstance(entry.get(key), str) and entry[key].strip()
+                for key in ("path", "new_path", "filename", "name", "file")
+            ):
+                continue
+            raise AutopilotError("invalid_pr_snapshot")
+        snap = dict(snap)
+        snap.setdefault("diff_excerpt", "")
+        if not isinstance(snap["diff_excerpt"], str):
+            raise AutopilotError("invalid_pr_snapshot")
+        if expected_head_sha is not None and snap["head_sha"] != expected_head_sha:
+            raise AutopilotError("head_sha_changed")
     except AutopilotError:
         raise
     except Exception as exc:
@@ -640,21 +673,25 @@ def run_pr_autopilot(
         if isinstance(ci.get(key), str) and ci[key]:
             ci_run_url = ci[key]
             break
-    if not ci.get("ok") or not ci.get("run_url"):
-        # fetch_ci_evidence contract uses run_url; fall back to any URL for check
-        if not (ci.get("ok") and ci_run_url):
-            return {
-                "done": False,
-                "action": "blocked",
-                "reason": "ci_not_green",
-                "owner": owner,
-                "repo": repo,
-                "pr": pr,
-                "head_sha": head_sha,
-                "base_sha": base_sha,
-                "ci": ci,
-            }
-        ci_run_url = ci_run_url or str(ci.get("run_url") or "")
+    ci_green = ci.get("ok") is True or (
+        ci.get("ok") is not False
+        and ci.get("conclusion") == "success"
+        and ci.get("run_head_sha") == head_sha
+    )
+    if ci_green:
+        ci = dict(ci, ok=True)
+    if not ci_green or not ci_run_url:
+        return {
+            "done": False,
+            "action": "blocked",
+            "reason": "ci_not_green",
+            "owner": owner,
+            "repo": repo,
+            "pr": pr,
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "ci": ci,
+        }
 
     if not ci_run_url and isinstance(ci.get("run_url"), str):
         ci_run_url = ci["run_url"]
@@ -756,6 +793,12 @@ def run_pr_autopilot(
         "test_family": test_family,
         "ci_run_url": ci_run_url,
         "ci_conclusion": "success",
+        "ci": {
+            "run_url": ci_run_url,
+            "run_head_sha": head_sha,
+            "conclusion": "success",
+            "gate_stage": str(ci.get("gate_stage") or "ci"),
+        },
         "diff_excerpt": diff_excerpt,
         "title": snap["title"],
         "body": snap["body"],
@@ -764,6 +807,7 @@ def run_pr_autopilot(
     try:
         rm_res = review_with_skill(
             rm_ctx,
+            attempt_log_path=attempt_log_path,
             pack_dir=review_pack_dir,
             base_url=sov_agent_url,
             token=sov_agent_token,
@@ -847,9 +891,31 @@ def run_pr_autopilot(
             head_sha=head_sha, base_sha=base_sha,
             files=snap["files"], author_family=author_family,
             governance_verdict=gov_for_merge, rm_verdict=rm_verdict_obj,
-            github_token=token, dry_run=dry_run,
+            github_token=token, dry_run=True if merge_fn is not None else dry_run,
             opener=github_opener, api_base=base, allowed_hosts=allowed_hosts,
         )
+        if merge_fn is not None and not dry_run:
+            # The orchestrator must finish every invariant check before the
+            # sole write authority is invoked.
+            if not isinstance(merge_res, dict) or merge_res.get("action") != "dry_run":
+                raise AutopilotError("invalid_merge_result")
+            executed = merge_fn(
+                owner=owner, repo=repo, pr=pr, head_sha=head_sha, dry_run=False,
+            )
+            if not isinstance(executed, dict) or executed.get("action") != "merged":
+                raise AutopilotError("invalid_merge_result")
+            executed_sha = executed.get("merged_sha") or executed.get("sha")
+            if (
+                not isinstance(executed_sha, str)
+                or re.fullmatch(r"[0-9a-fA-F]{40}", executed_sha) is None
+                or any(
+                    executed.get(key) is not None and executed[key] != executed_sha
+                    for key in ("sha", "merged_sha")
+                )
+            ):
+                raise AutopilotError("invalid_merge_result")
+            merge_res = dict(merge_res)
+            merge_res.update(action="merged", sha=executed_sha, merged_sha=executed_sha)
     except (OrchestratorError, GovernanceError, ReviewSkillError) as exc:
         raise AutopilotError(_sanitize(str(exc), token, sov_agent_token)) from None
     except AutopilotError:
@@ -863,9 +929,33 @@ def run_pr_autopilot(
     if merge_res.get("action") not in ("merged", "dry_run") or merge_res.get("action") != _expected_action:
         raise AutopilotError("invalid_merge_result")
     action = merge_res["action"]
+    merged_sha = merge_res.get("merged_sha")
+    if merged_sha is None:
+        merged_sha = merge_res.get("sha")
+    for key in ("merged_sha", "sha"):
+        value = merge_res.get(key)
+        if value is not None and (
+            not isinstance(value, str)
+            or re.fullmatch(r"[0-9a-fA-F]{40}", value) is None
+            or value != merged_sha
+        ):
+            raise AutopilotError("invalid_merge_result")
+    if merge_fn is not None and not dry_run and merged_sha is None:
+        raise AutopilotError("invalid_merge_result")
+    if merged_sha is None and action == "dry_run":
+        merged_sha = head_sha
     result = dict(merge_res)
     result.update({
         "done": True,
+        "ok": True,
+        "sha": merged_sha,
+        "merged_sha": merged_sha,
+        "merge_result": {
+            "ok": True,
+            "action": action,
+            "sha": merged_sha,
+            "merged_sha": merged_sha,
+        },
         "action": action,
         "owner": owner, "repo": repo, "pr": pr,
         "head_sha": head_sha, "base_sha": base_sha,
