@@ -49,7 +49,7 @@ def normalize_repo_path(path: str) -> str:
         previous = None
         while segment != previous:
             previous = segment
-            segment = segment.rstrip().rstrip(".")
+            segment = segment.strip().rstrip(".")
         if not segment or segment in {".", ".."} or ":" in segment:
             raise ReviewSkillError("invalid_path")
         normalized.append(segment.casefold())
@@ -99,12 +99,23 @@ def classify_files(paths: list[str], pack: dict) -> str:
         patterns = _PATTERNS.get(category, ())
         if any(_matches(path, pattern) for path in normalized for pattern in patterns):
             return category
-    if all(
+    allowlisted_paths = all(
+        path.isascii()
+        and path == path.strip()
+        and all(
+            segment
+            and segment == segment.strip()
+            and not segment.endswith(".")
+            for segment in path.split("/")
+        )
+        for path in paths
+    )
+    if allowlisted_paths and all(
         path.startswith("tests/") or path == ".sov-qa/approved-behaviour-changes"
-        for path in normalized
+        for path in paths
     ):
         return "tests-only"
-    if all(path.endswith(".md") for path in normalized):
+    if allowlisted_paths and all(path.endswith(".md") for path in paths):
         return "docs"
     return "product"
 
@@ -148,6 +159,7 @@ def build_review_prompt(pack: dict, context: dict) -> str:
     keys = (
         "repo", "pr", "head_sha", "base_sha", "class", "author_family", "input",
         "scope", "ci", "mutation", "diff", "live_smoke", "files",
+        "full_suite", "red_on_base",
     )
     review_input = {key: context[key] for key in keys if key in context}
     contract = {
@@ -219,6 +231,10 @@ def _base_url(value: str) -> str:
         if (
             parts.scheme not in {"http", "https"}
             or not parts.hostname
+            or (
+                parts.scheme == "http"
+                and parts.hostname not in {"127.0.0.1", "::1", "localhost"}
+            )
             or parts.username is not None
             or parts.password is not None
             or parts.query
@@ -256,15 +272,12 @@ def call_sov_agent(
     timeout_s: float = 180.0,
     poll_interval_s: float = 2.0,
     opener=None,
-    require_family: bool = True,
-    fallback_family: str | None = None,
     api_mode: str = "v1",
 ) -> tuple[str, str, str]:
     """Submit once, then poll only documented in-progress states.
 
-    fallback_family is an explicit legacy-test override, never inferred from
-    requested model selection. Exceptions never include response bodies,
-    prompt text, URLs, or credentials.
+    Every completed response must attest its reviewer family. Exceptions never
+    include response bodies, prompt text, URLs, or credentials.
     """
     if type(api_mode) is not str or api_mode not in {"v1", "gen4"}:
         raise ReviewSkillError("invalid_api_mode")
@@ -279,12 +292,6 @@ def call_sov_agent(
         raise ReviewSkillError("invalid_token")
     if type(prompt) is not str or not prompt.strip():
         raise ReviewSkillError("invalid_prompt")
-    if type(require_family) is not bool:
-        raise ReviewSkillError("invalid_require_family")
-    if fallback_family is not None and (
-        type(fallback_family) is not str or not fallback_family.strip()
-    ):
-        raise ReviewSkillError("invalid_fallback_family")
     if type(exclude_families) is not tuple or any(
         type(family) is not str or not family.strip() for family in exclude_families
     ):
@@ -390,13 +397,18 @@ def call_sov_agent(
         if raw_poll_id is None:
             raw_poll_id = identifiers[0]
 
-        family = response.get("family")
-        if family is None and isinstance(response.get("selected"), dict):
-            family = response["selected"].get("model_family")
+        families = []
+        if "family" in response:
+            families.append(response["family"])
+        selection = response.get("selected")
+        if type(selection) is dict and "model_family" in selection:
+            families.append(selection["model_family"])
+        if any(type(item) is not str or not item.strip() for item in families):
+            raise ReviewSkillError("invalid_reviewer_family")
+        if len({item.strip().casefold() for item in families}) > 1:
+            raise ReviewSkillError("reviewer_family_changed")
+        family = families[0].strip() if families else None
         if family is not None:
-            if type(family) is not str or not family.strip():
-                raise ReviewSkillError("invalid_reviewer_family")
-            family = family.strip()
             if (
                 attested_family is not None
                 and family.casefold() != attested_family.casefold()
@@ -408,17 +420,8 @@ def call_sov_agent(
         if state == "done":
             # Require identity on the completed response itself.
             served = family
-            if served is None and fallback_family is not None:
-                served = fallback_family.strip()
-                if (
-                    attested_family is not None
-                    and served.casefold() != attested_family.casefold()
-                ):
-                    raise ReviewSkillError("reviewer_family_changed")
             if served is None:
-                if require_family:
-                    raise ReviewSkillError("missing_reviewer_family")
-                served = ""
+                raise ReviewSkillError("missing_reviewer_family")
             if served.casefold() in excluded:
                 raise ReviewSkillError("excluded_reviewer_family")
             answers = []
@@ -458,10 +461,11 @@ def review_with_skill(
     base_url: str,
     token: str,
     select: dict | None = None,
-    fallback_family: str | None = None,
     timeout_s: float = 180.0,
     opener=None,
     api_mode: str = "v1",
+    require_files: bool = True,
+    allow_prose_rework_evidence: bool = False,
 ) -> dict:
     try:
         pack = load_review_pack(pack_dir)
@@ -472,6 +476,8 @@ def review_with_skill(
     if type(context) is not dict or not _json_value(context):
         raise ReviewSkillError("invalid_context")
     review_input = dict(context)
+    if require_files and review_input.get("scope", "pr") == "pr" and "files" not in review_input:
+        raise ReviewSkillError("review_target_mismatch")
     if "class" in review_input:
         category = review_input["class"]
         if type(category) is not str or category not in CLASS_ORDER:
@@ -484,8 +490,8 @@ def review_with_skill(
         category = classify_files(review_input.get("files"), pack)
         review_input["class"] = category
 
-    author = review_input.get("author_family", "")
-    if type(author) is not str:
+    author = review_input.get("author_family")
+    if type(author) is not str or any(not part.strip() for part in author.split(",")):
         raise ReviewSkillError("invalid_author_family")
     review_input["author_family"] = author
     if (
@@ -512,7 +518,6 @@ def review_with_skill(
         base_url, token, prompt,
         exclude_families=tuple(part.strip() for part in author.split(",") if part.strip()),
         select=select,
-        fallback_family=fallback_family,
         timeout_s=timeout_s,
         opener=opener,
         api_mode=api_mode,
@@ -524,15 +529,36 @@ def review_with_skill(
     verdict["reviewer"]["family"] = family
     verdict["reviewer"]["author_family"] = author
 
-    if validate_verdict(verdict, pack):
-        raise ReviewSkillError("invalid_verdict")
+    evidence = verdict.get("evidence", {})
+    if type(evidence) is dict:
+        for key in ("ci", "live_smoke", "mutation", "full_suite", "red_on_base"):
+            if (
+                allow_prose_rework_evidence
+                and verdict.get("verdict") == "REWORK"
+                and key == "ci"
+                and "ci" not in review_input
+            ):
+                continue
+            if key in evidence and (
+                key not in review_input
+                or json.dumps(evidence[key], sort_keys=True, allow_nan=False)
+                != json.dumps(review_input[key], sort_keys=True, allow_nan=False)
+            ):
+                raise ReviewSkillError("review_evidence_mismatch")
+    if verdict.get("verdict") == "GO":
+        required = {"pr", "head_sha", "base_sha", "ci"}
+        if review_input.get("scope", "pr") == "pr":
+            required.add("files")
+        if required - review_input.keys():
+            raise ReviewSkillError("review_target_mismatch")
+        for key in ("pr", "head_sha", "base_sha"):
+            if key not in verdict or verdict[key] != review_input[key]:
+                raise ReviewSkillError("review_target_mismatch")
     for key in ("repo", "pr", "head_sha", "base_sha", "class"):
         if key in review_input and verdict.get(key) != review_input[key]:
             raise ReviewSkillError("review_target_mismatch")
     if verdict.get("scope", "pr") != review_input.get("scope", "pr"):
         raise ReviewSkillError("review_target_mismatch")
-    # Bind structured CI supplied by the caller whenever the verdict uses CI.
-    ci = verdict.get("evidence", {}).get("ci")
-    if ci is not None and "ci" in review_input and ci != review_input["ci"]:
-        raise ReviewSkillError("review_evidence_mismatch")
+    if validate_verdict(verdict, pack):
+        raise ReviewSkillError("invalid_verdict")
     return verdict
