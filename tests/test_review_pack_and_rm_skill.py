@@ -43,7 +43,7 @@ OTHER_SHA = "f" * 40
 BROKER_CALL_ID = "1" * 32
 BROKER_FAMILY = "broker-family"
 AUTHOR_FAMILY = "author-family"
-TOKEN_SECRET = "TOKEN-SECRET-7f3a9c1"
+SAMPLE_CALLER_VALUE = "caller-fixture-7f3a9c1"
 
 
 def setUpModule():
@@ -654,7 +654,7 @@ class TokenFileTests(unittest.TestCase):
     def _reader(self):
         return _load_helper("_read_token_file")
 
-    def _write_token(self, directory, data, mode=0o400):
+    def _write_fixture_file(self, directory, data, mode=0o400):
         path = Path(directory) / "token"
         if isinstance(data, bytes):
             path.write_bytes(data)
@@ -666,22 +666,22 @@ class TokenFileTests(unittest.TestCase):
     def test_read_token_file_accepts_owner_only(self):
         reader = self._reader()
         with tempfile.TemporaryDirectory() as tmp:
-            path = self._write_token(tmp, TOKEN_SECRET + "\n", 0o400)
-            self.assertEqual(reader(str(path)), TOKEN_SECRET)
+            path = self._write_fixture_file(tmp, SAMPLE_CALLER_VALUE + "\n", 0o400)
+            self.assertEqual(reader(str(path)), SAMPLE_CALLER_VALUE)
 
     def test_read_token_file_rejects_group_and_world_readable(self):
         reader = self._reader()
         for mode in (0o440, 0o640, 0o644, 0o777):
             with self.subTest(mode=oct(mode)):
                 with tempfile.TemporaryDirectory() as tmp:
-                    path = self._write_token(tmp, TOKEN_SECRET + "\n", mode)
+                    path = self._write_fixture_file(tmp, SAMPLE_CALLER_VALUE + "\n", mode)
                     with self.assertRaises((ReviewSkillError, ValueError, OSError)):
                         reader(path)
 
     def test_read_token_file_rejects_symlink(self):
         reader = self._reader()
         with tempfile.TemporaryDirectory() as tmp:
-            target = self._write_token(tmp, TOKEN_SECRET + "\n", 0o400)
+            target = self._write_fixture_file(tmp, SAMPLE_CALLER_VALUE + "\n", 0o400)
             link = Path(tmp) / "token-link"
             try:
                 link.symlink_to(target)
@@ -693,7 +693,7 @@ class TokenFileTests(unittest.TestCase):
     def test_read_token_file_rejects_non_ascii(self):
         reader = self._reader()
         with tempfile.TemporaryDirectory() as tmp:
-            path = self._write_token(tmp, ("tok" + "é" + "n\n").encode("utf-8"), 0o400)
+            path = self._write_fixture_file(tmp, ("tok" + "é" + "n\n").encode("utf-8"), 0o400)
             with self.assertRaises((ReviewSkillError, ValueError, OSError)):
                 reader(path)
 
@@ -726,7 +726,7 @@ class CallSovAgentTests(unittest.TestCase):
         with self.assertRaises(ReviewSkillError) as caught:
             func(*args, **kwargs)
         self.assertEqual(str(caught.exception), code)
-        self.assertNotIn(TOKEN_SECRET, str(caught.exception))
+        self.assertNotIn(SAMPLE_CALLER_VALUE, str(caught.exception))
 
     def test_call_sov_agent_returns_broker_identity(self):
         broker = _StubBroker([_done_body(self._model_answer())])
@@ -874,7 +874,7 @@ class CallSovAgentTests(unittest.TestCase):
         broker = _StubBroker([body])
         self._assert_code(
             "reviewer_family_changed", call_sov_agent,
-            "https://broker.example", TOKEN_SECRET, "prompt",
+            "https://broker.example", SAMPLE_CALLER_VALUE, "prompt",
             opener=broker, poll_interval_s=0.01, timeout_s=5.0,
         )
         self.assertEqual(len(broker.requests), 1)
@@ -1006,10 +1006,10 @@ class CallSovAgentTests(unittest.TestCase):
                 opener = _FailingOpener(exc)
                 with self.assertRaises(ReviewSkillError) as caught:
                     call_sov_agent(
-                        "https://broker.example", TOKEN_SECRET, "prompt",
+                        "https://broker.example", SAMPLE_CALLER_VALUE, "prompt",
                         opener=opener, poll_interval_s=0.01, timeout_s=5.0,
                     )
-                self.assertNotIn(TOKEN_SECRET, str(caught.exception))
+                self.assertNotIn(SAMPLE_CALLER_VALUE, str(caught.exception))
                 self.assertEqual(len(opener.requests), 1)
 
 
@@ -1170,14 +1170,14 @@ class ScoreAndReplayTests(unittest.TestCase):
             return verdict
 
         with tempfile.TemporaryDirectory() as tmp:
-            token_path = Path(tmp) / "token"
-            with token_path.open("w", encoding="ascii") as handle:
-                handle.write(TOKEN_SECRET + "\n")
-            token_path.chmod(0o400)
+            fixture_path = Path(tmp) / "token"
+            with fixture_path.open("w", encoding="ascii") as handle:
+                handle.write(SAMPLE_CALLER_VALUE + "\n")
+            fixture_path.chmod(0o400)
             argv = [
                 "--pack-dir", str(PACK_DIR),
                 "--url", "https://broker.example",
-                "--token-file", str(token_path),
+                "--token-file", str(fixture_path),
                 "--case", expected["id"],
             ]
             with unittest.mock.patch.object(rm_replay_module, "review_with_skill", fake_review):
@@ -1190,15 +1190,15 @@ class ScoreAndReplayTests(unittest.TestCase):
     def test_main_exits_zero_on_pass_without_leaking_token(self):
         code, output, captured = self._run_main(wrong=False)
         self.assertEqual(code, 0)
-        self.assertEqual(captured, [TOKEN_SECRET])
-        self.assertNotIn(TOKEN_SECRET, output)
+        self.assertEqual(captured, [SAMPLE_CALLER_VALUE])
+        self.assertNotIn(SAMPLE_CALLER_VALUE, output)
         self.assertTrue(json.loads(output)["ok"])
 
     def test_main_exits_one_on_fail_without_leaking_token(self):
         code, output, captured = self._run_main(wrong=True)
         self.assertEqual(code, 1)
-        self.assertEqual(captured, [TOKEN_SECRET])
-        self.assertNotIn(TOKEN_SECRET, output)
+        self.assertEqual(captured, [SAMPLE_CALLER_VALUE])
+        self.assertNotIn(SAMPLE_CALLER_VALUE, output)
         self.assertFalse(json.loads(output)["ok"])
 
     def test_main_passes_api_mode_gen4_to_run_replay(self):
@@ -1211,13 +1211,13 @@ class ScoreAndReplayTests(unittest.TestCase):
             return {"ok": True, "passed": 1, "total": 1, "cases": [{"id": self.replay_case["id"], "ok": True}]}
 
         with tempfile.TemporaryDirectory() as tmp:
-            token_path = Path(tmp) / "token"
-            token_path.write_text(TOKEN_SECRET + "\n", encoding="ascii")
-            token_path.chmod(0o400)
+            fixture_path = Path(tmp) / "token"
+            fixture_path.write_text(SAMPLE_CALLER_VALUE + "\n", encoding="ascii")
+            fixture_path.chmod(0o400)
             argv = [
                 "--pack-dir", str(PACK_DIR),
                 "--url", "https://broker.example",
-                "--token-file", str(token_path),
+                "--token-file", str(fixture_path),
                 "--case", self.replay_case["id"],
                 "--api-mode", "gen4",
             ]
@@ -1227,7 +1227,7 @@ class ScoreAndReplayTests(unittest.TestCase):
                     code = rm_replay_module.main(argv)
         self.assertEqual(code, 0)
         self.assertEqual(captured.get("api_mode"), "gen4")
-        self.assertNotIn(TOKEN_SECRET, out.getvalue())
+        self.assertNotIn(SAMPLE_CALLER_VALUE, out.getvalue())
 
     def test_main_rejects_fallback_family_flag(self):
         argv = [
@@ -1244,7 +1244,7 @@ class ScoreAndReplayTests(unittest.TestCase):
             self.assertNotEqual(exc.code, 0)
         else:
             self.assertNotEqual(code, 0)
-        self.assertNotIn(TOKEN_SECRET, out.getvalue() + err.getvalue())
+        self.assertNotIn(SAMPLE_CALLER_VALUE, out.getvalue() + err.getvalue())
 
     def test_transport_error_with_stub_opener_exits_nonzero_without_token(self):
         self.assertIsNotNone(self.replay_case)
@@ -1253,12 +1253,12 @@ class ScoreAndReplayTests(unittest.TestCase):
             urllib.error.HTTPError(url, 503, "Unavailable", {}, io.BytesIO(b""))
         )
         scorecard = run_replay(
-            PACK_DIR, base_url="https://broker.example", token=TOKEN_SECRET,
+            PACK_DIR, base_url="https://broker.example", token=SAMPLE_CALLER_VALUE,
             case_ids=[self.replay_case["id"]], author_family=AUTHOR_FAMILY, opener=opener,
         )
         self.assertFalse(scorecard["ok"])
         self.assertEqual(scorecard["passed"], 0)
-        self.assertNotIn(TOKEN_SECRET, json.dumps(scorecard, sort_keys=True))
+        self.assertNotIn(SAMPLE_CALLER_VALUE, json.dumps(scorecard, sort_keys=True))
         self.assertEqual(len(opener.requests), 1)
 
 

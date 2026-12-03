@@ -603,6 +603,8 @@ def run_pr_autopilot(
 ) -> dict:
     owner, repo, pr = _validate_owner_repo_pr(owner, repo, pr)
     token = _validate_token(github_token, "invalid_github_token")
+    if fallback_family is not None:
+        raise AutopilotError("fallback_family_forbidden")
     _validate_token(sov_agent_token, "invalid_sov_agent_token")
     if not isinstance(sov_agent_url, str) or not sov_agent_url.strip():
         raise AutopilotError("invalid_sov_agent_url")
@@ -766,7 +768,6 @@ def run_pr_autopilot(
             base_url=sov_agent_url,
             token=sov_agent_token,
             select=reviewer_select,
-            fallback_family=fallback_family,
             timeout_s=timeout_s,
             opener=agent_opener,
             api_mode=api_mode,
