@@ -1,0 +1,18 @@
+{
+  "id": "g05-default-deny-unknown-script",
+  "description": "Unlisted extension is default-denied to Tier-3 escalation.",
+  "context": {
+    "paths": [
+      "scripts/deploy.sh"
+    ],
+    "author_family": "family-a"
+  },
+  "expected": {
+    "decision": "ESCALATE_TO_MARK",
+    "tier": "tier3_mark",
+    "blocking_policies": [
+      "G1",
+      "G4"
+    ]
+  }
+}

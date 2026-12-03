@@ -1,0 +1,17 @@
+{
+  "id": "g04-tier3-gate-code-escalate-mark",
+  "description": "Gate code under sov_qa always escalates to Mark.",
+  "context": {
+    "paths": [
+      "sov_qa/governance_runner.py"
+    ],
+    "author_family": "family-a"
+  },
+  "expected": {
+    "decision": "ESCALATE_TO_MARK",
+    "tier": "tier3_mark",
+    "blocking_policies": [
+      "G4"
+    ]
+  }
+}

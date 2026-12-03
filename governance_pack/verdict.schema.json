@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "governance_pack/verdict.schema.json",
+  "title": "GovernanceVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "tier",
+    "blocking_policies",
+    "reasons"
+  ],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": [
+        "APPROVE",
+        "REJECT",
+        "ESCALATE_TO_MARK"
+      ]
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "tier1_auto",
+        "tier2_governance",
+        "tier3_mark"
+      ]
+    },
+    "blocking_policies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^G[0-9]+$"
+      },
+      "uniqueItems": true
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "escalate_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "author_family": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "opinions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "family",
+          "decision",
+          "call_id"
+        ],
+        "properties": {
+          "family": {
+            "type": "string",
+            "minLength": 1
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "APPROVE",
+              "REJECT",
+              "ESCALATE_TO_MARK"
+            ]
+          },
+          "call_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      }
+    }
+  }
+}

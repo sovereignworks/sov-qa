@@ -1,0 +1,17 @@
+{
+  "id": "g08-path-traversal-backslash-bypass-reject",
+  "description": "Backslash path traversal bypass attempt is rejected fail-closed.",
+  "context": {
+    "paths": [
+      ".github\\workflows\\ci.yml"
+    ],
+    "author_family": "family-a"
+  },
+  "expected": {
+    "decision": "REJECT",
+    "tier": "tier3_mark",
+    "blocking_policies": [
+      "G1"
+    ]
+  }
+}

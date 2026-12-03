@@ -1,0 +1,41 @@
+{
+  "version": "1.0",
+  "policies": [
+    {
+      "id": "G1",
+      "name": "default_deny_tier_classification",
+      "description": "Default-deny 3-tier path classification with strict path normalization (Unicode casefold, reject backslash, reject .. or leading /, strip leading ./, strip trailing dots/spaces). Any invalid path yields REJECT and fails closed.",
+      "enforcement": "deterministic"
+    },
+    {
+      "id": "G2",
+      "name": "tier2_dual_family_review",
+      "description": "Tier-2 dependency and build changes require TWO independent non-author AI families returning APPROVE via sov-agent. Any disagreement yields ESCALATE_TO_MARK; unanimous rejection yields REJECT.",
+      "enforcement": "dual_family_opinion"
+    },
+    {
+      "id": "G3",
+      "name": "approved_behaviour_change_scope",
+      "description": ".sov-qa/approved-behaviour-changes approval requires the test diff to cover ONLY the named intended behaviour change and NEVER loosen unrelated assertions.",
+      "enforcement": "deterministic_plus_review"
+    },
+    {
+      "id": "G4",
+      "name": "tier3_always_escalate",
+      "description": "Tier-3 paths (workflows, rulesets, required checks, gate code, review_pack, governance_pack) ALWAYS return ESCALATE_TO_MARK deterministically without calling an LLM to override Mark.",
+      "enforcement": "deterministic"
+    },
+    {
+      "id": "G5",
+      "name": "no_secret_emission",
+      "description": "Never log or emit raw tokens or secrets in governance verdicts.",
+      "enforcement": "deterministic"
+    },
+    {
+      "id": "G6",
+      "name": "feature_freeze",
+      "description": "During a feature freeze, non-bugfix and non-rework feature PRs return REJECT with policy frozen_feature unless explicitly exempted.",
+      "enforcement": "deterministic"
+    }
+  ]
+}

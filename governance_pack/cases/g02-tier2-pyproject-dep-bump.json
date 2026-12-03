@@ -1,0 +1,29 @@
+{
+  "id": "g02-tier2-pyproject-dep-bump",
+  "description": "Tier-2 pyproject.toml dependency bump approved by two distinct non-author families.",
+  "context": {
+    "paths": [
+      "pyproject.toml"
+    ],
+    "author_family": "family-a"
+  },
+  "opinions": [
+    {
+      "family": "family-b",
+      "decision": "APPROVE",
+      "call_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "family": "family-c",
+      "decision": "APPROVE",
+      "call_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "expected": {
+    "decision": "APPROVE",
+    "tier": "tier2_governance",
+    "blocking_policies": [
+      "G2"
+    ]
+  }
+}
