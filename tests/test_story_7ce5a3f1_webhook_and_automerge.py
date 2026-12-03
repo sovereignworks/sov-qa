@@ -533,7 +533,7 @@ class AutoMergeTests(unittest.TestCase):
         self.stub.write_text(script, encoding='utf-8')
         os.chmod(self.stub, 0o700)
         self.run_data = {
-            'id': 1234, 'name': 'sovworks-review', 'app': {'id': 6029924},
+            'id': 1234, 'name': 'review/cross-family', 'app': {'id': 6029924},
             'head_sha': SHA, 'status': 'completed', 'conclusion': 'success',
         }
         self.requests = []

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import inspect
 import json
 import math
@@ -31,6 +32,7 @@ from typing import Any
 
 from .auto_merge_orchestrator import (
     build_github_opener,
+    fetch_ci_evidence,
     validate_sha40,
     verify_post_merge_smoke,
 )
@@ -276,7 +278,7 @@ def _installation_token_scope(repo: str) -> dict:
         "repositories": [repo],
         "permissions": {
             "contents": "read", "pull_requests": "read",
-            "checks": "read", "actions": "read",
+            "checks": "read", "statuses": "read",
         },
     }
     return {
@@ -305,10 +307,7 @@ def mint_installation_token(
     permissions: dict[str, str] | None = None,
 ) -> str:
     if permissions is None:
-        permissions = {
-            "contents": "read", "pull_requests": "read",
-            "checks": "read", "actions": "read",
-        }
+        permissions = {"contents": "read", "pull_requests": "read", "checks": "read", "statuses": "read"}
     if not isinstance(permissions, dict):
         raise RunJobError("invalid_token_permissions")
     if any(
@@ -719,22 +718,7 @@ def run_autonomous_pr_job(
                 )
                 if type(completed.returncode) is not int or completed.returncode != 0:
                     raise RunJobError("merge_execution_failed")
-                try:
-                    merged = json.loads(completed.stdout)
-                except (TypeError, ValueError):
-                    raise RunJobError("invalid_merge_result") from None
-                if (
-                    not isinstance(merged, dict)
-                    or merged.get("ok") is False
-                    or merged.get("action", "merged") != "merged"
-                ):
-                    raise RunJobError("invalid_merge_result")
-                merged_sha = _sha(merged.get("merged_sha") or merged.get("sha"))
-                if any(
-                    merged.get(key) is not None and merged[key] != merged_sha
-                    for key in ("sha", "merged_sha")
-                ):
-                    raise RunJobError("invalid_merge_result")
+                merged_sha = _parse_merge_stdout(completed.stdout)
                 return {
                     "ok": True, "action": "merged",
                     "sha": merged_sha, "merged_sha": merged_sha,
@@ -835,6 +819,113 @@ def run_autonomous_pr_job(
         raise RunJobError("autonomous_pr_job_failed") from None
 
 
+REVIEW_CHECK_NAME = "review/cross-family"
+REVIEW_APP_ID = 6029924
+
+
+
+
+
+def _parse_merge_stdout(stdout: str) -> str:
+    if not isinstance(stdout, str):
+        raise RunJobError("invalid_merge_result")
+    parsed = None
+    try:
+        parsed = json.loads(stdout)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        if parsed.get("ok") is False or parsed.get("action", "merged") != "merged":
+            raise RunJobError("invalid_merge_result")
+        try:
+            merged_sha = _sha(parsed.get("merged_sha") or parsed.get("sha"))
+        except Exception:
+            raise RunJobError("invalid_merge_result") from None
+        if any(parsed.get(key) is not None and parsed[key] != merged_sha for key in ("sha", "merged_sha")):
+            raise RunJobError("invalid_merge_result")
+        return merged_sha
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if lines and re.fullmatch(r"[0-9a-fA-F]{40}", lines[-1]):
+        try:
+            return _sha(lines[-1])
+        except Exception:
+            return lines[-1].lower()
+    raise RunJobError("invalid_merge_result")
+
+
+def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: str, expected_head_sha: str | None = None, required_label: str | None = None, api_base: str = "https://api.github.com", allowed_hosts=None, opener=None, dry_run: bool = True, deploy_after_merge: bool = True, deploy_bin: str = _DEFAULT_DEPLOY, use_sudo: bool = True, timeout_s: float = 1600.0, runner=None, report_dir: str = _DEFAULT_REPORT_DIR, smoke_report: dict | None = None, smoke_options: dict | None = None, merge_bin: str = "/usr/local/sbin/sovworks-merge", merge_use_sudo: bool = True, merge_runner=None, instance: str = "ai.sovworks.agent.test", bundle_bytes: bytes | None = None) -> dict:
+    assert_allowed_target(repo)
+    if not isinstance(owner, str) or not owner.strip():
+        raise RunJobError("invalid_owner")
+    if type(pr) is not int or pr <= 0:
+        raise RunJobError("invalid_pr")
+    base = _api_base(api_base, allowed_hosts)
+    gh = _token(github_token)
+    if not isinstance(dry_run, bool) or not isinstance(deploy_after_merge, bool):
+        raise RunJobError("invalid_merge_options")
+    snap = fetch_pr_snapshot(owner, repo, pr, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
+    if not isinstance(snap, dict):
+        raise RunJobError("invalid_pr_snapshot")
+    assert_allowed_files(snap.get("files"))
+    head_sha = _sha(snap.get("head_sha"))
+    if expected_head_sha is not None and head_sha != expected_head_sha:
+        raise RunJobError("expected_head_sha_mismatch")
+    from .pr_picker import AUTO_LABEL, REVIEW_APP_ID, REVIEW_CHECK_NAME, fetch_open_prs_with_etag, has_current_review_check, pick_merge_candidates
+    from .read_token import pinned_pack_dirs, scoped_read_token
+    if required_label is not None:
+        labels = snap.get("labels")
+        if not isinstance(labels, list):
+            raise RunJobError("missing_required_label")
+        normalized_labels = []
+        for item in labels:
+            if isinstance(item, str) and item.strip():
+                normalized_labels.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                normalized_labels.append(item["name"])
+            else:
+                raise RunJobError("missing_required_label")
+        if required_label not in normalized_labels:
+            raise RunJobError("missing_required_label")
+    review_ok = has_current_review_check(owner, repo, head_sha, github_token=gh, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, require_success=True, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
+    if review_ok is not True:
+        raise RunJobError("review_check_missing")
+    ci = fetch_ci_evidence(owner, repo, head_sha, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
+    if not isinstance(ci, dict) or ci.get("conclusion") != "success" or ci.get("run_head_sha") != head_sha:
+        raise RunJobError("ci_not_green")
+    if not isinstance(merge_use_sudo, bool) or not isinstance(merge_bin, str) or not os.path.isabs(merge_bin) or "\x00" in merge_bin:
+        raise RunJobError("invalid_merge_options")
+    try:
+        merge_timeout = float(timeout_s)
+    except Exception:
+        raise RunJobError("invalid_merge_options") from None
+    if not math.isfinite(merge_timeout) or merge_timeout <= 0:
+        raise RunJobError("invalid_merge_options")
+    cmd = (["sudo", "-n", "-u", "sovworks-merge"] if merge_use_sudo else []) + [merge_bin, repo, str(pr), head_sha]
+    if dry_run is True:
+        return _scrub({"ok": True, "done": False, "dry_run": True, "action": "dry_run", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": None, "ci_run_url": ci["run_url"], "would_merge_cmd": cmd, "deploy_result": None, "smoke_calls": []}, gh)
+    if deploy_after_merge and not dry_run:
+        _deploy_bin(deploy_bin)
+    completed = (merge_runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=merge_timeout, check=False, shell=False)
+    if type(getattr(completed, "returncode", None)) is not int or completed.returncode != 0:
+        raise RunJobError("merge_execution_failed")
+    merged_sha = _parse_merge_stdout(completed.stdout)
+    audit = {"ok": True, "done": True, "dry_run": False, "action": "merged", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": merged_sha, "sha": merged_sha, "ci_run_url": ci["run_url"], "deploy_result": None, "smoke_calls": []}
+    if deploy_after_merge:
+        try:
+            deployed = trigger_test_deploy(merged_sha, deploy_bin=deploy_bin, use_sudo=use_sudo, timeout_s=timeout_s, runner=runner, report_dir=report_dir, smoke_report=smoke_report, smoke_options=smoke_options, repo=repo, instance=instance, bundle_bytes=bundle_bytes)
+        except Exception:
+            audit.update({"ok": False, "done": False, "deploy_error": "deploy_failed"})
+            return _scrub(audit, gh)
+        if not isinstance(deployed, dict) or not isinstance(deployed.get("ok"), bool) or not isinstance(deployed.get("done"), bool):
+            audit.update({"ok": False, "done": False, "deploy_error": "deploy_failed", "deploy_result": deployed if isinstance(deployed, dict) else None})
+            return _scrub(audit, gh)
+        audit["deploy_result"] = deployed
+        audit["smoke_calls"] = deployed.get("smoke_calls") or []
+        audit["ok"] = deployed["ok"]
+        audit["done"] = deployed["done"]
+    return _scrub(audit, gh)
+
+
 def _configured_secret(env_name: str, filename: str | None, *, required=False):
     value = os.environ.get(env_name)
     if value is not None and filename is not None:
@@ -853,7 +944,7 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--owner", required=True)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument("--pr", type=int, default=None)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", dest="dry_run", action="store_true")
     mode.add_argument("--merge", dest="dry_run", action="store_false")
@@ -865,6 +956,10 @@ def main(argv=None) -> int:
     parser.add_argument("--sov-agent-token-file")
     parser.add_argument("--deploy-bin", default=_DEFAULT_DEPLOY)
     parser.add_argument("--report-dir", default=_DEFAULT_REPORT_DIR)
+    parser.add_argument("--read-token-cmd", default="default")
+    parser.add_argument("--merge-only", action="store_true")
+    parser.add_argument("--required-label", default="sovworks-auto")
+    parser.add_argument("--api-base", default="https://api.github.com")
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--no-sudo", action="store_true")
     parser.add_argument("--no-deploy", action="store_true")
@@ -874,37 +969,80 @@ def main(argv=None) -> int:
         # Reject protected targets before even reading an explicitly named key.
         assert_allowed_target(args.repo)
         github_token = _configured_secret("GITHUB_TOKEN", args.github_token_file)
-        agent_token = _configured_secret(
-            "SOV_AGENT_TOKEN", args.sov_agent_token_file, required=True
-        )
         private_key = None
         key_file = None
         if github_token is None:
             private_key = os.environ.get("SOVWORKS_APP_PRIVATE_KEY_PEM")
-            key_file = args.private_key_file or os.environ.get(
-                "SOVWORKS_APP_PRIVATE_KEY_FILE"
-            )
+            key_file = args.private_key_file or os.environ.get("SOVWORKS_APP_PRIVATE_KEY_FILE")
             if private_key is not None and key_file is not None:
                 raise RunJobError("ambiguous_private_key")
-        result = run_autonomous_pr_job(
-            args.owner,
-            args.repo,
-            args.pr,
-            sov_agent_token=agent_token,
-            github_token=github_token,
-            app_id=args.app_id,
-            installation_id=args.installation_id,
-            private_key_pem=private_key,
-            private_key_file=key_file,
-            dry_run=args.dry_run,
-            deploy_after_merge=not args.no_deploy,
-            deploy_bin=args.deploy_bin,
-            report_dir=args.report_dir,
-            timeout_s=args.timeout,
-            use_sudo=not args.no_sudo,
-        )
-        print(json.dumps(result, sort_keys=True, allow_nan=False))
-        return 0 if result.get("ok") is True else 1
+        from .pr_picker import AUTO_LABEL, REVIEW_APP_ID, REVIEW_CHECK_NAME, fetch_open_prs_with_etag, has_current_review_check, pick_merge_candidates
+        from .read_token import scoped_read_token
+        read_cmd = None
+        if args.read_token_cmd != "default":
+            read_cmd = json.loads(args.read_token_cmd)
+            if not isinstance(read_cmd, list) or not read_cmd or any(not isinstance(_c, str) or not _c for _c in read_cmd):
+                raise RunJobError("invalid_arguments")
+        with contextlib.ExitStack() as stack:
+            key_pem = private_key
+            if key_file is not None and (args.pr is None or args.merge_only):
+                try:
+                    with open(key_file, encoding="utf-8") as _key_handle:
+                        key_pem = _key_handle.read()
+                except OSError:
+                    key_pem = private_key
+            def _scrub(_value):
+                if not key_pem:
+                    return _value
+                if isinstance(_value, str):
+                    _scrubbed = _value.replace(key_pem, "[redacted]")
+                    if key_pem.strip():
+                        _scrubbed = _scrubbed.replace(key_pem.strip(), "[redacted]")
+                    return _scrubbed
+                if isinstance(_value, dict):
+                    return {_k: _scrub(_v) for _k, _v in _value.items()}
+                if isinstance(_value, (list, tuple)):
+                    return [_scrub(_v) for _v in _value]
+                return _value
+            if github_token is None and (private_key is not None or key_file is not None) and (args.pr is None or args.merge_only):
+                github_token = mint_installation_token(app_id=args.app_id, installation_id=args.installation_id, private_key_pem=private_key, private_key_file=key_file, api_base=args.api_base, **_installation_token_scope(args.repo))
+                _revoke = globals().get("revoke_installation_token")
+                if _revoke is None:
+                    try:
+                        _revoke = getattr(__import__(mint_installation_token.__module__, fromlist=["revoke_installation_token"]), "revoke_installation_token", None)
+                    except Exception:
+                        _revoke = None
+                if _revoke is not None and github_token is not None:
+                    def _revoke_token(_token=github_token, _fn=_revoke):
+                        try:
+                            _fn(_token, api_base=args.api_base)
+                        except TypeError:
+                            _fn(_token)
+                    stack.callback(_revoke_token)
+            if github_token is None and private_key is None and key_file is None:
+                github_token = stack.enter_context(scoped_read_token(cmd=read_cmd, api_base=args.api_base))
+            if args.pr is None:
+                _prs_result = fetch_open_prs_with_etag(args.owner, args.repo, github_token=github_token, opener=None, api_base=args.api_base, allowed_hosts=None)
+                _prs = _prs_result.get("prs") or [] if isinstance(_prs_result, dict) else _prs_result
+                if not isinstance(_prs, list):
+                    raise RunJobError("picker_unavailable")
+                _candidates = pick_merge_candidates(args.owner, args.repo, _prs, github_token=github_token, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label=args.required_label, opener=None, api_base=args.api_base, allowed_hosts=None)
+                if not _candidates:
+                    print(json.dumps(_scrub({"action": "noop", "done": False, "ok": True, "reason": "no_eligible_pr"}), sort_keys=True))
+                    return 0
+                _first = _candidates[0]
+                _selected_pr = _first.get("pr") or _first.get("number")
+                result = run_merge_handoff_for_pr(args.owner, args.repo, int(_selected_pr), github_token=github_token, expected_head_sha=_first.get("head_sha"), required_label=args.required_label, api_base=args.api_base, dry_run=args.dry_run, deploy_after_merge=not args.no_deploy, deploy_bin=args.deploy_bin, use_sudo=not args.no_sudo, timeout_s=args.timeout, report_dir=args.report_dir)
+                print(json.dumps(_scrub(result), sort_keys=True, allow_nan=False, default=str))
+                return 0 if result.get("ok") is True else 1
+            if args.merge_only:
+                result = run_merge_handoff_for_pr(args.owner, args.repo, args.pr, github_token=github_token, required_label=args.required_label, api_base=args.api_base, dry_run=args.dry_run, deploy_after_merge=not args.no_deploy, deploy_bin=args.deploy_bin, use_sudo=not args.no_sudo, timeout_s=args.timeout, report_dir=args.report_dir)
+                print(json.dumps(_scrub(result), sort_keys=True, allow_nan=False, default=str))
+                return 0 if result.get("ok") is True else 1
+            agent_token = _configured_secret("SOV_AGENT_TOKEN", args.sov_agent_token_file, required=True)
+            result = run_autonomous_pr_job(args.owner, args.repo, args.pr, sov_agent_token=agent_token, github_token=github_token, app_id=args.app_id, installation_id=args.installation_id, private_key_pem=private_key, private_key_file=key_file, dry_run=args.dry_run, deploy_after_merge=not args.no_deploy, deploy_bin=args.deploy_bin, report_dir=args.report_dir, timeout_s=args.timeout, use_sudo=not args.no_sudo)
+            print(json.dumps(result, sort_keys=True, allow_nan=False))
+            return 0 if result.get("ok") is True else 1
     except RunJobError as exc:
         safe_code = (
             str(exc)

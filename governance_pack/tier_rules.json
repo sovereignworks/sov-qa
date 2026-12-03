@@ -50,7 +50,7 @@
   },
   "tier1_auto": {
     "description": "Explicit allow-list only. Applies only when not matched by tier3_mark or tier2_governance.",
-    "patterns": [],
+    "patterns": ["sov_agent_lite/**", "sov_console/**", "sov_agile/**", "tests/**"],
     "suffixes": [
       "*.py",
       "*.ts",

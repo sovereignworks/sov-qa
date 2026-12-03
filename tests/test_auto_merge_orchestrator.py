@@ -444,22 +444,24 @@ class FetchTests(OfflineCase):
     def test_unfiltered_scan_selects_completed_matching_head(self):
         opener = StubOpener(
             body={
-                "workflow_runs": [
-                    None,
+                "total_count": 2,
+                "check_runs": [
                     {
-                        "head_sha": BASE,
-                        "status": "completed",
-                        "conclusion": "success",
-                    },
-                    {
-                        "head_sha": SHA,
-                        "status": "in_progress",
-                        "conclusion": None,
-                    },
-                    {
+                        "id": 1,
+                        "name": "review/cross-family",
                         "head_sha": SHA,
                         "status": "completed",
                         "conclusion": "success",
+                        "app": {"id": 6029924},
+                        "html_url": "https://github.com/example/project/runs/1",
+                    },
+                    {
+                        "id": 2,
+                        "name": "ci",
+                        "head_sha": SHA,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "app": {"id": 15368},
                         "html_url": RUN_URL,
                     },
                 ]
@@ -478,7 +480,7 @@ class FetchTests(OfflineCase):
         request = opener.requests[0]
         self.assertEqual(
             request.full_url,
-            API + "/repos/example/project/actions/runs?per_page=30",
+            API + f"/repos/example/project/commits/{SHA}/check-runs?per_page=100",
         )
         self.assertNotIn("head_sha=", request.full_url)
         self.assertEqual(request.get_method(), "GET")
@@ -486,11 +488,15 @@ class FetchTests(OfflineCase):
     def test_failure_conclusion_is_preserved(self):
         opener = StubOpener(
             body={
-                "runs": [{
+                "total_count": 1,
+                "check_runs": [{
+                    "id": 1,
+                    "name": "ci",
                     "head_sha": SHA,
                     "status": "completed",
                     "conclusion": "failure",
-                    "run_url": RUN_URL,
+                    "app": {"id": 15368},
+                    "html_url": RUN_URL,
                 }]
             }
         )
@@ -502,16 +508,16 @@ class FetchTests(OfflineCase):
                 self.assert_error(
                     "github_api_unknown",
                     self.fetch,
-                    StubOpener(status, {"workflow_runs": []}),
+                    StubOpener(status, {"total_count": 0, "check_runs": []}),
                 )
 
     def test_missing_runs(self):
         for body in (
-            {},
-            {"workflow_runs": []},
-            {"workflow_runs": "invalid"},
-            {"workflow_runs": [{"head_sha": BASE, "status": "completed"}]},
-            {"workflow_runs": [{"head_sha": SHA, "status": "queued"}]},
+            {"total_count": 0, "check_runs": []},
+            {"total_count": 1, "check_runs": "invalid"},
+            {"total_count": 1, "check_runs": [{"head_sha": BASE, "status": "completed", "app": {"id": 15368}}]},
+            {"total_count": 1, "check_runs": [{"head_sha": SHA, "status": "queued", "app": {"id": 15368}}]},
+            {"total_count": 1, "check_runs": [{"head_sha": SHA, "status": "completed", "conclusion": "success", "name": "review/cross-family", "app": {"id": 6029924}}]},
         ):
             with self.subTest(body=body):
                 self.assert_error(
@@ -519,7 +525,7 @@ class FetchTests(OfflineCase):
                 )
 
     def test_malformed_response_and_transport_failure(self):
-        for body in (None, b"\xff", "{", [], "null"):
+        for body in (None, b"\xff", "{", [], "null", {}):
             with self.subTest(body=body):
                 self.assert_error(
                     "github_api_unknown", self.fetch, StubOpener(body=body)

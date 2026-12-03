@@ -8,7 +8,9 @@ by setting redispatch_requested to true. Completed review checks still win.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
+import inspect
 import json
 import math
 import os
@@ -17,8 +19,8 @@ import tempfile
 import time
 
 from .auto_merge_orchestrator import validate_sha40
-from .pr_picker import _positive_id, _target, fetch_open_prs_with_etag, pick_review_candidates
-from .read_token import DEFAULT_MIRROR_ROOT, _base, _scrub, _token, scoped_read_token
+from .pr_picker import AUTO_LABEL, _positive_id, _target, fetch_open_prs_with_etag, pick_review_candidates
+from .read_token import DEFAULT_MIRROR_ROOT, _base, _scrub, _token, scoped_read_token, scoped_review_token
 from .run_job import assert_allowed_target
 
 _MAX_EVENTS = 1000
@@ -102,7 +104,6 @@ def record_webhook_seen(state_path: Path, repo: str, pr: int, head_sha: str, *, 
     state = load_poll_state(state_path)
     state["webhook_seen"][key] = {"repo": repo, "pr": pr, "head_sha": head_sha,
         "delivery_id": delivery_id, "seen_at": _timestamp(time.time() if seen_at is None else seen_at)}
-    # Revisit cached PRs after a webhook observation changes local state.
     state["etags"].pop(repo, None)
     save_poll_state(state_path, state)
     return state
@@ -120,26 +121,32 @@ def _past_grace(candidate, now, grace_s):
         raise SafetyPollError("invalid_pr_updated_at") from None
 
 
-def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, review_dispatch_fn, missed_issue_fn=None, missed_log_path: Path | None = None, read_token_cmd=None, opener=None, api_base="https://api.github.com", allowed_hosts=None, grace_s: float = 30.0, now_fn=None, timeout_s: float = 30.0) -> dict:
+def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, review_dispatch_fn, missed_issue_fn=None, missed_log_path: Path | None = None, read_token_cmd=None, github_token: str | None = None, dry_run: bool = False, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, grace_s: float = 30.0, now_fn=None, timeout_s: float = 30.0) -> dict:
     if not isinstance(repos, list) or not callable(review_dispatch_fn):
+        raise SafetyPollError("invalid_poll_arguments")
+    if not isinstance(dry_run, bool):
         raise SafetyPollError("invalid_poll_arguments")
     if missed_issue_fn is not None and not callable(missed_issue_fn):
         raise SafetyPollError("invalid_poll_arguments")
+    if github_token is not None:
+        try:
+            _token(github_token)
+        except Exception:
+            raise SafetyPollError("invalid_poll_arguments") from None
     for repo in repos:
         _target(owner, repo)
     _base(api_base, allowed_hosts)
     grace_s = _timestamp(grace_s)
     now = _timestamp((now_fn or time.time)())
     state = load_poll_state(state_path)
-    summary = {"ok": True, "repos_checked": 0, "not_modified": 0,
+    summary = {"ok": True, "dry_run": dry_run, "repos_checked": 0, "not_modified": 0,
                "candidates_found": 0, "dispatched": [], "missed_events": []}
-    with scoped_read_token(cmd=read_token_cmd, opener=opener, api_base=api_base,
-                           allowed_hosts=allowed_hosts, timeout_s=timeout_s) as token:
+    token_context = nullcontext(github_token) if github_token is not None else scoped_read_token(cmd=read_token_cmd, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s)
+    with token_context as token:
         try:
             for repo in dict.fromkeys(repos):
                 summary["repos_checked"] += 1
                 saved_etag = state["etags"].get(repo)
-                # An exception must never leave a fresh ETag hiding unfinished work.
                 state["etags"].pop(repo, None)
                 response = fetch_open_prs_with_etag(owner, repo, github_token=token,
                     etag=saved_etag, opener=opener, api_base=api_base,
@@ -151,7 +158,7 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                     continue
                 candidates = pick_review_candidates(owner, repo, response["prs"],
                     github_token=token, opener=opener, api_base=api_base,
-                    allowed_hosts=allowed_hosts, timeout_s=timeout_s)
+                    allowed_hosts=allowed_hosts, timeout_s=timeout_s, required_label=required_label)
                 summary["candidates_found"] += len(candidates)
                 retry = False
                 for candidate in candidates:
@@ -173,15 +180,16 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                                 summary["missed_events"].append(dict(event))
                                 dispatch["missed_recorded"] = True
                                 state["dispatched"][key] = dispatch
-                                save_poll_state(state_path, _scrub(state, token))
+                                if not dry_run:
+                                    save_poll_state(state_path, _scrub(state, token))
                             if event is not None:
-                                if missed_log_path is not None and not dispatch.get("missed_logged"):
+                                if not dry_run and missed_log_path is not None and not dispatch.get("missed_logged"):
                                     with Path(missed_log_path).open("a", encoding="utf-8") as stream:
                                         stream.write(json.dumps(event, allow_nan=False) + "\n")
                                         stream.flush()
                                         os.fsync(stream.fileno())
                                     dispatch["missed_logged"] = True
-                                if missed_issue_fn is not None and not dispatch.get("missed_alerted"):
+                                if not dry_run and missed_issue_fn is not None and not dispatch.get("missed_alerted"):
                                     missed_issue_fn(dict(event))
                                     dispatch["missed_alerted"] = True
                         else:
@@ -190,11 +198,30 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                         state["dispatched"][key] = dispatch
                         continue
                     try:
-                        result = review_dispatch_fn(dict(candidate), read_token=token)
+                        if dry_run:
+                            accepts_dry = False
+                            try:
+                                params = inspect.signature(review_dispatch_fn).parameters
+                                accepts_dry = "dry_run" in params or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+                            except (ValueError, TypeError):
+                                accepts_dry = False
+                            if not accepts_dry:
+                                raise SafetyPollError("dry_run_not_supported")
+                            result = review_dispatch_fn(dict(candidate), read_token=token, dry_run=True)
+                        else:
+                            result = review_dispatch_fn(dict(candidate), read_token=token)
                         successful = result is not False and not (isinstance(result, dict) and result.get("ok") is False)
+                        if dry_run and (not isinstance(result, dict) or not isinstance(result.get("would_post_check_run"), dict) or result.get("ok") is False):
+                            successful = False
                         outcome = {"repo": repo, "pr": candidate["pr"],
                                    "head_sha": candidate["head_sha"], "dispatched_at": now,
                                    "ok": successful, "redispatch_requested": not successful}
+                        if dry_run:
+                            outcome["dry_run"] = True
+                            if isinstance(result, dict):
+                                outcome["would_post_check_run"] = result.get("would_post_check_run")
+                    except SafetyPollError:
+                        raise
                     except Exception:
                         dispatch.update({"ok": False, "redispatch_requested": True,
                                          "error": "review_dispatch_failed", "dispatched_at": now})
@@ -205,15 +232,15 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                     summary["dispatched"].append(outcome)
                     retry = retry or not successful
                     summary["ok"] = summary["ok"] and successful
-                    save_poll_state(state_path, _scrub(state, token))
-                # Candidates require fresh check evidence even if the PR list is unchanged.
-                # This also permits retrying failed dispatches and pending grace periods.
+                    if not dry_run:
+                        save_poll_state(state_path, _scrub(state, token))
                 if not candidates and not retry and response["etag"] is not None:
                     state["etags"][repo] = response["etag"]
         except Exception:
             raise SafetyPollError("safety_poll_failed") from None
         finally:
-            save_poll_state(state_path, _scrub(state, token))
+            if not dry_run:
+                save_poll_state(state_path, _scrub(state, token))
         summary = _scrub(summary, token)
     return summary
 
@@ -227,29 +254,50 @@ def main(argv=None):
     parser.add_argument("--state-path", required=True, type=Path)
     parser.add_argument("--missed-log-path", type=Path)
     parser.add_argument("--grace-s", type=float, default=30.0)
-    parser.add_argument("--read-token-cmd", default="default")
-    parser.add_argument("--review-app-token-file", required=True, type=Path)
+    parser.add_argument("--read-token-cmd", default="review-token")
+    parser.add_argument("--review-app-token-file", type=Path, default=None)
+    parser.add_argument("--review-token-cmd", default="default")
     parser.add_argument("--sov-agent-token-file", required=True, type=Path)
     parser.add_argument("--api-base", default="https://api.github.com")
     parser.add_argument("--mirror-root", default=DEFAULT_MIRROR_ROOT)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--agent-url", default=None)
+    parser.add_argument("--required-label", default="sovworks-auto")
     args = parser.parse_args(argv)
     try:
         for repo in args.repos:
             _target(args.owner, repo)
         _base(args.api_base)
-        command = None if args.read_token_cmd == "default" else json.loads(args.read_token_cmd)
-        review_token = _token(args.review_app_token_file.read_text(encoding="ascii").strip())
+        review_cmd = None
+        if args.review_token_cmd != "default":
+            review_cmd = json.loads(args.review_token_cmd)
+            if not isinstance(review_cmd, list):
+                raise ValueError("invalid_arguments")
         agent_token = _token(args.sov_agent_token_file.read_text(encoding="ascii").strip())
-
-        def dispatch(candidate, *, read_token):
-            return run_review_job_for_pr(candidate["owner"], candidate["repo"], candidate["pr"],
-                read_token=read_token, review_app_token=review_token, sov_agent_token=agent_token,
-                expected_head_sha=candidate["head_sha"], api_base=args.api_base,
-                mirror_root=args.mirror_root)
-
-        result = run_safety_poll_sweep(args.owner, args.repos, state_path=args.state_path,
-            review_dispatch_fn=dispatch, missed_log_path=args.missed_log_path,
-            read_token_cmd=command, api_base=args.api_base, grace_s=args.grace_s)
+        def _sweep(review_token):
+            def dispatch(candidate, *, read_token, dry_run=False):
+                return run_review_job_for_pr(candidate["owner"], candidate["repo"], candidate["pr"],
+                    read_token=read_token, dry_run=dry_run, review_app_token=review_token, sov_agent_token=agent_token,
+                    expected_head_sha=candidate["head_sha"], api_base=args.api_base,
+                    mirror_root=args.mirror_root, agent_url=args.agent_url)
+            if args.read_token_cmd == "review-token":
+                sweep_token = review_token
+                sweep_cmd = None
+            elif args.read_token_cmd == "default":
+                sweep_token = None
+                sweep_cmd = None
+            else:
+                sweep_token = None
+                sweep_cmd = json.loads(args.read_token_cmd)
+            return run_safety_poll_sweep(args.owner, args.repos, state_path=args.state_path,
+                review_dispatch_fn=dispatch, missed_log_path=args.missed_log_path,
+                read_token_cmd=sweep_cmd, github_token=sweep_token, dry_run=args.dry_run, required_label=args.required_label, api_base=args.api_base, grace_s=args.grace_s)
+        if args.review_app_token_file is None:
+            with scoped_review_token(cmd=review_cmd, api_base=args.api_base) as review_token:
+                result = _sweep(review_token)
+        else:
+            review_token = _token(args.review_app_token_file.read_text(encoding="ascii").strip())
+            result = _sweep(review_token)
         print(json.dumps(_scrub(result, review_token, agent_token), allow_nan=False))
         return 0 if result["ok"] else 1
     except Exception:

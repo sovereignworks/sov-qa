@@ -207,6 +207,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json({
                 "total_count": 1,
                 "check_runs": [{
+                    "id": 101, "app": {"id": 15368},
                     "name": "ci", "status": "completed",
                     "conclusion": "success", "head_sha": HEAD_SHA,
                     "html_url": CI_URL,
@@ -238,6 +239,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._send_json({
                 "number": PR_NUMBER, "title": "Contract PR", "body": "contract body",
+                "labels": [{"name": "sovworks-auto"}],
                 "state": "open", "draft": False, "merged": False,
                 "head": {"sha": HEAD_SHA, "ref": "contract-branch"},
                 "base": {"sha": BASE_SHA, "ref": "main"},

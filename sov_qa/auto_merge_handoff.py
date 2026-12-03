@@ -15,7 +15,7 @@ _FORBIDDEN = frozenset({'gateway-checks', 'sov-qa'})
 _PROTECTED = frozenset({'.github', '.sov-qa', 'governance_pack', 'review_pack'})
 _DEFAULT_HOSTS = frozenset({'api.github.com'})
 REVIEW_APP_ID = 6029924
-REVIEW_CHECK_NAME = 'sovworks-review'
+REVIEW_CHECK_NAME = 'review/cross-family'
 
 class AutoMergeHandoffError(RuntimeError):
     pass

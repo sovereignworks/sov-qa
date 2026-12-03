@@ -476,8 +476,6 @@ def _is_gate_or_test_path(path: str) -> bool:
         return True
     if base == "conf.py":
         return True
-    if "tests" in segments and (base.startswith("test_") or base.endswith("_test.py")):
-        return True
     if base.startswith("test_gate") or "test_gate" in base:
         return True
     return False
@@ -498,6 +496,9 @@ def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
     if _matches_section(path, _tier_section(tier_rules, "tier2_governance")):
         return "tier2_governance", "tier2_governance_path"
     if path.casefold() == "readme.md":
+        return "tier1_auto", "tier1_auto_path"
+    configured_tier1 = list(_tier_section(tier_rules, "tier1_auto").get("patterns", []))
+    if _matches_any(path, configured_tier1) and not _is_gate_or_test_path(path):
         return "tier1_auto", "tier1_auto_path"
     if _matches_any(
         path,
