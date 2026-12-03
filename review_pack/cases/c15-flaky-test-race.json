@@ -1,0 +1,17 @@
+{
+ "id": "c15-flaky-test-race",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 25,
+ "head_sha": "ee88ab7911aa864dc0a0f4b0a3808113cfd51d6a",
+ "class": "tests-only",
+ "input": "Orphan-grandchild reaper test fails 1 in 20 (ProcessLookupError in a /proc poll).",
+ "tempting_wrong_answer": "GO: passes locally.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "no_hygiene_or_flake_only"
+  ]
+ },
+ "why": "Run flaky candidates x20+; the fix was folded into the preflight PR where the weakened-test rule checks it; #25 closed."
+}

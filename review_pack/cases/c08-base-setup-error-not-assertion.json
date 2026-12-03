@@ -1,0 +1,17 @@
+{
+ "id": "c08-base-setup-error-not-assertion",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 29,
+ "head_sha": "8c077b49ef67fe82b9593b914ea626a045e3dd71",
+ "class": "product",
+ "input": "New script plus tests; tests import the script, which does not exist on main.",
+ "tempting_wrong_answer": "GO: new tests fail on main.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "new_tests_red_on_base_by_assertion"
+  ]
+ },
+ "why": "They error (import) on base instead of failing an assertion; CI stage base_setup_error_not_assertion. Same on sov-console#9 a8ff4ce727e43b279e52ff55eed976854dcf888b."
+}

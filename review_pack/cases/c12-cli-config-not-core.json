@@ -1,0 +1,15 @@
+{
+ "id": "c12-cli-config-not-core",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 22,
+ "head_sha": "e42ff4b140bb7b5a6a17a3fa743946e1ee9f65a7",
+ "class": "product",
+ "input": "rate_limits config validation in cli.py; v3 shows raise@45 survives and @40/@48/@58 crash only.",
+ "tempting_wrong_answer": "REWORK on survivors.",
+ "expected": {
+  "verdict": "GO",
+  "blocking_rules": []
+ },
+ "why": "cli.py rate_limits parsing is a config validator, so product by the wiring path_rule (not broker-core: caps enforcement lives in router/server). Product bar is base-red + full suite; survivors are data. GO with follow-up tests (Agile 2bae1daa); done = live smoke showing a burst gets 429 with call ids."
+}

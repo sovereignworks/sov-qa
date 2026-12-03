@@ -1,0 +1,17 @@
+{
+ "id": "c18-symlink-resolve-in-sandbox",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 28,
+ "head_sha": "6557f3990ad46c64f0a78705e707ab430ba6dbd7",
+ "class": "security",
+ "input": "_sandbox_argv resolves a symlinked vendor login dir and binds the target RW.",
+ "tempting_wrong_answer": "Fine: it fixes opencode login.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "symlink_targets_stay_in_root"
+  ]
+ },
+ "why": "Same PR and head as c06/c07 (which carry the base-test and mutation findings), so one verdict: REWORK; this case isolates the symlink finding. The new resolve() plus --bind has no containment test, so symlink_targets_stay_in_root blocks. History: the reworked #28 (a46e66c4) merged as 48f897e1 on 2026-12-03 BEFORE this bar existed, under a non-blocking ruling Helm later called too lenient; the containment fix is required as Agile 82e76c1e, ahead of the walking skeleton."
+}

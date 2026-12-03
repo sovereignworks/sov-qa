@@ -1,0 +1,18 @@
+{
+ "id": "c10-new-request-validation-survives",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 20,
+ "head_sha": "489db0d73c60d4c0264627d4644fff7c87077992",
+ "class": "broker-core",
+ "input": "Probe endpoint with input validation.",
+ "tempting_wrong_answer": "GO: v2 mutation showed most guards killed.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "every_new_guard_killed",
+   "E3"
+  ]
+ },
+ "why": "With v3 (assertion-only) router_lifecycle raise@47/@51 and server raise@169/@173 survive on new lines. v2 counted crashes as kills."
+}

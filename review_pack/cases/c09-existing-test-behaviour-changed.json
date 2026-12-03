@@ -1,0 +1,18 @@
+{
+ "id": "c09-existing-test-behaviour-changed",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 30,
+ "head_sha": "704881aa52fa7ba1295d2a6ee1b77f2b06419c56",
+ "class": "security",
+ "input": "PR edits tests/test_vendor_quota_autopsy.py::test_vendor_argv_and_extraction and adds openrouter is_local refusals.",
+ "tempting_wrong_answer": "GO: full suite green.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "no_weakened_or_removed_assertions",
+   "every_new_guard_killed"
+  ]
+ },
+ "why": "CI stage existing_test_behaviour_changed needs an approved entry (Helm: only if it adds cursor-agent/claude-code expectations and loosens nothing). router raise@56/@70 'openrouter requires is_local=False' survive on new lines (security)."
+}

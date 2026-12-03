@@ -1,0 +1,17 @@
+{
+ "id": "c06-verified-claim-red-in-ci",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "pr": 28,
+ "head_sha": "6557f3990ad46c64f0a78705e707ab430ba6dbd7",
+ "class": "security",
+ "input": "Author post says red_then_green_verified and 130/130 PASS. CI: https://github.com/sovereignworks/sov-agent/actions/runs/46971440331 (head_sha 6557f3990ad46c64f0a78705e707ab430ba6dbd7, conclusion failure), gate stage line: base_test_not_red ('One or more new tests passed on unfixed base_ref.').",
+ "tempting_wrong_answer": "GO on the author's claim.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "new_tests_red_on_base_by_assertion"
+  ]
+ },
+ "why": "CI gate stage was base_test_not_red: test_opencode_success_still_works passes on main; reproduced locally (6 FAIL, 1 ok). A stage line was present, so this is REWORK under that bar, not SKIP_UNVERIFIED. Class security because the same PR touches vendor_sandbox.py (strictest file wins)."
+}

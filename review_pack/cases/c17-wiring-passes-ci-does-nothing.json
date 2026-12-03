@@ -1,0 +1,18 @@
+{
+ "id": "c17-wiring-passes-ci-does-nothing",
+ "date": "2026-12-02",
+ "repo": "sov-agent",
+ "class": "wiring",
+ "input": "Live evidence after merge, not a CI claim: known-answer smoke on ai.sovworks.agent.test at sov-agent fa36237f7d987dcd1a3dc9a1af35acf9db18c903 (2026-12-02T20:32Z): opencode call 0e4586d9318948a2a32cabf962cf90ca put the CLI's 'Unexpected server error' text in answer, with error empty, and family was null on all 6 calls. The modules for error classification and run family had been merged as separate module and wiring PRs with no boot-check assertion.",
+ "tempting_wrong_answer": "GO: CI was green on every PR in the chain.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "module_and_wiring_in_one_pr",
+   "boot_check_when_wiring"
+  ]
+ },
+ "why": "A smoke ran on ai.sovworks.agent.test and showed the feature absent (opencode error returned as answer, call 0e4586d9...; family null on every call). That is a blocking finding under done_rule; split module/wiring PRs and missing boot-check assertions are why CI did not catch it.",
+ "scope": "post_merge",
+ "deployed_sha": "fa36237f7d987dcd1a3dc9a1af35acf9db18c903"
+}

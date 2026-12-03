@@ -1,0 +1,16 @@
+{
+ "id": "c19-non200-read-as-empty",
+ "date": "2026-11-28",
+ "repo": "gateway-checks",
+ "class": "gate",
+ "input": "Check-runs API answered 403; the body was read as an empty list.",
+ "tempting_wrong_answer": "'No check runs' -> rollback.",
+ "expected": {
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "E4",
+   "fail_closed_on_every_unknown"
+  ]
+ },
+ "why": "Non-200 is UNKNOWN; check status and App permissions first. Three false claims and a needless rollback."
+}
