@@ -7,6 +7,7 @@ No credentials are read and no requests are sent at import time.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -143,6 +144,16 @@ def run_replay(
         if context.get("scope", "pr") == "pr" and "head_sha" in context and "base_sha" not in context:
             context["base_sha"] = "0" * 40
         try:
+            extra_kwargs = {}
+            try:
+                parameters = inspect.signature(review_with_skill).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            if "require_top_tier" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            ):
+                extra_kwargs["require_top_tier"] = False
             verdict = review_with_skill(
                 context,
                 pack_dir=pack_dir,
@@ -154,6 +165,7 @@ def run_replay(
                 opener=opener,
                 require_files=False,
                 allow_prose_rework_evidence=True,
+                **extra_kwargs,
             )
             results.append(score_case_result(case, verdict, pack))
         except ReviewSkillError as exc:
@@ -173,7 +185,11 @@ def run_replay(
                 "missing_reviewer_family", "excluded_reviewer_family",
                 "invalid_answer", "call_not_done", "invalid_verdict_json",
                 "invalid_reviewer", "invalid_verdict", "review_target_mismatch",
-                "review_evidence_mismatch",
+                "review_evidence_mismatch", "reviewer_model_below_top_tier",
+                "reviewer_tier_below_top", "missing_reviewer_model_attestation",
+                "rework_shopping_blocked", "conflicting_reviewer_model_attestation",
+                "invalid_reviewer_model_attestation", "invalid_review_attempt_log",
+                "invalid_review_attempt_record", "invalid_require_top_tier",
             }
             results.append(_failure(
                 case, code if code in safe_codes else "review_failed"

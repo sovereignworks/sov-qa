@@ -6,12 +6,16 @@ from __future__ import annotations
 import fnmatch
 import json
 import math
+import os
 import re
+import stat
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +32,264 @@ from .review_pack_validator import (
 
 class ReviewSkillError(RuntimeError):
     """A sanitized, fail-closed review failure."""
+
+
+TOP_TIER_REQUIRED_CLASSES = frozenset({"gate", "security", "broker-core"})
+
+TOP_TIER_REVIEW_MODELS = frozenset({
+    "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-opus-4-6",
+    "claude-fable", "claude-fable-1", "claude-fable-1.0",
+    "gpt-6.2-sol", "gpt-6-astra",
+    "gemini-4-neon-high", "gemini-2.5-pro",
+    "grok-4.7", "grok-4",
+    "muse-wonder-1.0", "muse-full",
+})
+
+_SMOKE_ONLY_MODEL_RE = re.compile(r"(?<![a-z])(?:haiku|mini|nano|flash|lite|small)|(?<![0-9])(?:[1-9]|1[0-9]|20)b(?![a-z0-9])")
+
+
+def _normalized_reviewer_model(model: str) -> str:
+    return model.strip().casefold().rsplit("/", 1)[-1]
+
+
+def classify_reviewer_model_tier(model: str | None) -> str:
+    if type(model) is not str or not model.strip():
+        return "unknown"
+    normalized = _normalized_reviewer_model(model)
+    if _SMOKE_ONLY_MODEL_RE.search(normalized):
+        return "smoke_only"
+    if normalized in TOP_TIER_REVIEW_MODELS:
+        return "top"
+    return "standard"
+
+
+def is_top_tier_reviewer_model(model: str | None) -> bool:
+    return classify_reviewer_model_tier(model) == "top"
+
+
+def _extract_served_model(response: dict) -> tuple[str | None, str | None, str | None]:
+    if type(response) is not dict:
+        raise ReviewSkillError("invalid_service_response")
+    models: list[str] = []
+    lane_keys: list[str] = []
+    tiers: list[str] = []
+
+    def add_model(value: Any) -> None:
+        if type(value) is not str or not value.strip():
+            raise ReviewSkillError("invalid_reviewer_model_attestation")
+        models.append(value.strip())
+
+    def add_lane(value: Any) -> None:
+        if type(value) is not str or not value.strip():
+            raise ReviewSkillError("invalid_reviewer_model_attestation")
+        lane = value.strip()
+        lane_keys.append(lane)
+        parts = [part.strip() for part in lane.split("/") if part.strip()]
+        if len(parts) >= 3:
+            models.append(parts[2])
+
+    def add_tier(value: Any) -> None:
+        if type(value) is not str or not value.strip():
+            raise ReviewSkillError("invalid_reviewer_model_attestation")
+        tiers.append(value.strip().casefold())
+
+    if "model" in response and response["model"] is not None:
+        add_model(response["model"])
+    if "lane_key" in response and response["lane_key"] is not None:
+        add_lane(response["lane_key"])
+    if "lane" in response and response["lane"] is not None:
+        add_lane(response["lane"])
+    if "review_tier" in response and response["review_tier"] is not None:
+        add_tier(response["review_tier"])
+    for container_key in ("selection", "selected"):
+        container = response.get(container_key)
+        if container is None:
+            continue
+        if type(container) is dict:
+            if "model" in container and container["model"] is not None:
+                add_model(container["model"])
+            if "lane_key" in container and container["lane_key"] is not None:
+                add_lane(container["lane_key"])
+            if "lane" in container and container["lane"] is not None:
+                add_lane(container["lane"])
+            if "review_tier" in container and container["review_tier"] is not None:
+                add_tier(container["review_tier"])
+        elif type(container) is str:
+            add_lane(container)
+        else:
+            raise ReviewSkillError("invalid_reviewer_model_attestation")
+    if len({item.casefold() for item in models}) > 1:
+        raise ReviewSkillError("conflicting_reviewer_model_attestation")
+    if len({item.casefold() for item in lane_keys}) > 1:
+        raise ReviewSkillError("conflicting_reviewer_model_attestation")
+    if len(set(tiers)) > 1:
+        raise ReviewSkillError("conflicting_reviewer_model_attestation")
+    served_model = models[0] if models else None
+    lane_key = lane_keys[0] if lane_keys else None
+    served_review_tier = tiers[0] if tiers else None
+    return served_model, lane_key, served_review_tier
+
+
+def _attempt_log_target(log_path: Path | str) -> Path:
+    if isinstance(log_path, str):
+        if not log_path:
+            raise ReviewSkillError("invalid_review_attempt_log")
+    elif isinstance(log_path, Path):
+        if not str(log_path):
+            raise ReviewSkillError("invalid_review_attempt_log")
+    else:
+        raise ReviewSkillError("invalid_review_attempt_log")
+    target = Path(log_path)
+    if target.is_symlink():
+        raise ReviewSkillError("invalid_review_attempt_log")
+    ancestor = target.parent
+    while True:
+        if ancestor.is_symlink():
+            raise ReviewSkillError("invalid_review_attempt_log")
+        parent = ancestor.parent
+        if parent == ancestor:
+            break
+        ancestor = parent
+    return target
+
+
+def _scrub_attempt_value(value: Any, _token: str | None = None) -> Any:
+    if type(value) is dict:
+        clean_dict: dict = {}
+        for key, item in value.items():
+            if type(key) is not str or not key:
+                raise ReviewSkillError("invalid_review_attempt_record")
+            lowered = key.casefold()
+            if any(bad in lowered for bad in ("token", "secret", "password", "authorization", "api_key", "apikey", "api-key", "private_key", "private-key", "privatekey", "credential", "bearer")):
+                continue
+            clean_key = key.replace(_token, "***") if type(_token) is str and _token else key
+            if not clean_key:
+                raise ReviewSkillError("invalid_review_attempt_record")
+            clean_dict[clean_key] = _scrub_attempt_value(item, _token)
+        return clean_dict
+    if type(value) is list:
+        return [_scrub_attempt_value(item, _token) for item in value]
+    if type(value) is tuple:
+        return [_scrub_attempt_value(item, _token) for item in value]
+    if type(value) is str and type(_token) is str and _token:
+        return value.replace(_token, "***")
+    return value
+
+
+def record_review_attempt(log_path: Path | str, record: dict) -> None:
+    target = _attempt_log_target(log_path)
+    if type(record) is not dict:
+        raise ReviewSkillError("invalid_review_attempt_record")
+    clean = _scrub_attempt_value(record)
+    if type(clean) is not dict:
+        raise ReviewSkillError("invalid_review_attempt_record")
+    if clean.get("error") is not None and (type(clean.get("error")) is not str or re.fullmatch(r"[a-z][a-z0-9_]*", clean["error"]) is None):
+        clean["error"] = "review_failed"
+    if not _json_value(clean):
+        raise ReviewSkillError("invalid_review_attempt_record")
+    try:
+        line = json.dumps(clean, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
+    except (TypeError, ValueError):
+        raise ReviewSkillError("invalid_review_attempt_record") from None
+    data = line.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = None
+    try:
+        fd = os.open(target, flags, 0o600)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise ReviewSkillError("invalid_review_attempt_log")
+            view = view[written:]
+    except ReviewSkillError:
+        raise
+    except OSError:
+        raise ReviewSkillError("invalid_review_attempt_log") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def load_review_attempts(log_path: Path | str) -> list[dict]:
+    target = _attempt_log_target(log_path)
+    if not target.exists():
+        return []
+    if target.is_symlink():
+        raise ReviewSkillError("invalid_review_attempt_log")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = None
+    try:
+        fd = os.open(target, flags)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8")
+    except ReviewSkillError:
+        raise
+    except (OSError, UnicodeError):
+        raise ReviewSkillError("invalid_review_attempt_log") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    attempts: list[dict] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            value = strict_json_loads(line)
+        except ValueError:
+            raise ReviewSkillError("invalid_review_attempt_log") from None
+        if type(value) is not dict:
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if "repo" not in value or "head_sha" not in value or ("verdict" not in value and "error" not in value):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        repo_value = value.get("repo")
+        head_value = value.get("head_sha")
+        verdict_value = value.get("verdict")
+        error_value = value.get("error")
+        if repo_value is not None and (type(repo_value) is not str or not repo_value):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if head_value is not None and (type(head_value) is not str or not head_value):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if "pr" in value and value["pr"] is not None and type(value["pr"]) is not int:
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if "verdict" in value and verdict_value is not None and (type(verdict_value) is not str or verdict_value not in {"GO", "REWORK", "SKIP_UNVERIFIED", "FROZEN", "HOLD"}):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if verdict_value is None and (type(error_value) is not str or not error_value.strip()):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if "error" in value and error_value is not None and (type(error_value) is not str or not error_value.strip()):
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if verdict_value is None and error_value is None:
+            raise ReviewSkillError("invalid_review_attempt_log")
+        if verdict_value is not None:
+            if type(repo_value) is not str or not repo_value or type(head_value) is not str or re.fullmatch(r"[0-9a-f]{40}", head_value) is None:
+                raise ReviewSkillError("invalid_review_attempt_log")
+            if "pr" in value and value["pr"] is not None and (type(value["pr"]) is not int or value["pr"] < 1):
+                raise ReviewSkillError("invalid_review_attempt_log")
+            if verdict_value == "REWORK" and type(value.get("pr")) is not int:
+                raise ReviewSkillError("invalid_review_attempt_log")
+        attempts.append(value)
+    return attempts
 
 
 def normalize_repo_path(path: str) -> str:
@@ -255,7 +517,7 @@ def _selection(select: dict | None) -> dict | None:
     if (
         type(select) is not dict
         or not select
-        or set(select) - {"client", "service", "model"}
+        or set(select) - {"client", "service", "model", "lane", "lane_key", "review_tier", "capability"}
         or any(type(value) is not str or not value.strip() for value in select.values())
     ):
         raise ReviewSkillError("invalid_selection")
@@ -273,6 +535,7 @@ def call_sov_agent(
     poll_interval_s: float = 2.0,
     opener=None,
     api_mode: str = "v1",
+    _attestation_sink: dict | None = None,
 ) -> tuple[str, str, str]:
     """Submit once, then poll only documented in-progress states.
 
@@ -420,6 +683,9 @@ def call_sov_agent(
         if state == "done":
             # Require identity on the completed response itself.
             served = family
+            served_model, lane_key, served_review_tier = _extract_served_model(response)
+            if _attestation_sink is not None:
+                _attestation_sink.update({"model": served_model, "lane_key": lane_key, "review_tier": served_review_tier})
             if served is None:
                 raise ReviewSkillError("missing_reviewer_family")
             if served.casefold() in excluded:
@@ -454,7 +720,7 @@ def call_sov_agent(
         )
 
 
-def review_with_skill(
+def _review_with_skill_impl(
     context: dict,
     *,
     pack_dir: Path | str,
@@ -466,6 +732,8 @@ def review_with_skill(
     api_mode: str = "v1",
     require_files: bool = True,
     allow_prose_rework_evidence: bool = False,
+    require_top_tier: bool | None = None,
+    _attempt_sink: dict | None = None,
 ) -> dict:
     try:
         pack = load_review_pack(pack_dir)
@@ -489,6 +757,49 @@ def review_with_skill(
     else:
         category = classify_files(review_input.get("files"), pack)
         review_input["class"] = category
+    if require_top_tier is None:
+        effective_require_top_tier = category in TOP_TIER_REQUIRED_CLASSES
+    elif type(require_top_tier) is bool:
+        effective_require_top_tier = require_top_tier
+    else:
+        raise ReviewSkillError("invalid_require_top_tier")
+    if _attempt_sink is not None:
+        _attempt_sink["class"] = category
+    if require_top_tier is False and category in TOP_TIER_REQUIRED_CLASSES and not (require_files is False and allow_prose_rework_evidence is True):
+        raise ReviewSkillError("invalid_require_top_tier")
+    effective_select = select
+    if effective_require_top_tier:
+        if select is not None:
+            if type(select) is not dict:
+                raise ReviewSkillError("invalid_selection")
+            if "review_tier" in select:
+                requested_tier = select["review_tier"]
+                if type(requested_tier) is not str or requested_tier.strip().casefold() != "top":
+                    raise ReviewSkillError("reviewer_tier_below_top")
+            specified_models: list[str] = []
+            if "model" in select and select["model"] is not None:
+                model_value = select["model"]
+                if type(model_value) is not str or not model_value.strip():
+                    raise ReviewSkillError("reviewer_model_below_top_tier")
+                specified_models.append(_normalized_reviewer_model(model_value))
+            for lane_field in ("lane", "lane_key"):
+                if lane_field in select and select[lane_field] is not None:
+                    lane_value = select[lane_field]
+                    if type(lane_value) is not str or not lane_value.strip():
+                        raise ReviewSkillError("invalid_selection")
+                    lane_parts = lane_value.strip().split("/")
+                    if len(lane_parts) != 3 or any(not part or part != part.strip() or any(char.isspace() for char in part) for part in lane_parts):
+                        raise ReviewSkillError("invalid_selection")
+                    specified_models.append(lane_parts[2].casefold())
+            if len(set(specified_models)) > 1:
+                raise ReviewSkillError("conflicting_reviewer_model_attestation")
+            if any(specified not in TOP_TIER_REVIEW_MODELS for specified in specified_models):
+                raise ReviewSkillError("reviewer_model_below_top_tier")
+            effective_select = dict(select)
+        else:
+            effective_select = {}
+        effective_select["review_tier"] = "top"
+        effective_select["capability"] = "top_tier_review"
 
     author = review_input.get("author_family")
     if type(author) is not str or any(not part.strip() for part in author.split(",")):
@@ -514,19 +825,37 @@ def review_with_skill(
         raise ReviewSkillError("invalid_context")
 
     prompt = build_review_prompt(pack, review_input)
+    _served_attestation: dict = {}
     call_id, family, answer = call_sov_agent(
         base_url, token, prompt,
         exclude_families=tuple(part.strip() for part in author.split(",") if part.strip()),
-        select=select,
+        select=effective_select,
         timeout_s=timeout_s,
         opener=opener,
         api_mode=api_mode,
+        _attestation_sink=_served_attestation,
     )
+    served_model = _served_attestation.get("model")
+    served_lane_key = _served_attestation.get("lane_key")
+    served_review_tier = _served_attestation.get("review_tier")
+    if _attempt_sink is not None:
+        _attempt_sink.update({"call_id": call_id, "family": family, "model": served_model, "lane_key": served_lane_key, "review_tier": served_review_tier})
+    if effective_require_top_tier:
+        if served_review_tier is not None and served_review_tier != "top":
+            raise ReviewSkillError("reviewer_tier_below_top")
+        if served_model is None:
+            raise ReviewSkillError("missing_reviewer_model_attestation")
+        if not is_top_tier_reviewer_model(served_model):
+            raise ReviewSkillError("reviewer_model_below_top_tier")
     verdict = extract_json_object(answer)
     if type(verdict.get("reviewer")) is not dict:
         raise ReviewSkillError("invalid_reviewer")
     verdict["reviewer"]["call_id"] = call_id
     verdict["reviewer"]["family"] = family
+    if served_model is not None:
+        verdict["reviewer"]["model"] = served_model
+    else:
+        verdict["reviewer"].pop("model", None)
     verdict["reviewer"]["author_family"] = author
 
     evidence = verdict.get("evidence", {})
@@ -562,3 +891,128 @@ def review_with_skill(
     if validate_verdict(verdict, pack):
         raise ReviewSkillError("invalid_verdict")
     return verdict
+
+
+_ATTEMPT_LEDGER_THREAD_LOCK = threading.Lock()
+
+
+def _acquire_review_attempt_lock(log_path: Path | str):
+    target = _attempt_log_target(log_path)
+    _ATTEMPT_LEDGER_THREAD_LOCK.acquire()
+    fd = None
+    try:
+        lock_target = Path(str(target) + ".lock")
+        if lock_target.is_symlink():
+            raise ReviewSkillError("invalid_review_attempt_log")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        fd = os.open(lock_target, flags, 0o600)
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException as exc:
+        if fd is not None:
+            os.close(fd)
+        _ATTEMPT_LEDGER_THREAD_LOCK.release()
+        if isinstance(exc, OSError):
+            raise ReviewSkillError("invalid_review_attempt_log") from None
+        raise
+    return fd
+
+
+def _release_review_attempt_lock(fd) -> None:
+    try:
+        if fd is not None:
+            try:
+                try:
+                    import fcntl
+                except ImportError:
+                    fcntl = None
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+    finally:
+        _ATTEMPT_LEDGER_THREAD_LOCK.release()
+
+
+def review_with_skill(
+    context: dict,
+    *,
+    pack_dir: Path | str,
+    base_url: str,
+    token: str,
+    select: dict | None = None,
+    timeout_s: float = 180.0,
+    opener=None,
+    api_mode: str = "v1",
+    require_files: bool = True,
+    allow_prose_rework_evidence: bool = False,
+    require_top_tier: bool | None = None,
+    attempt_log_path: Path | str | None = None,
+) -> dict:
+    if attempt_log_path is None:
+        return _review_with_skill_impl(context, pack_dir=pack_dir, base_url=base_url, token=token, select=select, timeout_s=timeout_s, opener=opener, api_mode=api_mode, require_files=require_files, allow_prose_rework_evidence=allow_prose_rework_evidence, require_top_tier=require_top_tier)
+    sink: dict = {}
+    _repo_raw = context.get("repo") if type(context) is dict else None
+    repo_value = _repo_raw if type(_repo_raw) is str and re.fullmatch(r"[a-z0-9-]+", _repo_raw) is not None else None
+    _pr_raw = context.get("pr") if type(context) is dict else None
+    pr_value = _pr_raw if type(_pr_raw) is int and _pr_raw >= 1 else None
+    _head_raw = context.get("head_sha") if type(context) is dict else None
+    head_value = _head_raw if type(_head_raw) is str and re.fullmatch(r"[0-9a-f]{40}", _head_raw) is not None else None
+    class_value = context.get("class") if type(context) is dict else None
+    verdict_value: str | None = None
+    recorded = False
+    _ledger_fd = None
+
+    def make_entry(error: str | None) -> dict:
+        safe_error = error if (error is None or (type(error) is str and re.fullmatch(r"[a-z][a-z0-9_]*", error) is not None)) else "review_failed"
+        _class_raw = sink.get("class", class_value)
+        safe_class = _class_raw if type(_class_raw) is str and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", _class_raw) is not None else None
+        entry = {"timestamp": datetime.now(timezone.utc).isoformat(), "repo": repo_value, "pr": pr_value, "head_sha": head_value, "class": safe_class, "call_id": sink.get("call_id"), "family": sink.get("family"), "model": sink.get("model"), "lane_key": sink.get("lane_key"), "review_tier": sink.get("review_tier"), "verdict": verdict_value, "error": safe_error}
+        if type(token) is str and token:
+            def _scrub_token(v):
+                if type(v) is str:
+                    return v.replace(token, "***")
+                if type(v) is dict:
+                    return {(k.replace(token, "***") if type(k) is str else k): _scrub_token(item) for k, item in v.items()}
+                if type(v) is list:
+                    return [_scrub_token(item) for item in v]
+                return v
+            entry = {k: (v if k in ("repo", "head_sha") else _scrub_token(v)) for k, v in entry.items()}
+        return entry
+
+    try:
+        _ledger_fd = _acquire_review_attempt_lock(attempt_log_path)
+        prior_attempts = load_review_attempts(attempt_log_path)
+        if repo_value is not None and pr_value is not None and head_value is not None and any(type(attempt) is dict and attempt.get("repo") == repo_value and attempt.get("pr") == pr_value and attempt.get("head_sha") == head_value and attempt.get("verdict") == "REWORK" for attempt in prior_attempts):
+            raise ReviewSkillError("rework_shopping_blocked")
+        verdict = _review_with_skill_impl(context, pack_dir=pack_dir, base_url=base_url, token=token, select=select, timeout_s=timeout_s, opener=opener, api_mode=api_mode, require_files=require_files, allow_prose_rework_evidence=allow_prose_rework_evidence, require_top_tier=require_top_tier, _attempt_sink=sink)
+        if type(verdict) is dict and type(verdict.get("verdict")) is str:
+            verdict_value = verdict["verdict"]
+        if type(verdict) is dict and type(verdict.get("reviewer")) is dict:
+            reviewer = verdict["reviewer"]
+            sink.setdefault("call_id", reviewer.get("call_id"))
+            sink.setdefault("family", reviewer.get("family"))
+            sink.setdefault("model", reviewer.get("model"))
+        record_review_attempt(attempt_log_path, make_entry(None))
+        recorded = True
+        return verdict
+    except BaseException as exc:
+        if not recorded:
+            _raw_code = str(exc) if isinstance(exc, ReviewSkillError) else "unexpected_error"
+            _error_code = _raw_code if re.fullmatch(r"[a-z][a-z0-9_]*", _raw_code) is not None else "review_failed"
+            try:
+                record_review_attempt(attempt_log_path, make_entry(_error_code))
+            except BaseException:
+                pass
+        raise
+    finally:
+        if _ledger_fd is not None:
+            _release_review_attempt_lock(_ledger_fd)
