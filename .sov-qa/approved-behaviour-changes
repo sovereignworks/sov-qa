@@ -1,0 +1,1 @@
+tests/test_review_pack_and_rm_skill.py::ReviewPackTests.test_real_pack_validates_clean_and_cases_reference_known_rules
