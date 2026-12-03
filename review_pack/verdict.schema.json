@@ -127,7 +127,12 @@
             "tested_main_sha": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The main sha the PR was last tested against (E13). The merge step requires it to equal main at merge time."
+              "description": "Target main commit used for the full-suite integration result (E13)."
+            },
+            "integration_result_ref": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Where the full-suite integration result lives: a CI run URL, or a log reference for a hand run, for the pair (head_sha, tested_main_sha). The E13 merge check requires this and tested_main_sha, verifies the result passed, and checks that both SHAs still match live."
             }
           }
         },
@@ -579,6 +584,7 @@
   },
   "x-validator-rules": [
     "evidence.ci.run_head_sha must equal head_sha",
-    "for class gate or security, reviewer.family must differ from reviewer.author_family"
+    "for class gate or security, reviewer.family must differ from reviewer.author_family",
+    "E13 merge check: require evidence.ci.tested_main_sha and evidence.ci.integration_result_ref, verify the result passed, and that head_sha and tested_main_sha equal the live PR head and main at merge"
   ]
 }

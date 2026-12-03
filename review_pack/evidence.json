@@ -64,7 +64,7 @@
     },
     {
       "id": "E13",
-      "rule": "A GO is valid only for the main it was tested on. Before every merge, re-run the full suite (or CI) on the PR applied to the CURRENT main, and merge only if it is green and main has not moved since. Green on the PR's own base is not enough: each merge in a batch moves main. A merge queue or 'require branch up to date' does this mechanically; until one exists, do it by hand.",
+      "rule": "Before merging, record the exact PR head SHA, the target main SHA, and evidence that the FULL suite passed on the prospective merge of those two commits. Keep E1's exact-head evidence, and link the integration result separately if it ran on a synthetic merge commit. Merge only through an operation that guarantees both SHAs still match when the merge is applied (head-guarded merge plus an unchanged-main check). Missing, stale or failing integration evidence blocks the merge. If either SHA changes, rerun the full suite on the new pair. A merge queue or 'require branch up to date' does this mechanically; until one exists, do it by hand.",
       "source": "Helm 2026-12-03 after sov-agent #29 and #32, each green on base 48f897e1, turned main red together (f06017a9: #32 preflight refused the whole server for #29's test openrouter lane)"
     }
   ]
