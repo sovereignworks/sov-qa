@@ -37,7 +37,7 @@ def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _pr(number, sha, *, draft=False, state="open", updated=OLD_UPDATED, login="author-one"):
+def _pr(number, sha, *, draft=False, state="open", updated=OLD_UPDATED, login="author-one", labels=None):
     return {
         "number": number,
         "draft": draft,
@@ -46,12 +46,13 @@ def _pr(number, sha, *, draft=False, state="open", updated=OLD_UPDATED, login="a
         "updated_at": updated,
         "created_at": updated,
         "user": {"login": login},
+        "labels": [{"name": "sovworks-auto"}] if labels is None else labels,
         "head": {"sha": sha, "ref": "feature-%s" % number},
         "base": {"sha": SHA_F, "ref": "main"},
     }
 
 
-def _check(sha, *, app_id=6029924, name="sovworks-review", status="completed", head_sha=None):
+def _check(sha, *, app_id=6029924, name="review/cross-family", status="completed", head_sha=None):
     return {
         "id": 1,
         "name": name,
@@ -405,7 +406,7 @@ class TestStep2ReviewPickerAndSafetyPoll(unittest.TestCase):
         self.assertIs(result["ok"], True)
         self.assertEqual(len(github.posts), 1)
         post = github.posts[0]
-        self.assertEqual(post["name"], "sovworks-review")
+        self.assertEqual(post["name"], "review/cross-family")
         self.assertEqual(post["head_sha"], SHA_A)
         self.assertEqual(post["conclusion"], "success")
         self.assertIn("claude", post["output"]["summary"])

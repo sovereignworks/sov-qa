@@ -8,7 +8,8 @@ from .read_token import _base, _request, _token
 from .run_job import assert_allowed_target
 
 REVIEW_APP_ID = 6029924
-REVIEW_CHECK_NAME = "sovworks-review"
+REVIEW_CHECK_NAME = "review/cross-family"
+AUTO_LABEL = "sovworks-auto"
 
 
 def _target(owner, repo):
@@ -21,6 +22,22 @@ def _positive_id(value):
     if type(value) is not int or value <= 0:
         raise ValueError("invalid_pr")
     return value
+
+
+def _validate_required_label(required_label):
+    if required_label is None:
+        return
+    if not isinstance(required_label, str) or not required_label.strip():
+        raise ValueError("invalid_label")
+
+
+def _has_required_label(pr, required_label):
+    if required_label is None:
+        return True
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
+        return False
+    return any(isinstance(label, dict) and label.get("name") == required_label for label in labels)
 
 
 def fetch_open_prs_with_etag(owner: str, repo: str, *, github_token: str, etag: str | None = None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> dict:
@@ -40,19 +57,23 @@ def fetch_open_prs_with_etag(owner: str, repo: str, *, github_token: str, etag: 
         return {"not_modified": True, "etag": response_etag or etag, "prs": None, "status": 304}
     if not isinstance(prs, list) or any(not isinstance(pr, dict) for pr in prs):
         raise ValueError("invalid_pr_response")
-    # Fail closed rather than treating a truncated repository as fully scanned.
-    if 'rel="next"' in response_headers.get("Link", ""):
+    _link = response_headers.get("Link") or response_headers.get("link") or ""
+    if isinstance(_link, str) and 'rel="next"' in _link.lower():
         raise ValueError("pr_list_truncated")
     return {"not_modified": False, "etag": response_etag, "prs": prs, "status": 200}
 
 
-def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> bool:
+def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, require_success: bool = False) -> bool:
     _target(owner, repo)
     validate_sha40(head_sha)
     _token(github_token)
     base = _base(api_base, allowed_hosts)
     if not isinstance(check_name, str) or not check_name.strip() or type(review_app_id) is not int or review_app_id <= 0:
         raise ValueError("invalid_review_identity")
+    if not isinstance(require_success, bool):
+        raise ValueError("invalid_review_identity")
+    latest = None
+    latest_key = None
     for page in range(1, 101):
         url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100"
         if page > 1:
@@ -64,19 +85,32 @@ def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_tok
             if not isinstance(check, dict):
                 continue
             app = check.get("app")
-            if (check.get("name") == check_name and check.get("status") == "completed"
-                    and check.get("head_sha") == head_sha and isinstance(app, dict)
-                    and type(app.get("id")) is int and app["id"] == review_app_id):
-                return True
-        if 'rel="next"' not in headers.get("Link", ""):
-            return False
+            if not (check.get("name") == check_name and check.get("head_sha") == head_sha and isinstance(app, dict) and type(app.get("id")) is int and app["id"] == review_app_id):
+                continue
+            if not require_success:
+                if check.get("status") == "completed":
+                    return True
+            else:
+                if type(check.get("id")) is not int or check["id"] <= 0:
+                    continue
+                started = check.get("started_at") if isinstance(check.get("started_at"), str) else ""
+                key = (check["id"], started or "")
+                if latest is None or key > latest_key:
+                    latest = check
+                    latest_key = key
+        _link_value = headers.get("Link") or headers.get("link") or ""
+        if not (isinstance(_link_value, str) and 'rel="next"' in _link_value.lower()):
+            if not require_success:
+                return False
+            return bool(latest is not None and latest.get("status") == "completed" and latest.get("conclusion") == "success")
     raise ValueError("check_list_truncated")
 
 
-def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> list[dict]:
+def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> list[dict]:
     _target(owner, repo)
     _token(github_token)
     _base(api_base, allowed_hosts)
+    _validate_required_label(required_label)
     if not isinstance(prs, list):
         raise ValueError("invalid_pr_response")
     candidates = []
@@ -84,6 +118,8 @@ def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_tok
         if not isinstance(pr, dict):
             raise ValueError("invalid_pr_response")
         if pr.get("draft") or pr.get("state") != "open":
+            continue
+        if not _has_required_label(pr, required_label):
             continue
         head, base = pr.get("head"), pr.get("base")
         if not isinstance(head, dict) or not isinstance(base, dict):
@@ -94,7 +130,41 @@ def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_tok
         if has_current_review_check(owner, repo, head_sha, github_token=github_token,
                                     check_name=check_name, review_app_id=review_app_id,
                                     opener=opener, api_base=api_base,
-                                    allowed_hosts=allowed_hosts, timeout_s=timeout_s):
+                                    allowed_hosts=allowed_hosts, timeout_s=timeout_s, require_success=False):
+            continue
+        user = pr.get("user")
+        candidates.append({"owner": owner, "repo": repo, "pr": number,
+                           "head_sha": head_sha, "base_sha": base_sha,
+                           "updated_at": pr.get("updated_at"),
+                           "author_login": user.get("login", "") if isinstance(user, dict) else ""})
+    return sorted(candidates, key=lambda candidate: candidate["pr"])
+
+
+def pick_merge_candidates(owner, repo, prs, *, github_token, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> list[dict]:
+    _target(owner, repo)
+    _token(github_token)
+    _base(api_base, allowed_hosts)
+    _validate_required_label(required_label)
+    if not isinstance(prs, list):
+        raise ValueError("invalid_pr_response")
+    candidates = []
+    for pr in prs:
+        if not isinstance(pr, dict):
+            raise ValueError("invalid_pr_response")
+        if pr.get("draft") or pr.get("state") != "open":
+            continue
+        if not _has_required_label(pr, required_label):
+            continue
+        head, base = pr.get("head"), pr.get("base")
+        if not isinstance(head, dict) or not isinstance(base, dict):
+            raise ValueError("invalid_pr_response")
+        head_sha = validate_sha40(head.get("sha"))
+        base_sha = validate_sha40(base.get("sha"))
+        number = _positive_id(pr.get("number"))
+        if not has_current_review_check(owner, repo, head_sha, github_token=github_token,
+                                    check_name=check_name, review_app_id=review_app_id,
+                                    opener=opener, api_base=api_base,
+                                    allowed_hosts=allowed_hosts, timeout_s=timeout_s, require_success=True):
             continue
         user = pr.get("user")
         candidates.append({"owner": owner, "repo": repo, "pr": number,

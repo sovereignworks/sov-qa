@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import re
 import subprocess
 import urllib.error
@@ -16,6 +17,7 @@ import urllib.request
 from .auto_merge_orchestrator import build_github_opener
 
 DEFAULT_READ_TOKEN_CMD = ("sudo", "-n", "-u", "sovworks-merge", "/usr/local/sbin/sovworks-read-token")
+DEFAULT_REVIEW_TOKEN_CMD = ("/usr/local/sbin/sovworks-review-token",)
 DEFAULT_MIRROR_ROOT = "/var/lib/sovworks/mirrors/sovereignworks"
 ALLOWED_API_HOSTS = frozenset({"api.github.com"})
 _MAX_JSON = 4 * 1024 * 1024
@@ -117,7 +119,6 @@ def mint_read_token(*, cmd=None, timeout_s=15.0) -> str:
         if result.returncode != 0 or not isinstance(result.stdout, str):
             raise ValueError
         output = result.stdout
-        # Permit a single conventional line terminator, never extra lines/spaces.
         if output.endswith("\r\n"):
             output = output[:-2]
         elif output.endswith("\n"):
@@ -125,6 +126,26 @@ def mint_read_token(*, cmd=None, timeout_s=15.0) -> str:
         return _token(output)
     except Exception:
         raise ReadTokenError("read_token_mint_failed") from None
+
+
+def mint_review_token(*, cmd=None, timeout_s=15.0) -> str:
+    try:
+        command = DEFAULT_REVIEW_TOKEN_CMD if cmd is None else cmd
+        if not isinstance(command, (list, tuple)) or not command:
+            raise ValueError
+        if any(not isinstance(part, str) or not part or "\x00" in part for part in command):
+            raise ValueError
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout_s, check=False, shell=False)
+        if result.returncode != 0 or not isinstance(result.stdout, str):
+            raise ValueError
+        output = result.stdout
+        if output.endswith("\r\n"):
+            output = output[:-2]
+        elif output.endswith("\n"):
+            output = output[:-1]
+        return _token(output)
+    except Exception:
+        raise ReadTokenError("review_token_mint_failed") from None
 
 
 def revoke_installation_token(token: str, *, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=15.0) -> bool:
@@ -158,3 +179,71 @@ def scoped_read_token(*, cmd=None, opener=None, api_base="https://api.github.com
             if body_error is None:
                 raise ReadTokenError("read_token_revoke_failed") from None
             body_error.add_note("read_token_revoke_failed")
+
+
+@contextmanager
+def scoped_review_token(*, cmd=None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=15.0):
+    try:
+        _base(api_base, allowed_hosts)
+    except Exception:
+        raise ReadTokenError("review_token_revoke_failed") from None
+    token = mint_review_token(cmd=cmd, timeout_s=timeout_s)
+    body_error = None
+    try:
+        yield token
+    except BaseException as exc:
+        body_error = exc
+        raise
+    finally:
+        try:
+            revoke_installation_token(token, opener=opener, api_base=api_base,
+                                      allowed_hosts=allowed_hosts, timeout_s=timeout_s)
+        except BaseException:
+            if body_error is None:
+                raise ReadTokenError("review_token_revoke_failed") from None
+            body_error.add_note("review_token_revoke_failed")
+
+
+def pinned_pack_dirs() -> tuple[Path, Path]:
+    try:
+        import os as _os
+        pkg_root = Path(__file__).resolve().parents[1]
+        root = pkg_root.resolve()
+        review_raw = pkg_root / "review_pack"
+        gov_raw = pkg_root / "governance_pack"
+        for _raw in (review_raw, gov_raw):
+            if _raw.is_symlink():
+                raise ValueError("invalid_pinned_pack")
+        review_dir = review_raw.resolve()
+        gov_dir = gov_raw.resolve()
+        for candidate in (review_dir, gov_dir):
+            if candidate.is_symlink():
+                raise ValueError("invalid_pinned_pack")
+            if not candidate.is_dir():
+                raise ValueError("invalid_pinned_pack")
+            if candidate == pkg_root or candidate == root:
+                raise ValueError("invalid_pinned_pack")
+            if candidate.resolve() != candidate or not candidate.is_relative_to(pkg_root) or not candidate.is_relative_to(root):
+                raise ValueError("invalid_pinned_pack")
+            try:
+                relative = candidate.relative_to(root)
+            except Exception:
+                raise ValueError("invalid_pinned_pack") from None
+            if not str(relative) or str(relative) == ".":
+                raise ValueError("invalid_pinned_pack")
+            for _walk_root, _dirs, _files in _os.walk(candidate, followlinks=False):
+                if Path(_walk_root).is_symlink():
+                    raise ValueError("invalid_pinned_pack")
+                for _name in list(_dirs) + list(_files):
+                    _entry = Path(_walk_root) / _name
+                    if _entry.is_symlink():
+                        raise ValueError("invalid_pinned_pack")
+                    if not _entry.resolve().is_relative_to(pkg_root):
+                        raise ValueError("invalid_pinned_pack")
+                    if not _entry.resolve().is_relative_to(root):
+                        raise ValueError("invalid_pinned_pack")
+        return review_dir, gov_dir
+    except ValueError:
+        raise ValueError("invalid_pinned_pack") from None
+    except Exception:
+        raise ValueError("invalid_pinned_pack") from None

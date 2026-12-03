@@ -28,6 +28,7 @@ try:
         verify_post_merge_smoke,
     )
     from .governance_runner import GovernanceError, evaluate_governance
+    from .read_token import pinned_pack_dirs
     from .rm_skill_runner import ReviewSkillError, review_with_skill
 except ImportError:  # pragma: no cover - direct module execution
     from sov_qa.auto_merge_orchestrator import (  # type: ignore
@@ -39,6 +40,7 @@ except ImportError:  # pragma: no cover - direct module execution
         verify_post_merge_smoke,
     )
     from sov_qa.governance_runner import GovernanceError, evaluate_governance  # type: ignore
+    from sov_qa.read_token import pinned_pack_dirs  # type: ignore
     from sov_qa.rm_skill_runner import ReviewSkillError, review_with_skill  # type: ignore
 
 __all__ = [
@@ -366,6 +368,10 @@ def fetch_pr_snapshot(
     if len(diff_excerpt) > max_diff_chars:
         diff_excerpt = diff_excerpt[:max_diff_chars]
 
+    if "labels" in pr_data:
+        if not isinstance(pr_data["labels"], list) or any(not isinstance(lbl, dict) or not isinstance(lbl.get("name"), str) or not lbl["name"].strip() for lbl in pr_data["labels"]):
+            raise AutopilotError("invalid_labels_response")
+    raw_labels = pr_data.get("labels", [])
     return {
         "owner": owner,
         "repo": repo,
@@ -375,6 +381,7 @@ def fetch_pr_snapshot(
         "title": title,
         "body": body_text,
         "author_login": author_login,
+        "labels": [lbl["name"] for lbl in raw_labels],
         "files": files,
         "diff_excerpt": diff_excerpt,
     }
@@ -585,8 +592,8 @@ def run_pr_autopilot(
     github_token: str,
     sov_agent_url: str,
     sov_agent_token: str,
-    review_pack_dir: Path | str,
-    governance_pack_dir: Path | str,
+    review_pack_dir: Path | str | None = None,
+    governance_pack_dir: Path | str | None = None,
     author_family: str,
     test_family: str = "",
     api_mode: str = "v1",
@@ -615,6 +622,20 @@ def run_pr_autopilot(
     if not isinstance(author_family, str):
         raise AutopilotError("invalid_author_family")
     base = _validate_api_base(api_base, allowed_hosts)
+    if review_pack_dir is None or governance_pack_dir is None:
+        _pinned = pinned_pack_dirs()
+        if isinstance(_pinned, dict):
+            _pinned_review = _pinned.get("review_pack_dir") or _pinned.get("review") or _pinned.get("review_pack")
+            _pinned_governance = _pinned.get("governance_pack_dir") or _pinned.get("governance") or _pinned.get("governance_pack")
+        elif isinstance(_pinned, (tuple, list)) and len(_pinned) >= 2:
+            _pinned_review, _pinned_governance = _pinned[0], _pinned[1]
+        else:
+            _pinned_review = getattr(_pinned, "review_pack_dir", None)
+            _pinned_governance = getattr(_pinned, "governance_pack_dir", None)
+        if review_pack_dir is None:
+            review_pack_dir = _pinned_review
+        if governance_pack_dir is None:
+            governance_pack_dir = _pinned_governance
 
     # Step 1: snapshot
     try:
@@ -1108,8 +1129,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--author-family", default="")
     parser.add_argument("--test-family", default="")
     parser.add_argument("--sov-agent-url", default="")
-    parser.add_argument("--review-pack-dir", default="review_pack")
-    parser.add_argument("--governance-pack-dir", default="governance_pack")
+    parser.add_argument("--review-pack-dir", default=None)
+    parser.add_argument("--governance-pack-dir", default=None)
     parser.add_argument("--api-mode", choices=("v1", "gen4"), default="v1")
     parser.add_argument("--reviewer-select-json", default=None)
     parser.add_argument("--governance-reviewers", default=None)

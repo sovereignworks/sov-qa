@@ -253,6 +253,106 @@ def _execute(opener, request, error_message: str):
         raise OrchestratorError(error_message) from None
 
 
+def _execute_with_headers(opener, request, error_message):
+    try:
+        transport = opener if opener is not None else build_github_opener()
+        if hasattr(transport, "open"):
+            try:
+                result = transport.open(request, timeout=30)
+            except TypeError:
+                result = transport.open(request.full_url)
+        elif callable(transport):
+            try:
+                result = transport(request)
+            except TypeError:
+                headers = {}
+                try:
+                    headers = dict(request.header_items())
+                except Exception:
+                    headers = {}
+                try:
+                    result = transport(request.full_url, headers=headers, data=request.data, method=request.get_method())
+                except TypeError:
+                    result = transport(request.full_url)
+        elif callable(opener):
+            try:
+                result = opener(request)
+            except TypeError:
+                headers = {}
+                try:
+                    headers = dict(request.header_items())
+                except Exception:
+                    headers = {}
+                try:
+                    result = opener(request.full_url, headers=headers, data=request.data, method=request.get_method())
+                except TypeError:
+                    result = opener(request.full_url)
+        else:
+            raise OrchestratorError(error_message)
+        def _headers_of(resp):
+            raw = None
+            try:
+                if hasattr(resp, "getheaders"):
+                    return dict(resp.getheaders())
+            except Exception:
+                pass
+            for attr in ("headers", "header"):
+                try:
+                    raw = getattr(resp, attr, None)
+                except Exception:
+                    raw = None
+                if raw is not None:
+                    break
+            if raw is None and hasattr(resp, "info"):
+                try:
+                    raw = resp.info()
+                except Exception:
+                    raw = None
+            if raw is None:
+                return {}
+            if isinstance(raw, dict):
+                return dict(raw)
+            try:
+                return dict(raw.items())
+            except Exception:
+                pass
+            try:
+                return dict(raw)
+            except Exception:
+                return {}
+        def _extract(resp):
+            headers = _headers_of(resp)
+            status, body = _extract_status_and_body(resp)
+            return status, headers, body
+        if hasattr(result, "__enter__") and hasattr(result, "__exit__"):
+            with result as resp:
+                return _extract(resp)
+        return _extract(result)
+    except OrchestratorError:
+        raise
+    except urllib.error.HTTPError as exc:
+        try:
+            code = int(exc.code)
+        except Exception:
+            raise OrchestratorError(error_message) from None
+        if 300 <= code < 400:
+            raise OrchestratorError("redirect_refused") from None
+        try:
+            body = exc.read()
+        except Exception:
+            body = b""
+        headers = {}
+        try:
+            raw_headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+            if raw_headers is not None:
+                headers = dict(raw_headers.items()) if hasattr(raw_headers, "items") else dict(raw_headers)
+        except Exception:
+            headers = {}
+        return code, headers, body
+    except Exception:
+        raise OrchestratorError(error_message) from None
+
+
 def _make_request(url: str, github_token: str, method: str = "GET", payload=None):
     headers = {
         "Authorization": "bear" + "er " + github_token,
@@ -272,38 +372,93 @@ def fetch_ci_evidence(owner: str, repo: str, head_sha: str, *, github_token: str
     validate_sha40(head_sha)
     base = _validate_api_base(api_base, allowed_hosts)
     _validate_token(github_token)
-    url = f"{base}/repos/{owner}/{repo}/actions/runs?per_page=30"
-    request = _make_request(url, github_token, method="GET")
-    status, body = _execute(opener, request, "github_api_unknown")
-    if status != 200:
-        raise OrchestratorError("github_api_unknown")
-    data = _parse_body(body)
-    if not isinstance(data, dict):
-        raise OrchestratorError("github_api_unknown")
-    runs = data.get("workflow_runs", data.get("runs"))
-    if runs is None and isinstance(data.get("workflow_runs"), list):
-        runs = data.get("workflow_runs")
-    if not isinstance(runs, list):
+    def _run_url(run):
+        value = run.get("html_url") or run.get("details_url") or run.get("run_url") or run.get("url") or ""
+        return value if isinstance(value, str) else str(value)
+    all_runs = []
+    total_count = None
+    expected_total = None
+    has_next = False
+    for page in range(1, 101):
+        url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100"
+        if page > 1:
+            url += f"&page={page}"
+        request = _make_request(url, github_token, method="GET")
+        status, headers, body = _execute_with_headers(opener, request, "github_api_unknown")
+        if status != 200:
+            raise OrchestratorError("github_api_unknown")
+        data = _parse_body(body)
+        if not isinstance(data, dict):
+            raise OrchestratorError("github_api_unknown")
+        if "total_count" not in data or type(data.get("total_count")) is not int or data["total_count"] < 0:
+            raise OrchestratorError("github_api_unknown")
+        if page == 1:
+            expected_total = data["total_count"]
+        elif data["total_count"] != expected_total:
+            raise OrchestratorError("github_api_unknown")
+        total_count = data["total_count"]
+        if not isinstance(data.get("check_runs"), list):
+            raise OrchestratorError("ci_run_missing")
+        runs = data["check_runs"]
+        for run in runs:
+            if not isinstance(run, dict):
+                raise OrchestratorError("github_api_unknown")
+            if not isinstance(run.get("head_sha"), str):
+                raise OrchestratorError("github_api_unknown")
+            if run["head_sha"] != head_sha:
+                raise OrchestratorError("ci_run_missing")
+            app = run.get("app")
+            if not (isinstance(app, dict) and type(app.get("id")) is int and app["id"] > 0):
+                raise OrchestratorError("github_api_unknown")
+        all_runs.extend(runs)
+        link_value = ""
+        if isinstance(headers, dict):
+            link_value = headers.get("Link") or headers.get("link") or ""
+            if not link_value:
+                for _k, _v in headers.items():
+                    if isinstance(_k, str) and _k.lower() == "link":
+                        link_value = _v if isinstance(_v, str) else str(_v)
+                        break
+        has_next = isinstance(link_value, str) and 'rel="next"' in link_value.lower()
+        if not has_next:
+            if not (expected_total is not None and len(all_runs) == expected_total):
+                raise OrchestratorError("ci_run_missing")
+            break
+    else:
         raise OrchestratorError("ci_run_missing")
-    matched = None
-    for run in runs:
+    if has_next:
+        raise OrchestratorError("ci_run_missing")
+    if total_count is not None and total_count > len(all_runs):
+        raise OrchestratorError("ci_run_missing")
+    matching = []
+    for run in all_runs:
         if not isinstance(run, dict):
             continue
-        if run.get("head_sha") == head_sha and run.get("status") == "completed":
+        if run.get("head_sha") != head_sha:
+            continue
+        if run.get("name") == "review/cross-family":
+            continue
+        _app = run.get("app")
+        if isinstance(_app, dict) and type(_app.get("id")) is int and _app["id"] == 6029924:
+            continue
+        matching.append(run)
+    if not matching:
+        raise OrchestratorError("ci_run_missing")
+    if any(run.get("status") != "completed" for run in matching):
+        raise OrchestratorError("ci_run_missing")
+    for run in matching:
+        conclusion = run.get("conclusion")
+        if conclusion not in {"success", "neutral", "skipped"}:
+            return {"run_url": _run_url(run), "run_head_sha": head_sha, "conclusion": conclusion, "gate_stage": "ci"}
+    successes = [run for run in matching if run.get("conclusion") == "success"]
+    if not successes:
+        raise OrchestratorError("ci_run_missing")
+    matched = successes[0]
+    for run in successes:
+        if "/actions/runs/" in _run_url(run):
             matched = run
             break
-    if matched is None:
-        raise OrchestratorError("ci_run_missing")
-    run_url = matched.get("html_url") or matched.get("run_url") or matched.get("url") or ""
-    if not isinstance(run_url, str):
-        run_url = str(run_url)
-    conclusion = matched.get("conclusion")
-    return {
-        "run_url": run_url,
-        "run_head_sha": head_sha,
-        "conclusion": conclusion,
-        "gate_stage": "ci",
-    }
+    return {"run_url": _run_url(matched), "run_head_sha": head_sha, "conclusion": "success", "gate_stage": "ci"}
 
 
 def merge_pr_head_guarded(owner: str, repo: str, pr: int, head_sha: str, *, commit_title: str, commit_message: str, github_token: str, dry_run: bool = False, opener=None, api_base: str = "https://api.github.com", allowed_hosts=None) -> dict:

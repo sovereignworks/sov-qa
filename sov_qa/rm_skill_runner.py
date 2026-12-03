@@ -38,7 +38,8 @@ TOP_TIER_REQUIRED_CLASSES = frozenset({"gate", "security", "broker-core"})
 
 TOP_TIER_REVIEW_MODELS = frozenset({
     "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4", "claude-opus-4-6",
-    "claude-fable", "claude-fable-1", "claude-fable-1.0",
+    "claude-opus-5-5",
+    "claude-fable", "claude-fable-1", "claude-fable-1.0", "claude-fable-5-2",
     "gpt-6.2-sol", "gpt-6-astra",
     "gemini-4-neon-high", "gemini-2.5-pro",
     "grok-4.7", "grok-4",
@@ -569,7 +570,7 @@ def call_sov_agent(
             "wait_s": min(30.0, timeout),
             "deadline_s": timeout,
         }
-        if excluded and selected is None:
+        if excluded:
             payload["exclude_family"] = sorted(excluded)[0]
     else:
         import uuid
