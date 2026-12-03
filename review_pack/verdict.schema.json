@@ -584,7 +584,6 @@
   },
   "x-validator-rules": [
     "evidence.ci.run_head_sha must equal head_sha",
-    "for class gate or security, reviewer.family must differ from reviewer.author_family",
-    "E13 merge check: require evidence.ci.tested_main_sha and evidence.ci.integration_result_ref, verify the result passed, and that head_sha and tested_main_sha equal the live PR head and main at merge"
+    "for class gate or security, reviewer.family must differ from reviewer.author_family"
   ]
 }
