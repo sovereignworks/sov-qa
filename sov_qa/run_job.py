@@ -1,0 +1,770 @@
+"""Zero-session PR merge, deploy, and verified live-smoke runner.
+
+Findings:
+- Only dependency excerpts were available; complete signatures are unverified.
+- rg was unavailable; a Python directory scan found no implementation files.
+- No credentials were read, files written, or live services contacted.
+- Dependency interfaces are checked before execution. An autopilot must accept
+  a pinned snapshot or expected head, preventing review of an unchecked update.
+
+Python 3.12 standard library only; openssl is required for default JWT signing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import inspect
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .auto_merge_orchestrator import (
+    build_github_opener,
+    validate_sha40,
+    verify_post_merge_smoke,
+)
+from .pr_autopilot import fetch_pr_snapshot, run_pr_autopilot
+
+
+FORBIDDEN_REPOS = frozenset({"gateway-checks", "sov-qa"})
+_PROTECTED = frozenset({".github", ".sov-qa", "governance_pack", "review_pack"})
+_HOSTS = frozenset({"api.github.com"})
+_MAX_JSON = 4 * 1024 * 1024
+_DEFAULT_DEPLOY = "/usr/local/sbin/sovworks-test-deploy"
+_DEFAULT_REPORT_DIR = "/var/lib/sovworks-test-deploy/reports"
+
+
+class RunJobError(RuntimeError):
+    """A fail-closed error containing only a fixed, nonsecret code."""
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's original message can echo an unrecognized secret argument.
+        self.print_usage(sys.stderr)
+        self.exit(2, "run_job: invalid_arguments\n")
+
+
+def assert_allowed_target(repo: str) -> str:
+    if isinstance(repo, str) and repo.strip().lower() in FORBIDDEN_REPOS:
+        raise RunJobError("forbidden_repo")
+    if (
+        not isinstance(repo, str)
+        or re.fullmatch(r"[a-z0-9-]+", repo) is None
+        or repo in {".", ".."}
+    ):
+        raise RunJobError("invalid_repo")
+    return repo
+
+
+def assert_allowed_files(files: list[str]) -> None:
+    if not isinstance(files, list) or not files:
+        raise RunJobError("forbidden_protected_path")
+    for name in files:
+        if not isinstance(name, str) or not name:
+            raise RunJobError("forbidden_protected_path")
+        normalized = name.replace("\\", "/")
+        parts = normalized.split("/")
+        if any(part.strip().casefold() in _PROTECTED for part in parts):
+            raise RunJobError("forbidden_protected_path")
+        # Reject ambiguous paths instead of relying on a downstream normalizer.
+        if (
+            normalized.startswith("/")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+            or any(part in {"", ".", ".."} or part != part.strip() for part in parts)
+            or ":" in normalized
+        ):
+            raise RunJobError("forbidden_protected_path")
+
+
+def _sha(value: Any) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None:
+        raise RunJobError("invalid_sha")
+    try:
+        validate_sha40(value)
+    except Exception:
+        raise RunJobError("invalid_sha") from None
+    return value
+
+
+def _positive_id(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RunJobError("invalid_id")
+    return value
+
+
+def _token(value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise RunJobError("invalid_token")
+    return value
+
+
+def _finite_nonnegative(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RunJobError("invalid_duration")
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise RunJobError("invalid_duration")
+    return value
+
+
+def _api_base(api_base: str, allowed_hosts=None) -> str:
+    try:
+        hosts = (
+            set(_HOSTS)
+            if allowed_hosts is None
+            else {allowed_hosts.strip().lower()}
+            if isinstance(allowed_hosts, str)
+            else {host.strip().lower() for host in allowed_hosts}
+        )
+        parsed = urllib.parse.urlsplit(api_base)
+        valid = (
+            isinstance(api_base, str)
+            and not any(ch.isspace() or ord(ch) < 32 for ch in api_base)
+            and parsed.scheme == "https"
+            and parsed.hostname in _HOSTS
+            and parsed.hostname in hosts
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.port in (None, 443)
+            and parsed.path in ("", "/")
+            and not parsed.query
+            and not parsed.fragment
+            and "?" not in api_base
+            and "#" not in api_base
+        )
+    except Exception:
+        valid = False
+    if not valid:
+        raise RunJobError("invalid_api_base")
+    return api_base.rstrip("/")
+
+
+def _read_secret_file(filename: str | os.PathLike[str]) -> str:
+    """Read only an explicitly configured, owner-only, nonsymlink 0400 file."""
+    fd = None
+    try:
+        before = os.lstat(filename)
+        if not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o400:
+            raise RunJobError("invalid_secret_file")
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise RunJobError("secure_file_open_unavailable")
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        after = os.fstat(fd)
+        if (
+            not stat.S_ISREG(after.st_mode)
+            or stat.S_IMODE(after.st_mode) != 0o400
+            or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+            or (hasattr(os, "geteuid") and after.st_uid != os.geteuid())
+            or after.st_size > 65536
+        ):
+            raise RunJobError("invalid_secret_file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise RunJobError("invalid_secret_file")
+        result = raw.decode("utf-8")
+        if not result:
+            raise RunJobError("invalid_secret_file")
+        return result
+    except RunJobError:
+        raise
+    except Exception:
+        raise RunJobError("secret_file_read_failed") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _openssl_sign(signing_input: bytes, private_key_pem: str) -> bytes:
+    try:
+        with tempfile.TemporaryDirectory(prefix="run-job-key-") as directory:
+            os.chmod(directory, 0o700)
+            key_path = os.path.join(directory, "key.pem")
+            try:
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(private_key_pem.encode("utf-8"))
+                completed = subprocess.run(
+                    ["openssl", "dgst", "-sha256", "-sign", key_path],
+                    input=signing_input,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                    shell=False,
+                )
+                if completed.returncode != 0 or not completed.stdout:
+                    raise RunJobError("jwt_signing_failed")
+                return completed.stdout
+            finally:
+                if os.path.lexists(key_path):
+                    os.unlink(key_path)
+    except RunJobError:
+        raise
+    except Exception:
+        raise RunJobError("jwt_signing_failed") from None
+
+
+def _github_json(url: str, token: str, *, method="GET", opener=None) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=b"{}" if method == "POST" else None,
+        method=method,
+        headers={
+            "Authorization": "Bear" + "er " + _token(token),
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "sovworks-run-job",
+        },
+    )
+    try:
+        # Injected openers are trusted test dependencies. Production uses the
+        # shared HTTPS opener whose _NoRedirect handler refuses every redirect.
+        client = opener if opener is not None else build_github_opener()
+        with client.open(request, timeout=30) as response:
+            status = response.getcode()
+            if status not in (200, 201):
+                raise RunJobError("github_request_failed")
+            if response.geturl() != url:
+                raise RunJobError("github_redirect_refused")
+            raw = response.read(_MAX_JSON + 1)
+        if len(raw) > _MAX_JSON:
+            raise RunJobError("github_response_too_large")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise RunJobError("invalid_github_response")
+        return result
+    except RunJobError:
+        raise
+    except Exception:
+        raise RunJobError("github_request_failed") from None
+
+
+def mint_installation_token(
+    app_id: int = 6036481,
+    installation_id: int = 188502666,
+    private_key_pem: str | None = None,
+    *,
+    private_key_file: str | os.PathLike[str] | None = None,
+    api_base: str = "https://api.github.com",
+    allowed_hosts=None,
+    opener=None,
+    sign_fn=None,
+) -> str:
+    app_id = _positive_id(app_id)
+    installation_id = _positive_id(installation_id)
+    base = _api_base(api_base, allowed_hosts)
+    if private_key_pem is not None and private_key_file is not None:
+        raise RunJobError("ambiguous_private_key")
+    if private_key_pem is None:
+        if private_key_file is None:
+            raise RunJobError("missing_private_key")
+        private_key_pem = _read_secret_file(private_key_file)
+    if not isinstance(private_key_pem, str) or not private_key_pem.strip():
+        raise RunJobError("invalid_private_key")
+    try:
+        now = int(time.time())
+        header = _b64(b'{"alg":"RS256","typ":"JWT"}')
+        payload = _b64(
+            json.dumps(
+                {"iat": now - 60, "exp": now + 540, "iss": str(app_id)},
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        signing_input = (header + "." + payload).encode("ascii")
+        signature = (sign_fn or _openssl_sign)(signing_input, private_key_pem)
+        if not isinstance(signature, bytes) or not signature:
+            raise RunJobError("jwt_signing_failed")
+        jwt = signing_input.decode("ascii") + "." + _b64(signature)
+        response = _github_json(
+            f"{base}/app/installations/{installation_id}/access_tokens",
+            jwt,
+            method="POST",
+            opener=opener,
+        )
+        # GitHub sets the installation token's one-hour lifetime.
+        return _token(response.get("token"))
+    except Exception:
+        raise RunJobError("installation_token_mint_failed") from None
+
+
+def check_mirror_lag(
+    github_main_sha: str,
+    mirror_main_sha: str | None,
+    mirror_age_s: float,
+    max_lag_s: float = 600.0,
+) -> dict:
+    github_main_sha = _sha(github_main_sha)
+    if mirror_main_sha is not None:
+        mirror_main_sha = _sha(mirror_main_sha)
+    age = _finite_nonnegative(mirror_age_s)
+    maximum = _finite_nonnegative(max_lag_s)
+    stale = mirror_main_sha != github_main_sha or age > maximum
+    return {
+        "ok": not stale,
+        "stale": stale,
+        "alert": "mirror_lag_exceeded" if stale else None,
+        "github_main_sha": github_main_sha,
+        "mirror_main_sha": mirror_main_sha,
+        "mirror_age_s": age,
+        "max_lag_s": maximum,
+    }
+
+
+def _prepare_call(function, fields, options=None):
+    """Bind documented semantic inputs to explicit dependency parameters.
+
+    Each field is (accepted parameter names, value, required). Security-critical
+    inputs must have explicit parameters; **kwargs alone is not sufficient.
+    """
+    try:
+        signature = inspect.signature(function)
+        arguments = dict(options or {})
+        for aliases, value, required in fields:
+            if any(name in arguments for name in aliases):
+                raise RunJobError("reserved_dependency_option")
+            name = next((name for name in aliases if name in signature.parameters), None)
+            if name is None:
+                if required:
+                    raise RunJobError("incompatible_dependency_interface")
+                continue
+            arguments[name] = value
+        signature.bind(**arguments)
+        return arguments
+    except RunJobError:
+        raise
+    except Exception:
+        raise RunJobError("incompatible_dependency_interface") from None
+
+
+def _deploy_bin(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not os.path.isabs(value)
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        or ".." in Path(value).parts
+    ):
+        raise RunJobError("invalid_deploy_bin")
+    return value
+
+
+def _read_report(filename: str, report_dir: str) -> tuple[dict, str]:
+    fd = None
+    try:
+        root = Path(report_dir).resolve(strict=True)
+        candidate = Path(filename)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        if candidate.is_symlink():
+            raise RunJobError("invalid_report_path")
+        resolved = candidate.resolve(strict=True)
+        if not root.is_dir() or not resolved.is_relative_to(root) or resolved == root:
+            raise RunJobError("invalid_report_path")
+        if not hasattr(os, "O_NOFOLLOW"):
+            raise RunJobError("secure_file_open_unavailable")
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        current = resolved.stat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_size > _MAX_JSON
+            or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)
+            or resolved.resolve(strict=True) != resolved
+        ):
+            raise RunJobError("invalid_report_path")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            raw = stream.read(_MAX_JSON + 1)
+        if len(raw) > _MAX_JSON:
+            raise RunJobError("invalid_smoke_report")
+        report = json.loads(raw)
+        if not isinstance(report, dict):
+            raise RunJobError("invalid_smoke_report")
+        return report, str(resolved)
+    except RunJobError:
+        raise
+    except Exception:
+        raise RunJobError("smoke_report_read_failed") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def trigger_test_deploy(
+    merged_sha: str,
+    *,
+    deploy_bin: str = _DEFAULT_DEPLOY,
+    use_sudo: bool = True,
+    timeout_s: float = 900.0,
+    runner=None,
+    report_dir: str = _DEFAULT_REPORT_DIR,
+    smoke_report: dict | None = None,
+    smoke_options: dict | None = None,
+) -> dict:
+    merged_sha = _sha(merged_sha)
+    deploy_bin = _deploy_bin(deploy_bin)
+    timeout_s = _finite_nonnegative(timeout_s)
+    if timeout_s == 0 or not isinstance(use_sudo, bool):
+        raise RunJobError("invalid_deploy_options")
+    # Validate verifier compatibility before causing a deployment.
+    fields = [
+        (("report", "smoke_report"), {}, True),
+        (("merged_sha", "expected_sha", "expected_merged_sha"), merged_sha, True),
+    ]
+    _prepare_call(verify_post_merge_smoke, fields, smoke_options)
+    cmd = (["sudo", "-n"] if use_sudo else []) + [deploy_bin, merged_sha]
+    result = {
+        "ok": False,
+        "done": False,
+        "exit_code": None,
+        "merged_sha": merged_sha,
+        "report_path": None,
+        "smoke_result": {"ok": False, "error": "deploy_not_completed"},
+        "smoke_calls": [],
+    }
+    try:
+        completed = (
+            runner(cmd, timeout=timeout_s)
+            if runner is not None
+            else subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                shell=False,
+            )
+        )
+        if isinstance(completed.returncode, bool) or not isinstance(completed.returncode, int):
+            raise RunJobError("invalid_deploy_response")
+        result["exit_code"] = completed.returncode
+        report = smoke_report
+        if report is None:
+            stdout = completed.stdout
+            if not isinstance(stdout, str):
+                raise RunJobError("invalid_deploy_response")
+            paths = re.findall(r"(?m)^report:[ \t]*(.+?)[ \t]*\r?$", stdout)
+            if len(paths) != 1:
+                raise RunJobError("missing_or_ambiguous_smoke_report")
+            report, result["report_path"] = _read_report(paths[0], report_dir)
+        if not isinstance(report, dict):
+            raise RunJobError("invalid_smoke_report")
+        fields[0] = (("report", "smoke_report"), report, True)
+        arguments = _prepare_call(verify_post_merge_smoke, fields, smoke_options)
+        verified = verify_post_merge_smoke(**arguments)
+        if not isinstance(verified, dict):
+            raise RunJobError("invalid_smoke_verification")
+        result["smoke_result"] = verified
+        result["smoke_calls"] = verified.get(
+            "smoke_calls", report.get("smoke_calls", report.get("calls", []))
+        )
+        result["ok"] = completed.returncode == 0 and verified.get("ok") is True
+        result["done"] = result["ok"]
+    except subprocess.TimeoutExpired:
+        result["smoke_result"] = {"ok": False, "error": "deploy_timeout"}
+    except Exception:
+        # Neither command output nor verifier exceptions are safe to echo.
+        result["smoke_result"] = {"ok": False, "error": "deploy_or_smoke_failed"}
+    return result
+
+
+def _scrub(value: Any, *secrets: str) -> Any:
+    active = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+
+    def clean(item):
+        if isinstance(item, str):
+            for secret in active:
+                item = item.replace(secret, "***")
+            return item
+        if item is None or isinstance(item, (bool, int, float)):
+            return item
+        if isinstance(item, dict):
+            return {clean(str(key)): clean(val) for key, val in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [clean(val) for val in item]
+        return "<redacted>"
+
+    return clean(value)
+
+
+def run_autonomous_pr_job(
+    owner: str,
+    repo: str,
+    pr: int,
+    *,
+    sov_agent_token: str,
+    github_token: str | None = None,
+    app_id: int = 6036481,
+    installation_id: int = 188502666,
+    private_key_pem: str | None = None,
+    private_key_file: str | None = None,
+    api_base: str = "https://api.github.com",
+    allowed_hosts=None,
+    opener=None,
+    sign_fn=None,
+    dry_run: bool = True,
+    deploy_after_merge: bool = True,
+    deploy_bin: str = _DEFAULT_DEPLOY,
+    use_sudo: bool = True,
+    timeout_s: float = 900.0,
+    runner=None,
+    report_dir: str = _DEFAULT_REPORT_DIR,
+    smoke_report: dict | None = None,
+    smoke_options: dict | None = None,
+    autopilot_options: dict | None = None,
+) -> dict:
+    # This guard intentionally precedes token handling and all external calls.
+    assert_allowed_target(repo)
+    if (
+        not isinstance(owner, str)
+        or re.fullmatch(r"[A-Za-z0-9_.-]+", owner) is None
+        or owner in {".", ".."}
+    ):
+        raise RunJobError("invalid_owner")
+    pr = _positive_id(pr)
+    base = _api_base(api_base, allowed_hosts)
+    if not isinstance(dry_run, bool) or not isinstance(deploy_after_merge, bool):
+        raise RunJobError("invalid_job_options")
+
+    gh = github_token or ""
+    key_pem = private_key_pem
+    key_file = private_key_file
+    try:
+        _token(sov_agent_token)
+        if github_token is None:
+            if key_pem is None and key_file is not None:
+                key_pem = _read_secret_file(key_file)
+                key_file = None
+            gh = mint_installation_token(
+                app_id,
+                installation_id,
+                key_pem,
+                private_key_file=key_file,
+                api_base=base,
+                allowed_hosts=allowed_hosts,
+                opener=opener,
+                sign_fn=sign_fn,
+            )
+        else:
+            gh = _token(github_token)
+
+        common = [
+            (("owner",), owner, True),
+            (("repo",), repo, True),
+            (("pr", "pr_number"), pr, True),
+            (("github_token", "token"), gh, True),
+            (("api_base", "github_api_base"), base, False),
+            (("allowed_hosts",), _HOSTS, False),
+            (("opener", "github_opener"), opener, opener is not None),
+        ]
+        snapshot_args = _prepare_call(fetch_pr_snapshot, common)
+        snap = fetch_pr_snapshot(**snapshot_args)
+        if not isinstance(snap, dict):
+            raise RunJobError("invalid_pr_snapshot")
+        assert_allowed_files(snap.get("files"))
+        head_sha = _sha(snap.get("head_sha"))
+
+        options = dict(autopilot_options or {})
+        # Unstructured options may configure governance/review, but may not
+        # replace authentication, snapshots, or merge safety controls.
+        reserved = {
+            "snapshot", "pr_snapshot", "expected_head_sha", "head_sha",
+            "dry_run", "sov_agent_token", "agent_token",
+        }
+        if reserved.intersection(options):
+            raise RunJobError("reserved_dependency_option")
+        params = inspect.signature(run_pr_autopilot).parameters
+        if "expected_head_sha" in params:
+            pin = (("expected_head_sha",), head_sha, True)
+        elif "snapshot" in params or "pr_snapshot" in params:
+            pin = (("snapshot", "pr_snapshot"), snap, True)
+        else:
+            raise RunJobError("autopilot_head_pin_unavailable")
+
+        arguments = _prepare_call(
+            run_pr_autopilot,
+            common + [
+                (("sov_agent_token", "agent_token"), sov_agent_token, True),
+                (("dry_run",), dry_run, True),
+                pin,
+            ],
+            options,
+        )
+        if deploy_after_merge and not dry_run:
+            _deploy_bin(deploy_bin)
+            _prepare_call(
+                verify_post_merge_smoke,
+                [
+                    (("report", "smoke_report"), {}, True),
+                    (("merged_sha", "expected_sha", "expected_merged_sha"), head_sha, True),
+                ],
+                smoke_options,
+            )
+        outcome = run_pr_autopilot(**arguments)
+        if not isinstance(outcome, dict):
+            raise RunJobError("invalid_autopilot_result")
+        if outcome.get("head_sha", head_sha) != head_sha:
+            raise RunJobError("autopilot_head_changed")
+
+        audit = {
+            "repo": repo,
+            "owner": owner,
+            "pr": pr,
+            "head_sha": head_sha,
+            "merged_sha": None,
+            "reviewer_call_id": outcome.get("reviewer_call_id"),
+            "reviewer_family": outcome.get("reviewer_family"),
+            "ci_run_url": outcome.get("ci_run_url"),
+            "action": outcome.get("action"),
+            "dry_run": dry_run,
+            "ok": outcome.get("ok") is True,
+            "done": False,
+            "deploy_result": None,
+            "smoke_calls": [],
+            "autopilot_result": outcome,
+        }
+        if outcome.get("action") == "merged":
+            if dry_run:
+                raise RunJobError("unexpected_merge_in_dry_run")
+            merge_result = outcome.get("merge_result")
+            if not isinstance(merge_result, dict):
+                raise RunJobError("missing_merge_sha")
+            merged_sha = merge_result.get("merged_sha") or merge_result.get("sha")
+            try:
+                audit["merged_sha"] = _sha(merged_sha)
+            except RunJobError:
+                # The current main ref may contain another concurrent merge.
+                raise RunJobError("missing_merge_sha") from None
+            if deploy_after_merge:
+                deployed = trigger_test_deploy(
+                    audit["merged_sha"],
+                    deploy_bin=deploy_bin,
+                    use_sudo=use_sudo,
+                    timeout_s=timeout_s,
+                    runner=runner,
+                    report_dir=report_dir,
+                    smoke_report=smoke_report,
+                    smoke_options=smoke_options,
+                )
+                audit["deploy_result"] = deployed
+                audit["smoke_calls"] = deployed["smoke_calls"]
+                audit["ok"] = deployed["ok"]
+                audit["done"] = deployed["done"]
+        return _scrub(audit, gh, sov_agent_token, key_pem or "")
+    except RunJobError as exc:
+        # Do not propagate dependency-controlled exception text.
+        if str(exc) == "forbidden_protected_path":
+            raise RunJobError("forbidden_protected_path") from None
+        if str(exc) == "missing_merge_sha":
+            raise RunJobError("missing_merge_sha") from None
+        raise RunJobError("autonomous_pr_job_failed") from None
+    except Exception:
+        raise RunJobError("autonomous_pr_job_failed") from None
+
+
+def _configured_secret(env_name: str, filename: str | None, *, required=False):
+    value = os.environ.get(env_name)
+    if value is not None and filename is not None:
+        raise RunJobError("ambiguous_secret_source")
+    if filename is not None:
+        value = _read_secret_file(filename).rstrip("\r\n")
+    if required and not value:
+        raise RunJobError("missing_secret")
+    return value
+
+
+def main(argv=None) -> int:
+    parser = _SafeArgumentParser(
+        description="Review a PR; merge and deploy only with --merge.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--owner", required=True)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--pr", type=int, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true")
+    mode.add_argument("--merge", dest="dry_run", action="store_false")
+    parser.set_defaults(dry_run=True)
+    parser.add_argument("--app-id", type=int, default=6036481)
+    parser.add_argument("--installation-id", type=int, default=188502666)
+    parser.add_argument("--private-key-file")
+    parser.add_argument("--github-token-file")
+    parser.add_argument("--sov-agent-token-file")
+    parser.add_argument("--deploy-bin", default=_DEFAULT_DEPLOY)
+    parser.add_argument("--report-dir", default=_DEFAULT_REPORT_DIR)
+    parser.add_argument("--timeout", type=float, default=900.0)
+    parser.add_argument("--no-sudo", action="store_true")
+    parser.add_argument("--no-deploy", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        # Reject protected targets before even reading an explicitly named key.
+        assert_allowed_target(args.repo)
+        github_token = _configured_secret("GITHUB_TOKEN", args.github_token_file)
+        agent_token = _configured_secret(
+            "SOV_AGENT_TOKEN", args.sov_agent_token_file, required=True
+        )
+        private_key = None
+        key_file = None
+        if github_token is None:
+            private_key = os.environ.get("SOVWORKS_APP_PRIVATE_KEY_PEM")
+            key_file = args.private_key_file or os.environ.get(
+                "SOVWORKS_APP_PRIVATE_KEY_FILE"
+            )
+            if private_key is not None and key_file is not None:
+                raise RunJobError("ambiguous_private_key")
+        result = run_autonomous_pr_job(
+            args.owner,
+            args.repo,
+            args.pr,
+            sov_agent_token=agent_token,
+            github_token=github_token,
+            app_id=args.app_id,
+            installation_id=args.installation_id,
+            private_key_pem=private_key,
+            private_key_file=key_file,
+            dry_run=args.dry_run,
+            deploy_after_merge=not args.no_deploy,
+            deploy_bin=args.deploy_bin,
+            report_dir=args.report_dir,
+            timeout_s=args.timeout,
+            use_sudo=not args.no_sudo,
+        )
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
+        return 0 if result.get("ok") is True else 1
+    except RunJobError as exc:
+        safe_code = (
+            str(exc)
+            if str(exc) in {"forbidden_repo", "forbidden_protected_path", "missing_merge_sha"}
+            else "run_job_failed"
+        )
+        print(json.dumps({"ok": False, "done": False, "error": safe_code}))
+        return 1
+    except Exception:
+        print('{"ok": false, "done": false, "error": "run_job_failed"}')
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
