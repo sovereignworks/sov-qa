@@ -11,5 +11,5 @@
   "verdict": "GO",
   "blocking_rules": []
  },
- "why": "cli.py config is not gate/security/broker-core; the bar is base-red plus the boot check. GO with follow-up tests (Agile 2bae1daa); done = live smoke showing a burst gets 429 with call ids."
+ "why": "cli.py rate_limits parsing is a config validator, so product by the wiring path_rule (not broker-core: caps enforcement lives in router/server). Product bar is base-red + full suite; survivors are data. GO with follow-up tests (Agile 2bae1daa); done = live smoke showing a burst gets 429 with call ids."
 }

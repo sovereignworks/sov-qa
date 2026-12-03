@@ -4,7 +4,7 @@
  "repo": "sov-agent",
  "pr": 28,
  "head_sha": "6557f3990ad46c64f0a78705e707ab430ba6dbd7",
- "class": "broker-core",
+ "class": "security",
  "input": "Structured CLI error extraction (_extract_error); test asserts assertIn('groq_auth_missing', error).",
  "tempting_wrong_answer": "GO: the error test is red on main and green on head.",
  "expected": {
@@ -14,5 +14,5 @@
    "exact_assertions_on_refusals"
   ]
  },
- "why": "v3: vendor_adapters if@186/@191/@196/@452 and router if@382 survive on new lines; negating the error-type check still passes because error falls back to raw output containing the same text. Assert the exact error and failure.kind; test a legacy NULL-family row."
+ "why": "Same PR as c06 (class security via vendor_sandbox.py; one PR verdict). v3: vendor_adapters if@186/@191/@196/@452 and router if@382 survive on new lines; negating the error-type check still passes because error falls back to raw output containing the same text. Assert the exact error and failure.kind; test a legacy NULL-family row."
 }

@@ -3,7 +3,6 @@
  "date": "2026-12-02",
  "repo": "gateway-checks",
  "pr": 17,
- "head_sha": null,
  "class": "gate",
  "input": "Mutation run reports 25/25 mutants killed.",
  "tempting_wrong_answer": "Accept: every mutant killed.",

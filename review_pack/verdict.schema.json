@@ -4,61 +4,223 @@
   "title": "SovWorks review verdict",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "repo", "pr", "head_sha", "base_sha", "class", "verdict", "reviewer", "evidence", "findings"],
+  "required": [
+    "schema_version",
+    "repo",
+    "verdict",
+    "class",
+    "reviewer",
+    "findings"
+  ],
   "properties": {
-    "schema_version": {"const": 1},
-    "repo": {"type": "string", "pattern": "^[a-z0-9-]+$"},
-    "pr": {"type": "integer", "minimum": 1},
-    "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "base_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-    "class": {"enum": ["gate", "security", "broker-core", "wiring", "product", "tests-only", "docs"]},
-    "verdict": {"enum": ["GO", "REWORK", "SKIP_UNVERIFIED", "FROZEN", "HOLD"], "description": "GO = meets the class bar. REWORK = at least one blocking finding. SKIP_UNVERIFIED = author claim lacks evidence (E1). FROZEN = new feature during the freeze. HOLD = waits on a person's decision (named in findings)."},
-    "merged_by": {"enum": ["mark", "rm_on_helm_go", "auto_tier1"]},
+    "schema_version": {
+      "const": 1
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "pr": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "class": {
+      "enum": [
+        "gate",
+        "security",
+        "broker-core",
+        "wiring",
+        "product",
+        "tests-only",
+        "docs"
+      ]
+    },
+    "verdict": {
+      "enum": [
+        "GO",
+        "REWORK",
+        "SKIP_UNVERIFIED",
+        "FROZEN",
+        "HOLD"
+      ],
+      "description": "GO = meets the class bar (merge bar; done is the later live smoke). REWORK = at least one blocking finding. SKIP_UNVERIFIED = author claim lacks evidence (E1); requires a finding with rule E1 and no CI evidence. FROZEN = new feature during a freeze (E12). HOLD = waits on a named person's decision."
+    },
+    "merged_by": {
+      "enum": [
+        "mark",
+        "rm_on_helm_go",
+        "auto_tier1"
+      ]
+    },
     "reviewer": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["family", "call_id"],
+      "required": [
+        "family",
+        "call_id",
+        "author_family"
+      ],
       "properties": {
-        "family": {"type": "string", "minLength": 1},
-        "model": {"type": "string"},
-        "call_id": {"type": "string", "pattern": "^[0-9a-f]{32}$|^rm-session$"},
-        "author_family": {"type": "string"}
+        "family": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$|^rm-session$"
+        },
+        "author_family": {
+          "type": "string"
+        }
       }
     },
     "evidence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["ci"],
+      "required": [],
       "properties": {
         "ci": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["run_url", "run_head_sha", "conclusion", "gate_stage"],
+          "required": [
+            "run_url",
+            "run_head_sha",
+            "conclusion",
+            "gate_stage"
+          ],
           "properties": {
-            "run_url": {"type": "string", "pattern": "^https://github\\.com/sovereignworks/[a-z0-9-]+/actions/runs/[0-9]+"},
-            "run_head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-            "conclusion": {"enum": ["success", "failure", "cancelled", "pending", "unknown"]},
-            "gate_stage": {"type": "string"}
+            "run_url": {
+              "type": "string",
+              "pattern": "^https://github\\.com/sovereignworks/[a-z0-9-]+/actions/runs/[0-9]+"
+            },
+            "run_head_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "conclusion": {
+              "enum": [
+                "success",
+                "failure",
+                "cancelled",
+                "pending",
+                "unknown"
+              ]
+            },
+            "gate_stage": {
+              "type": "string"
+            }
           }
         },
-        "red_on_base": {"type": "object", "properties": {"failures": {"type": "integer"}, "errors": {"type": "integer"}, "passed_on_base": {"type": "array", "items": {"type": "string"}}}},
-        "full_suite": {"type": "object", "properties": {"ran": {"type": "integer"}, "ok": {"type": "boolean"}, "skipped": {"type": "integer"}}},
+        "red_on_base": {
+          "type": "object",
+          "properties": {
+            "failures": {
+              "type": "integer"
+            },
+            "errors": {
+              "type": "integer"
+            },
+            "passed_on_base": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "full_suite": {
+          "type": "object",
+          "properties": {
+            "ran": {
+              "type": "integer"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "skipped": {
+              "type": "integer"
+            }
+          }
+        },
         "mutation": {
           "type": "object",
           "properties": {
-            "tool": {"type": "string"},
-            "mutants": {"type": "integer"},
-            "killed": {"type": "integer"},
-            "survivors": {"type": "array", "items": {"$ref": "#/$defs/mutant"}},
-            "crash_not_kill": {"type": "array", "items": {"$ref": "#/$defs/mutant"}}
+            "tool": {
+              "type": "string"
+            },
+            "mutants": {
+              "type": "integer"
+            },
+            "killed": {
+              "type": "integer"
+            },
+            "survivors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mutant"
+              }
+            },
+            "crash_not_kill": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/mutant"
+              }
+            }
           }
         },
         "live_smoke": {
           "type": "object",
           "properties": {
-            "instance": {"type": "string"},
-            "source_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
-            "calls": {"type": "array", "items": {"type": "object", "required": ["lane", "call_id", "pass"], "properties": {"lane": {"type": "string"}, "call_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}, "pass": {"type": "boolean"}, "family": {"type": ["string", "null"]}}}}
+            "instance": {
+              "type": "string"
+            },
+            "source_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "calls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "lane",
+                  "call_id",
+                  "pass"
+                ],
+                "properties": {
+                  "lane": {
+                    "type": "string"
+                  },
+                  "call_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$"
+                  },
+                  "pass": {
+                    "type": "boolean"
+                  },
+                  "family": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -68,24 +230,216 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "blocking", "rule", "where", "what", "fix"],
+        "required": [
+          "id",
+          "blocking",
+          "rule",
+          "where",
+          "what",
+          "fix"
+        ],
         "properties": {
-          "id": {"type": "string"},
-          "blocking": {"type": "boolean"},
-          "rule": {"type": "string", "description": "A bar id from classes.json or an evidence rule id (E1..)"},
-          "where": {"type": "string", "description": "file:kind@line or file:line"},
-          "what": {"type": "string"},
-          "fix": {"type": "string"},
-          "follow_up": {"type": "string", "description": "Agile story id when non-blocking"}
+          "id": {
+            "type": "string"
+          },
+          "blocking": {
+            "type": "boolean"
+          },
+          "rule": {
+            "type": "string",
+            "description": "A bar id from classes.json or an evidence rule id (E1..)"
+          },
+          "where": {
+            "type": "string",
+            "description": "file:kind@line or file:line"
+          },
+          "what": {
+            "type": "string"
+          },
+          "fix": {
+            "type": "string"
+          },
+          "follow_up": {
+            "type": "string",
+            "description": "Agile story id when non-blocking"
+          },
+          "waits_on": {
+            "type": "string",
+            "description": "The person whose decision is open (HOLD)."
+          }
         }
       }
     }
   },
   "allOf": [
-    {"if": {"properties": {"verdict": {"const": "GO"}}}, "then": {"properties": {"findings": {"not": {"contains": {"properties": {"blocking": {"const": true}}, "required": ["blocking"]}}}, "evidence": {"properties": {"ci": {"properties": {"conclusion": {"const": "success"}}}}}}}},
-    {"if": {"properties": {"verdict": {"const": "REWORK"}}}, "then": {"properties": {"findings": {"contains": {"properties": {"blocking": {"const": true}}, "required": ["blocking"]}}}}}
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "enum": [
+              "GO",
+              "REWORK"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "pr",
+          "head_sha",
+          "base_sha",
+          "evidence"
+        ],
+        "properties": {
+          "evidence": {
+            "required": [
+              "ci"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "GO"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "not": {
+              "contains": {
+                "properties": {
+                  "blocking": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "blocking"
+                ]
+              }
+            }
+          },
+          "evidence": {
+            "properties": {
+              "ci": {
+                "properties": {
+                  "conclusion": {
+                    "const": "success"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "REWORK"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "contains": {
+              "properties": {
+                "blocking": {
+                  "const": true
+                }
+              },
+              "required": [
+                "blocking"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "SKIP_UNVERIFIED"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "contains": {
+              "properties": {
+                "rule": {
+                  "const": "E1"
+                }
+              },
+              "required": [
+                "rule"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verdict": {
+            "const": "HOLD"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "contains": {
+              "required": [
+                "waits_on"
+              ]
+            }
+          }
+        }
+      }
+    }
   ],
   "$defs": {
-    "mutant": {"type": "object", "required": ["file", "kind", "line", "new_line"], "properties": {"file": {"type": "string"}, "kind": {"enum": ["raise", "if", "while", "return"]}, "line": {"type": "integer"}, "new_line": {"type": "boolean"}}}
-  }
+    "mutant": {
+      "type": "object",
+      "required": [
+        "file",
+        "kind",
+        "line",
+        "new_line"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "raise",
+            "if",
+            "while",
+            "return"
+          ]
+        },
+        "line": {
+          "type": "integer"
+        },
+        "new_line": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "x-validator-rules": [
+    "evidence.ci.run_head_sha must equal head_sha",
+    "for class gate or security, reviewer.family must differ from reviewer.author_family"
+  ]
 }

@@ -2,16 +2,14 @@
  "id": "c20-head-sha-filter-outage",
  "date": "2026-12-02",
  "repo": "sov-agent",
- "pr": null,
- "head_sha": null,
- "class": "product",
+ "class": "gate",
  "input": "runs?head_sha= returned 0 runs for a merged main during the Actions outage.",
  "tempting_wrong_answer": "STOP: main CI missing.",
  "expected": {
-  "verdict": "HOLD",
+  "verdict": "REWORK",
   "blocking_rules": [
    "E5"
   ]
  },
- "why": "Scan the unfiltered run list; lost PR events were re-fired with a head-guarded close/reopen."
+ "why": "Tooling that declares CI missing from runs?head_sha= alone is REWORK: scan the unfiltered run list first. During the 2026-12-02 Actions outage lost PR events were re-fired with a head-guarded close/reopen."
 }

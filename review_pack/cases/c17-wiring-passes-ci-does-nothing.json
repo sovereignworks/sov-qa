@@ -2,18 +2,15 @@
  "id": "c17-wiring-passes-ci-does-nothing",
  "date": "2026-12-02",
  "repo": "sov-agent",
- "pr": null,
- "head_sha": null,
  "class": "wiring",
  "input": "Three wiring PRs passed CI and the feature did nothing in production; opencode errors came back as answers; family was null on every call.",
  "tempting_wrong_answer": "GO on CI green.",
  "expected": {
   "verdict": "REWORK",
   "blocking_rules": [
-   "live_run_on_test_instance",
    "module_and_wiring_in_one_pr",
-   "boot_check_assertion_in_same_pr"
+   "boot_check_when_wiring"
   ]
  },
- "why": "Found only by the known-answer smoke on ai.sovworks.agent.test (call 0e4586d9..., family null). Done requires a live run with call ids."
+ "why": "A smoke ran on ai.sovworks.agent.test and showed the feature absent (opencode error returned as answer, call 0e4586d9...; family null on every call). That is a blocking finding under done_rule; split module/wiring PRs and missing boot-check assertions are why CI did not catch it."
 }

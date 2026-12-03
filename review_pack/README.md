@@ -5,15 +5,16 @@ This is what RM-Aule checked by hand, written down as data, so that scripts, CI 
 | File | What it is |
 |---|---|
 | `classes.json` | Code classes in strictness order: gate, security, broker-core, wiring, product, tests-only, docs. Each class has its bar (named checks) and a checklist of questions a reviewer must answer. |
-| `evidence.json` | Rules for what counts as evidence (E1 to E11). Example: a "verified" claim needs the Actions run URL for the exact head sha plus the gate stage line. |
+| `evidence.json` | Rules for what counts as evidence (E1 to E12). Example: a "verified" claim needs the Actions run URL for the exact head sha plus the gate stage line. |
 | `verdict.schema.json` | The JSON a reviewer returns: class, verdict, reviewer family and call_id, CI evidence, mutation survivors, live-smoke call ids, and findings. A GO with a blocking finding, or with CI not green, is invalid. |
-| `cases/*.json` | 20 real catches from 2026-11-28 to 2026-12-02. Each has the input, the tempting wrong answer, the expected verdict, and the rule that decides it. |
+| `cases/*.json` | 21 real catches from 2026-11-28 to 2026-12-02. Each has the input, the tempting wrong answer, the expected verdict, and the rule that decides it. |
 
 ## How a reviewer uses it
 1. Classify every changed file with `classes.json`. The PR takes the strictest class among its files.
 2. Check the author's claims against `evidence.json`. A claim without evidence gives `SKIP_UNVERIFIED`.
 3. Run the class bar yourself: red on base by assertion, full suite, and mutation v3 where the class requires it.
 4. Return one object that validates against `verdict.schema.json`.
+5. GO is the merge bar. Done comes later: a live known-answer smoke on the test instance with call ids (`done_rule` in `classes.json`).
 
 ## How the pack is tested
 Every case in `cases/` is a regression test for the reviewer. A reviewer (or a scripted check) given a case's input must reach `expected.verdict` and cite at least the rules in `expected.blocking_rules`.

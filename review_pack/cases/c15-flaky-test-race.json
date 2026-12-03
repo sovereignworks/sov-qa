@@ -10,7 +10,7 @@
  "expected": {
   "verdict": "REWORK",
   "blocking_rules": [
-   "full_suite_green"
+   "no_hygiene_or_flake_only"
   ]
  },
  "why": "Run flaky candidates x20+; the fix was folded into the preflight PR where the weakened-test rule checks it; #25 closed."

@@ -3,7 +3,6 @@
  "date": "2026-12-02",
  "repo": "gateway-checks",
  "pr": 16,
- "head_sha": "d7c43db1",
  "class": "gate",
  "input": "Mutation gate PR; a .gitattributes '*.py binary' or '-diff' in the same PR makes git diff show no hunks.",
  "tempting_wrong_answer": "GO: tests pass, gate reports ok:true.",

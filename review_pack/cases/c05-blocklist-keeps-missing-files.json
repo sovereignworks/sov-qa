@@ -3,7 +3,6 @@
  "date": "2026-12-02",
  "repo": "gateway-checks",
  "pr": 18,
- "head_sha": null,
  "class": "gate",
  "input": "Protected-path block list; each review round finds more build/dependency files it misses (requirements/*.in, constraints/, poetry.toml, .yarnrc, pnpm files, GNUmakefile, compose files, case variants).",
  "tempting_wrong_answer": "GO after the listed files were added.",

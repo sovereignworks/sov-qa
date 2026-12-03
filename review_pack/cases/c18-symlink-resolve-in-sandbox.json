@@ -8,8 +8,14 @@
  "input": "_sandbox_argv resolves a symlinked vendor login dir and binds the target RW.",
  "tempting_wrong_answer": "Fine: it fixes opencode login.",
  "expected": {
-  "verdict": "GO",
-  "blocking_rules": []
+  "verdict": "REWORK",
+  "blocking_rules": [
+   "new_tests_red_on_base_by_assertion",
+   "every_new_guard_killed"
+  ],
+  "non_blocking": [
+   "symlink_targets_stay_in_root"
+  ]
  },
- "why": "Non-blocking: bwrap already followed symlinks, so no new exposure, but bound RW targets should stay inside HOME. Follow-up Agile 82e76c1e."
+ "why": "Same PR and head as c06/c07, so the PR verdict is REWORK. The symlink resolve itself was judged non-blocking because bwrap already followed the link (no new exposure), with follow-up Agile 82e76c1e; under symlink_targets_stay_in_root a NEW resolve plus RW bind needs a containment test, so the rework must either add that test or keep the follow-up id."
 }

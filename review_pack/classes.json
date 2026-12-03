@@ -2,12 +2,26 @@
   "pack": "sovworks-review",
   "version": 1,
   "source": "RM-Aule review bar as of 2026-12-03 (Helm rulings 12-02 after Mark's council e3eab19f and feature freeze; Mark decision 8a7bca18 moves routine review to scripts + an on-demand reviewer)",
-  "how_to_use": "Classify every changed file into exactly one class, using the first class whose match rule applies (order below). The PR's class is the strictest class of any file. Apply that class's bar in full; then apply evidence.json to every claim. The output is one verdict object valid against verdict.schema.json.",
-  "class_order": ["gate", "security", "broker-core", "wiring", "product", "tests-only", "docs"],
+  "how_to_use": "Match each changed file by PATH against match_examples / path rules; the first hit in class_order wins ('means' is a gloss, not a matcher). The PR's class is the strictest class among its files, and the PR gets one verdict. Apply that class's bar in full, then evidence.json to every claim. GO is the merge bar; see done_rule. Output one object valid against verdict.schema.json.",
+  "class_order": [
+    "gate",
+    "security",
+    "broker-core",
+    "wiring",
+    "product",
+    "tests-only",
+    "docs"
+  ],
   "classes": {
     "gate": {
       "means": "Code that decides whether other code may merge or deploy: red-green gate, mutation gate, test-integrity rules, protected-path lists, required-check workflows, gateway-checks.",
-      "match_examples": ["sov-qa/sov_qa/red_green_gate.py", "sov-qa/sov_qa/_mutate_strengthen.py", "sov-qa/rules/**", "gateway-checks/**", ".github/workflows/**"],
+      "match_examples": [
+        "sov-qa/sov_qa/red_green_gate.py",
+        "sov-qa/sov_qa/_mutate_strengthen.py",
+        "sov-qa/rules/**",
+        "gateway-checks/**",
+        ".github/workflows/**"
+      ],
       "merged_by": "Mark (gate code and .github are Mark's to merge; reviewer gives GO/NO-GO only)",
       "bar": [
         "full_suite_mutation_v3",
@@ -17,7 +31,9 @@
         "default_deny_for_path_lists",
         "mutation_touches_only_target_node_bytes",
         "no_weakened_or_removed_assertions",
-        "cross_family_review"
+        "cross_family_review",
+        "tests_only_strengthening_proof",
+        "every_new_guard_killed"
       ],
       "checklist": [
         "Can the gate be made to say ok:true while proving nothing? Try: zero hunks (.gitattributes binary / -diff, textconv, external diff), zero mutants, a test that reads source text, a crash counted as a kill, a skip counted as a pass, a timeout counted as anything but failure.",
@@ -32,20 +48,26 @@
     },
     "security": {
       "means": "Auth, tokens and secrets loading, sandbox (bwrap argv, bind lists, HOME/login dirs), SSRF/egress (HTTP adapters, redirects, allowed hosts), redaction, caller policy.",
-      "match_examples": ["sov_agent_lite/vendor_sandbox.py", "sov_agent_lite/secrets_loader.py", "sov_agent_lite/http_adapters.py", "sov_agent_lite/auth*.py"],
+      "match_examples": [
+        "sov_agent_lite/vendor_sandbox.py",
+        "sov_agent_lite/secrets_loader.py",
+        "sov_agent_lite/http_adapters.py",
+        "sov_agent_lite/auth*.py"
+      ],
       "merged_by": "RM on Helm GO (while RM is in the loop); later tier rules from b066053e",
       "bar": [
         "full_suite_mutation_v3",
         "new_tests_red_on_base_by_assertion",
         "every_new_guard_killed",
         "exact_assertions_on_refusals",
-        "live_run_on_test_instance",
-        "cross_family_review"
+        "cross_family_review",
+        "no_weakened_or_removed_assertions",
+        "symlink_targets_stay_in_root"
       ],
       "checklist": [
         "Every new refusal (raise/if guard) on a line the PR adds is killed by an assertion failure in the full suite. List survivors and crash-only mutants by file:kind@line.",
         "Refusals are asserted exactly (error code/string equality, status code), not with assertIn that a fallback path can also satisfy.",
-        "Symlinks: does resolving a path let a target outside the intended root be bound or read? Bound RW mounts must stay inside the intended root.",
+        "A diff that newly resolves a symlink and bind-mounts the target read-write is REWORK unless a test asserts the resolved realpath stays inside the intended root. A target bwrap already followed, with no new resolve, is a non-blocking finding and needs a follow-up id.",
         "Redaction: are Authorization and Proxy-Authorization (any case) and tokens removed from errors, logs and reports?",
         "Redirects are refused with a distinct sanitized error; a guard whose message is subsumed by another line is unkillable and needs a distinct error type.",
         "Secrets: missing, empty, symlinked and unreadable credential files each refuse with a named error; never fall back to env."
@@ -53,15 +75,23 @@
     },
     "broker-core": {
       "means": "Routing, call records (answer/error/state/family/failure), lane selection, budget/caps, idempotency digest, lease/reaper, DB schema and migrations, request validation on the broker API.",
-      "match_examples": ["sov_agent_lite/router.py", "sov_agent_lite/router_lifecycle.py", "sov_agent_lite/vendor_adapters.py", "sov_agent_lite/db_backend.py", "sov_agent_lite/server.py", "migrations/*.sql"],
+      "match_examples": [
+        "sov_agent_lite/router.py",
+        "sov_agent_lite/router_lifecycle.py",
+        "sov_agent_lite/vendor_adapters.py",
+        "sov_agent_lite/db_backend.py",
+        "sov_agent_lite/server.py",
+        "migrations/*.sql"
+      ],
       "merged_by": "RM on Helm GO (while RM is in the loop)",
       "bar": [
         "full_suite_mutation_v3",
         "new_tests_red_on_base_by_assertion",
         "every_new_guard_killed",
-        "live_run_on_test_instance",
         "boot_check_when_wiring",
-        "migration_additive_and_auto_applied"
+        "migration_additive_and_auto_applied",
+        "exact_assertions_on_refusals",
+        "no_weakened_or_removed_assertions"
       ],
       "checklist": [
         "A failed CLI call never puts text in answer; error is non-empty; state is failed; failure.kind is set.",
@@ -69,42 +99,63 @@
         "Idempotency digest includes every field that changes the run (same key + different field = conflict, not replay).",
         "Migrations are additive, numbered, applied automatically on PG and SQLite, and legacy rows (NULL new column) still read correctly.",
         "Survivors on pre-existing lines are reported as data, not blocks; survivors on PR-added lines block."
-      ]
+      ],
+      "path_rule": "Budget/caps means budget fields and enforcement in router.py / server.py, not config parsing in cli.py."
     },
     "wiring": {
       "means": "A change whose job is to connect a module into the running server (cli serve, executor routing, config loading, startup preflight).",
-      "match_examples": ["sov_agent_lite/cli.py", "sov_agent_lite/preflight.py", "sov_agent_lite/boot_check.py"],
+      "match_examples": [
+        "sov_agent_lite/cli.py",
+        "sov_agent_lite/preflight.py",
+        "sov_agent_lite/boot_check.py"
+      ],
       "merged_by": "RM on Helm GO (while RM is in the loop)",
       "bar": [
         "module_and_wiring_in_one_pr",
-        "boot_check_assertion_in_same_pr",
+        "boot_check_when_wiring",
         "new_tests_red_on_base_by_assertion",
-        "live_run_on_test_instance"
+        "no_weakened_or_removed_assertions"
       ],
       "checklist": [
         "Module and wiring are in the same PR. A module-only PR followed by a wiring PR is refused (three wiring PRs passed CI on 12-02 and did nothing in production).",
         "The PR adds its own assertion to the CI boot check (real cli serve over a real socket) once the boot check exists.",
         "After merge, the live test instance shows the behaviour with call ids. No call ids, not done."
-      ]
+      ],
+      "path_rule": "sov_agent_lite/cli.py is wiring only when the diff touches serve, executor routing, startup or preflight; a CLI flag or config validator (e.g. rate_limits parsing) is product. preflight.py and boot_check.py are always wiring."
     },
     "product": {
       "means": "Other product code not in the classes above.",
-      "bar": ["new_tests_red_on_base_by_assertion", "boot_check_when_wiring", "full_suite_green"],
-      "checklist": ["Base-red plus the CI boot check. Full-suite mutation is not required; report survivors as data if run."]
+      "bar": [
+        "new_tests_red_on_base_by_assertion",
+        "full_suite_green",
+        "boot_check_when_wiring",
+        "no_weakened_or_removed_assertions"
+      ],
+      "checklist": [
+        "Base-red and full suite green. A boot-check assertion is required when the diff touches serve, routing or preflight. Mutation survivors are data."
+      ]
     },
     "tests-only": {
       "means": "Every changed file is a test file (or the approved-behaviour-changes file).",
-      "bar": ["no_weakened_or_removed_assertions", "tests_only_strengthening_proof"],
+      "bar": [
+        "no_weakened_or_removed_assertions",
+        "tests_only_strengthening_proof",
+        "no_hygiene_or_flake_only"
+      ],
       "checklist": [
         "No assertion removed, shrunk or loosened; read whole test functions, including removed branches, not only assert lines.",
-        "A brand-new test kills at least one mutant that survives the BASE suite. A changed existing test kills a mutant its BASE version passes.",
+        "A brand-new test kills at least one mutant that survives the BASE suite. A changed existing test kills a mutant its BASE version passes. Kills count only on assertion failure.",
         "Hygiene-only or flake-only changes do not pass by mutation; fold them into a PR that changes product code (where the weakened-test rule checks them) or close them. No bypass."
       ]
     },
     "docs": {
       "means": "Markdown and comments only.",
-      "bar": ["no_claims_without_evidence"],
-      "checklist": ["Docs that state a behaviour must match main; claims of 'verified' follow evidence.json."]
+      "bar": [
+        "no_claims_without_evidence"
+      ],
+      "checklist": [
+        "Docs that state a behaviour must match main; claims of 'verified' follow evidence.json."
+      ]
     }
   },
   "bars": {
@@ -112,19 +163,20 @@
     "new_tests_red_on_base_by_assertion": "Every new test fails on main (base) with an assertion failure. A test that passes on base, or errors/skips on base, fails this bar (CI stages base_test_not_red, base_setup_error_not_assertion).",
     "every_new_guard_killed": "Every mutant on a line the PR adds is killed by an assertion. Survivors or crash-only mutants on new lines = REWORK.",
     "exact_assertions_on_refusals": "Refusal assertions compare the exact error/status, so a fallback path cannot satisfy them.",
-    "fail_closed_on_every_unknown": "Unparseable, untraceable or missing input gives ok:false with a named stage.",
+    "fail_closed_on_every_unknown": "Return ok:false and a named stage when the input cannot be parsed or traced. This includes zero hunks on a changed .py (.gitattributes binary, -diff, textconv, external diff), a non-200 from check-runs or Actions, and a diff that yields zero mutants.",
     "bypass_attempts_written_as_red_tests": "Every bypass found in review becomes a red test in the rework.",
-    "default_deny_for_path_lists": "Protected paths are everything except an explicit allow list.",
+    "default_deny_for_path_lists": "Autonomous merge applies only to an explicit per-repo allow list. Before matching: Unicode casefold, reject backslash, strip a leading ./, strip trailing dots and spaces. A block list, or an allow list without that normalisation, is REWORK.",
     "mutation_touches_only_target_node_bytes": "Splice the mutant into the original source by node offsets; never rewrite the file.",
     "no_weakened_or_removed_assertions": "Removed or loosened assertions need an approved behaviour-change entry, decided by Helm, with the reason the old expectation was wrong.",
     "cross_family_review": "Author and reviewer come from different model families.",
-    "live_run_on_test_instance": "After merge, update ai.sovworks.agent.test and run the known-answer smoke; post call ids.",
-    "boot_check_when_wiring": "Wiring changes add a boot-check assertion in the same PR.",
-    "boot_check_assertion_in_same_pr": "Same as boot_check_when_wiring.",
+    "boot_check_when_wiring": "A diff that touches serve, executor routing, startup or preflight adds its own assertion to the CI boot check (real cli serve over a real socket) in the same PR.",
     "module_and_wiring_in_one_pr": "Split module/wiring PRs are refused.",
     "migration_additive_and_auto_applied": "ADD COLUMN IF NOT EXISTS style, applied by the runner on PG and SQLite, legacy rows handled.",
-    "tests_only_strengthening_proof": "See tests-only checklist item 2.",
+    "tests_only_strengthening_proof": "A brand-new test kills at least one mutant that survives the BASE suite. A changed existing test kills a mutant its BASE version passes. Kills count only on assertion failure.",
     "full_suite_green": "Full suite OK under -W error on the merged tree (main + PR).",
-    "no_claims_without_evidence": "See evidence.json."
-  }
+    "no_claims_without_evidence": "See evidence.json.",
+    "no_hygiene_or_flake_only": "A tests-only diff that kills no mutant the base suite leaves alive is REWORK. Hygiene-only and flake-only diffs fail; fold them into a PR that changes product code, or close them.",
+    "symlink_targets_stay_in_root": "A diff that newly resolves a symlink and bind-mounts the target read-write is REWORK unless a test asserts the resolved realpath stays inside the intended root. A target bwrap already followed, with no new resolve, is a non-blocking finding and needs a follow-up id."
+  },
+  "done_rule": "GO is the merge bar. Done comes later: a live known-answer smoke on ai.sovworks.agent.test with call ids, after merge, for product, wiring, security and broker-core PRs. A smoke that ran and showed the feature absent or broken is a blocking finding on the next review. No call ids at review time is not, by itself, REWORK."
 }
