@@ -25,9 +25,9 @@ _MAX_AGENT_JSON = 4 * 1024 * 1024
 _AUTHOR_CALL_ID_RE = r"[A-Za-z0-9_.-]{4,128}"
 
 
-_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "missing_author_call_id", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "review_head_drift", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed"})
+_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "author_call_id_missing", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "review_head_drift", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed"})
 _SAFE_STEPS = frozenset({"validate_args", "load_tokens", "fetch_pr_snapshot", "check_allowed_files", "extract_author_call_id", "author_attestation", "run_review", "post_review_check", "unknown"})
-_ERROR_CODE_ALIASES = {"author_call_id_missing": "missing_author_call_id", "review_snapshot_failed": "pr_fetch_failed", "review_head_drift": "review_head_drift", "author_attestation_missing": "author_attestation_failed", "protected_path_requires_human": "forbidden_protected_path", "review_failed_or_identity_invalid": "review_failed", "invalid_dry_run": "invalid_arguments"}
+_ERROR_CODE_ALIASES = {"missing_author_call_id": "author_call_id_missing", "review_snapshot_failed": "pr_fetch_failed", "review_head_drift": "review_head_drift", "author_attestation_missing": "author_attestation_failed", "protected_path_requires_human": "forbidden_protected_path", "review_failed_or_identity_invalid": "review_failed", "invalid_dry_run": "invalid_arguments"}
 
 
 def _safe_error_code(value, default="review_job_failed"):
@@ -57,7 +57,7 @@ def _resolve_error_code(exc, step=None):
     if "ReviewToken" in class_name:
         return "review_token_failed"
     effective_step = _safe_step(exc, step if isinstance(step, str) else "unknown")
-    return {"validate_args": "invalid_arguments", "load_tokens": "read_token_failed", "fetch_pr_snapshot": "pr_fetch_failed", "check_allowed_files": "forbidden_protected_path", "extract_author_call_id": "missing_author_call_id", "author_attestation": "author_attestation_failed", "run_review": "review_failed", "post_review_check": "review_check_post_failed"}.get(effective_step, "review_job_failed")
+    return {"validate_args": "invalid_arguments", "load_tokens": "read_token_failed", "fetch_pr_snapshot": "pr_fetch_failed", "check_allowed_files": "forbidden_protected_path", "extract_author_call_id": "author_call_id_missing", "author_attestation": "author_attestation_failed", "run_review": "review_failed", "post_review_check": "review_check_post_failed"}.get(effective_step, "review_job_failed")
 
 
 def _capture_call(fn):
@@ -336,9 +336,9 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
             try:
                 fetched_message = fetch_head_commit_message(owner, repo, head_sha, github_token=read_token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s if isinstance(timeout_s, (int, float)) and timeout_s <= 30 else 30.0)
             except ReviewJobError as exc:
-                raise ReviewJobError(_safe_error_code(exc, default="missing_author_call_id"), step="extract_author_call_id") from None
+                raise ReviewJobError(_safe_error_code(exc, default="author_call_id_missing"), step="extract_author_call_id") from None
             except Exception:
-                raise ReviewJobError("missing_author_call_id", step="extract_author_call_id") from None
+                raise ReviewJobError("author_call_id_missing", step="extract_author_call_id") from None
             try:
                 commit_call_id = extract_author_call_id(fetched_message)
             except ReviewJobError as exc:
@@ -364,7 +364,7 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
         if review_fn is None:
             if not author_call_id:
-                raise ReviewJobError("missing_author_call_id", step="extract_author_call_id")
+                raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")
             elif author_attestation_fn is not None:
                 author_family = _attest(lambda: author_attestation_fn(author_call_id))
             else:

@@ -131,7 +131,7 @@ class ReviewSafetyErrorDiagnosticsTests(unittest.TestCase):
     def test_review_missing_author_call_id(self):
         self.snapshot["body"] = "No call trailer"
         self.patch("sov_qa.review_job.fetch_pr_snapshot", return_value=self.snapshot)
-        self.assert_diagnostic(self.review_cli(), "missing_author_call_id", "extract_author_call_id")
+        self.assert_diagnostic(self.review_cli(), "author_call_id_missing", "extract_author_call_id")
 
     def test_review_forbidden_repo(self):
         fetch = self.patch("sov_qa.review_job.fetch_pr_snapshot")
