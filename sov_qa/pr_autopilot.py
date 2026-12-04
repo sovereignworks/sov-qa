@@ -819,12 +819,17 @@ def run_pr_autopilot(
             "run_head_sha": head_sha,
             "conclusion": "success",
             "gate_stage": str(ci.get("gate_stage") or "ci"),
+            "tested_main_sha": ci.get("tested_main_sha") or base_sha,
+            "integration_result_ref": ci.get("integration_result_ref") or ci_run_url,
         },
         "diff_excerpt": diff_excerpt,
         "title": snap["title"],
         "body": snap["body"],
         "input": rm_input,
     }
+    for _evidence_key in ("red_on_base", "full_suite", "mutation"):
+        if _evidence_key in ci:
+            rm_ctx[_evidence_key] = ci[_evidence_key]
     try:
         rm_res = review_with_skill(
             rm_ctx,

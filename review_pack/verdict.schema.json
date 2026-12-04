@@ -81,7 +81,7 @@
         },
         "call_id": {
           "type": "string",
-          "pattern": "^[0-9a-f]{32}$|^rm-session$"
+          "pattern": "^[0-9a-f]{32}$"
         },
         "author_family": {
           "type": "string"

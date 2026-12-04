@@ -487,7 +487,7 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
                 errors.append("reviewer.family: required non-blank string")
             if not _text(author):
                 errors.append("reviewer.author_family: expected string")
-            if not _text(reviewer.get("call_id"), r"(?:[0-9a-f]{32}|rm-session)"):
+            if not _text(reviewer.get("call_id"), r"(?:[0-9a-f]{32})"):
                 errors.append("reviewer.call_id: invalid")
             if "model" in reviewer and not _text(reviewer["model"]):
                 errors.append("reviewer.model: invalid")
@@ -542,7 +542,7 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
         ci = evidence.get("ci")
         if "ci" in evidence:
             errors.extend(_object(
-                ci, {"run_url", "run_head_sha", "conclusion", "gate_stage"},
+                ci, {"run_url", "run_head_sha", "conclusion", "gate_stage", "tested_main_sha", "integration_result_ref"},
                 {"run_url", "run_head_sha", "conclusion", "gate_stage"}, "evidence.ci",
             ))
             if type(ci) is dict:
@@ -566,6 +566,12 @@ def validate_verdict(verdict: dict, pack: dict) -> list[str]:
                     errors.append("evidence.ci.conclusion: invalid")
                 if not _text(ci.get("gate_stage")) or not ci["gate_stage"].strip():
                     errors.append("evidence.ci.gate_stage: blank or invalid")
+                if "tested_main_sha" in ci and not _text(ci.get("tested_main_sha"), r"[0-9a-f]{40}"):
+                    errors.append("evidence.ci.tested_main_sha: invalid")
+                if "integration_result_ref" in ci and not (
+                    _text(ci.get("integration_result_ref")) and ci["integration_result_ref"].strip()
+                ):
+                    errors.append("evidence.ci.integration_result_ref: invalid")
                 if "head_sha" in verdict and ci.get("run_head_sha") != verdict["head_sha"]:
                     errors.append("evidence.ci.run_head_sha: head mismatch")
 
