@@ -1238,6 +1238,35 @@ def sync_merged_story(story_id, merge_sha=None, *, agile_client=None, deploy_rep
         delivery = agile_client.record_delivery(story_id, merge_sha)
     return {"ok": True, "action": "synced_merged_story", "story_id": story_id, "merge_sha": merge_sha, "deploy_report_id": deploy_report_id, "delivery": delivery}
 
+def _merge_main_if_behind(ws, *, base_ref="origin/main", runner=None, timeout_s=120.0):
+    git = ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(ws)]
+    try:
+        behind_raw = _run_cmd(
+            [*git, "rev-list", "--count", "HEAD.." + base_ref],
+            runner=runner, timeout_s=timeout_s, step="prepare_workspace",
+        )
+    except AuthorJobError:
+        return False
+    count = behind_raw.strip()
+    behind = int(count) if count.isascii() and count.isdigit() else 0
+    if behind <= 0:
+        return False
+    try:
+        _run_cmd(
+            [*git, "-c", "user.name=sovworks-author",
+             "-c", "user.email=sovworks-author@sovereignworks.local",
+             "merge", "--no-edit", base_ref],
+            runner=runner, timeout_s=timeout_s, step="prepare_workspace",
+        )
+    except AuthorJobError:
+        try:
+            _run_cmd([*git, "merge", "--abort"], runner=runner, timeout_s=30.0, step="prepare_workspace")
+        except AuthorJobError:
+            pass
+        raise AuthorJobError("rework_merge_conflict", step="prepare_workspace") from None
+    return True
+
+
 def run_rework_cycle(owner=_DEFAULT_OWNER, repo=None, pr=None, *, pr_data=None, github_token=None, read_token=None, agile_client=None, agent_url=None, sov_agent_token=None, agent_opener=None, opener=None, github_opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=None, workspace_root=None, ledger_path=None, max_rework_rounds=MAX_REWORK_ROUNDS, author_call_fn=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, runner=None, dry_run=False, check_runs=None, story_id=None, author_family=None, blocking_findings=None, previous_check_summary=None, rework_rounds=None, head_sha=None, branch=None, deadline_s=600.0):
     if type(max_rework_rounds) is not int or not 0 <= max_rework_rounds <= MAX_REWORK_ROUNDS:
         raise AuthorJobError("invalid_arguments", step="rework")
@@ -1290,9 +1319,17 @@ def run_rework_cycle(owner=_DEFAULT_OWNER, repo=None, pr=None, *, pr_data=None, 
     ws = prepare_workspace(mirror_root, repo_name, str(sid), workspace_root=workspace_root, branch=head_ref, rework=True, runner=runner)
     commit_msg = _run_cmd(["git", "-C", str(ws), "log", "-1", "--format=%B"], runner=runner, step="rework")
     commit_call = extract_author_call_id(commit_msg)
+    if commit_call is None:
+        commit_msg = _run_cmd(
+            ["git", "-C", str(ws), "log", "--first-parent", "--grep=Sov-Author-Call-Id:",
+             "-n", "1", "--format=%B"],
+            runner=runner, step="rework",
+        )
+        commit_call = extract_author_call_id(commit_msg)
     if not commit_call:
         raise AuthorJobError("author_attestation_failed", step="rework")
     orig_call = commit_call
+    _merge_main_if_behind(ws, runner=runner)
     fam = author_family
     if fam is None and orig_call and agent_url and sov_agent_token:
         fam = resolve_author_family_from_broker(orig_call, agent_url=agent_url, sov_agent_token=sov_agent_token, opener=agent_opener)

@@ -27,8 +27,8 @@ _MAX_AGENT_JSON = 4 * 1024 * 1024
 _AUTHOR_CALL_ID_RE = r"[A-Za-z0-9_.-]{4,128}"
 
 
-_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "author_call_id_missing", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "review_head_drift", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed"})
-_SAFE_STEPS = frozenset({"validate_args", "load_tokens", "fetch_pr_snapshot", "check_allowed_files", "extract_author_call_id", "author_attestation", "run_review", "post_review_check", "unknown"})
+_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "author_call_id_missing", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "review_head_drift", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed", "ci_not_green", "ci_pending"})
+_SAFE_STEPS = frozenset({"validate_args", "load_tokens", "fetch_pr_snapshot", "check_allowed_files", "extract_author_call_id", "author_attestation", "run_review", "post_review_check", "ci_check", "unknown"})
 _ERROR_CODE_ALIASES = {"missing_author_call_id": "author_call_id_missing", "review_snapshot_failed": "pr_fetch_failed", "review_head_drift": "review_head_drift", "author_attestation_missing": "author_attestation_failed", "protected_path_requires_human": "forbidden_protected_path", "review_failed_or_identity_invalid": "review_failed", "invalid_dry_run": "invalid_arguments"}
 
 
@@ -169,6 +169,207 @@ def fetch_head_commit_timestamp(owner, repo, head_sha, *, github_token, opener=N
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
+
+
+def _extract_failing_tests_and_excerpts(
+    text: str, *, max_excerpt_chars: int = 800, max_tests: int = 12,
+) -> list[tuple[str, str]]:
+    if max_tests <= 0:
+        return []
+    max_excerpt_chars = max(0, max_excerpt_chars)
+    # GitHub Actions prefixes job log lines with timestamps.
+    text = re.sub(r"(?m)^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z[ \t]", "", text)
+    lines = text.splitlines()
+    boundary = re.compile(r"(?:={10,}\s*$|-{10,}\s*$|Ran \d+ tests?\b)")
+    results = []
+    seen = set()
+    unittest_matched = False
+    for index, line in enumerate(lines):
+        match = re.match(r"^(?:FAIL|ERROR):\s+(.+?)\s*$", line)
+        if match:
+            unittest_matched = True
+            test_id = match.group(1)
+            if test_id in seen:
+                continue
+            remaining = max_excerpt_chars
+            excerpt_lines = []
+            for following in range(index + 1, len(lines)):
+                excerpt_line = lines[following]
+                if following == index + 1 and re.match(r"^-{10,}\s*$", excerpt_line):
+                    continue
+                if remaining <= 0 or boundary.match(excerpt_line):
+                    break
+                excerpt_lines.append(excerpt_line[:remaining])
+                remaining -= len(excerpt_line) + 1
+            excerpt = "\n".join(excerpt_lines).strip()
+        else:
+            match = re.match(r"^FAILED\s+(\S+)", line)
+            if not match:
+                continue
+            test_id = match.group(1)
+            if test_id in seen:
+                continue
+            excerpt = line[:max_excerpt_chars].rstrip()
+        seen.add(test_id)
+        results.append((test_id, excerpt))
+        if len(results) == max_tests:
+            return results
+
+    if not unittest_matched:
+        fields = {}
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r'"(stage|errored_on_base|passed_on_base|reason)"\s*:\s*', text):
+            key = match.group(1)
+            if key in fields:
+                continue
+            try:
+                value, end = decoder.raw_decode(text, match.end())
+            except (ValueError, RecursionError):
+                continue
+            literal = text[match.end():end]
+            fields[key] = f'"{key}": {literal}'
+        if fields and "red_green_gate" not in seen:
+            excerpt = "\n".join(fields.values())[:max_excerpt_chars].rstrip()
+            results.append(("red_green_gate", excerpt))
+    return results
+
+
+def _fetch_ci_check_diagnostics(
+    owner, repo, check_id, *, read_token, opener=None,
+    api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0,
+    max_log_bytes=262_144,
+) -> list[str]:
+    if type(check_id) is not int or check_id <= 0:
+        return []
+    try:
+        _target(owner, repo)
+        token = _token(read_token)
+        base = _base(api_base, allowed_hosts)
+    except Exception:
+        return []
+
+    chunks = []
+    repo_url = f"{base}/repos/{owner}/{repo}"
+    try:
+        _, _, annotations = _request(
+            "GET", f"{repo_url}/check-runs/{check_id}/annotations?per_page=50",
+            token, opener=opener, timeout_s=timeout_s, accepted=(200,),
+        )
+        if isinstance(annotations, list):
+            for annotation in annotations:
+                if not isinstance(annotation, dict):
+                    continue
+                path = _text(annotation.get("path"))
+                line = annotation.get("start_line")
+                location = f"{path}:{line}" if path and type(line) is int else path
+                diagnostic = " ".join(filter(None, (
+                    location, _text(annotation.get("title")), _text(annotation.get("message")),
+                )))
+                if diagnostic:
+                    chunks.append(diagnostic)
+    except Exception:
+        pass
+
+    response = None
+    try:
+        if type(max_log_bytes) is int and max_log_bytes > 0:
+            request = urllib.request.Request(
+                f"{repo_url}/actions/jobs/{check_id}/logs",
+                headers={"Authorization": "token " + token, "Accept": "text/plain"},
+                method="GET",
+            )
+            # Injected openers follow the same no-redirect contract as _request.
+            transport = opener if opener is not None else urllib.request.build_opener(_NoRedirect())
+            try:
+                response = transport.open(request, timeout=timeout_s)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            if response.getcode() == 200:
+                log = response.read(max_log_bytes).decode("utf-8", errors="replace").strip()
+                if log:
+                    chunks.append(log)
+    except Exception:
+        pass
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+    return _scrub(chunks, token)
+
+
+def _build_ci_rework_summary(
+    owner, repo, ci, *, read_token, opener=None, api_base="https://api.github.com",
+    allowed_hosts=None, timeout_s=30.0, max_total_chars=6000, head_sha=None,
+) -> str:
+    raw_checks = ci.get("failing_checks")
+    checks = [check for check in raw_checks if isinstance(check, dict)] if isinstance(raw_checks, list) else []
+    if not checks and head_sha:
+        try:
+            base = _base(api_base, allowed_hosts)
+            url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100"
+            _, _, response = _request(
+                "GET", url, read_token, opener=opener, timeout_s=timeout_s, accepted=(200,),
+            )
+            check_runs = response.get("check_runs") if isinstance(response, dict) else None
+            if isinstance(check_runs, list):
+                checks = [
+                    {
+                        "id": cr.get("id"),
+                        "name": cr.get("name"),
+                        "conclusion": cr.get("conclusion"),
+                        "url": cr.get("html_url") or cr.get("details_url") or cr.get("url") or "",
+                        "output": cr.get("output") if isinstance(cr.get("output"), dict) else {},
+                    }
+                    for cr in check_runs
+                    if isinstance(cr, dict)
+                    and cr.get("head_sha") == head_sha
+                    and cr.get("name") != REVIEW_CHECK_NAME
+                    and not (isinstance(cr.get("app"), dict) and cr["app"].get("id") == 6029924)
+                    and cr.get("status") == "completed"
+                    and cr.get("conclusion") not in {"success", "neutral", "skipped"}
+                ]
+        except Exception:
+            checks = []
+    if not checks:
+        checks = [{
+            "name": "CI",
+            "conclusion": ci.get("conclusion"),
+            "url": ci.get("run_url"),
+            "output": {"summary": ci.get("error")},
+        }]
+
+    sections = ["ci_not_green: CI failed on current head; rework required (no reviewer model call)."]
+    for check in checks:
+        name = _text(check.get("name")) or "CI"
+        conclusion = _text(check.get("conclusion")) or "unknown"
+        url = _text(check.get("url"))
+        lines = [f"Failing check: {name} ({conclusion}) {url}".rstrip()]
+        output = check.get("output")
+        chunks = []
+        if isinstance(output, dict):
+            chunks.extend(filter(None, (_text(output.get(key)) for key in ("title", "summary", "text"))))
+        check_id = check.get("id")
+        if type(check_id) is int and check_id > 0:
+            chunks.extend(_fetch_ci_check_diagnostics(
+                owner, repo, check_id, read_token=read_token, opener=opener,
+                api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s,
+            ))
+        diagnostics = _scrub("\n".join(chunks), read_token)
+        tests = _extract_failing_tests_and_excerpts(diagnostics)
+        if tests:
+            lines.append("Failing tests:")
+            lines.extend(f"- {test_id}" for test_id, _ in tests)
+            lines.extend(f"--- {test_id} ---\n{excerpt}" for test_id, excerpt in tests if excerpt)
+        elif diagnostics:
+            lines.append(diagnostics[-800:].strip())
+        else:
+            lines.append("(no check-run output or job log available)")
+        sections.append("\n".join(lines))
+
+    summary = _scrub("\n\n".join(sections), read_token)
+    return summary[:max(0, max_total_chars)].rstrip()
 
 
 def _validate_agent_url(agent_url):
@@ -724,7 +925,60 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
 
         step = "run_review"
         try:
-            author_family, reviewer_family, reviewer_call_id, verdict, summary, approved = parse_review(request_review())
+            raw_review = request_review()
+            if (isinstance(raw_review, dict) and raw_review.get("action") == "blocked"
+                    and raw_review.get("reason") == "ci_not_green"):
+                ci = raw_review.get("ci")
+                if not isinstance(ci, dict):
+                    ci = {}
+                is_failed = (
+                    ci.get("failed") is True
+                    or bool(ci.get("failing_checks"))
+                    or ci.get("conclusion") not in (None, "", "success", "neutral", "skipped")
+                    or ci.get("error") == "invalid_ci_evidence"
+                )
+                is_pending = not is_failed and (
+                    ci.get("pending") is True or ci.get("error") == "ci_run_missing"
+                )
+                if is_pending:
+                    pending_result = {
+                        "ok": True,
+                        "dry_run": dry_run,
+                        "action": "wait",
+                        "reason": "ci_pending",
+                        "owner": owner,
+                        "repo": repo,
+                        "pr": pr,
+                        "head_sha": head_sha,
+                        "verdict": "PENDING",
+                        "summary": "ci_pending: waiting for CI checks to complete",
+                        "reviewer_family": "ci",
+                        "reviewer_call_id": "ci_pending",
+                        "tier": "two-family" if two_family else "one-review",
+                        "check_runs": [],
+                        "check_run": None,
+                    }
+                    if dry_run:
+                        pending_result.update(would_post_check_run=None, would_post_check_runs=[])
+                    return _scrub(pending_result, *secrets)
+
+                reviewer_family = "ci"
+                reviewer_call_id = "ci_not_green"
+                approved = False
+                failure_code = "ci_not_green"
+                failure_step = "ci_check"
+                if is_failed:
+                    verdict = "REWORK"
+                    summary = _build_ci_rework_summary(
+                        owner, repo, ci, read_token=read_token, opener=opener,
+                        api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s,
+                        head_sha=head_sha,
+                    )
+                else:
+                    verdict = "ERROR"
+                    summary = "ci_not_green: " + str(ci.get("error") or "ci_evidence_unavailable")
+            else:
+                author_family, reviewer_family, reviewer_call_id, verdict, summary, approved = parse_review(raw_review)
         except Exception as exc:
             failure_code = _resolve_error_code(exc, _safe_step(exc, step))
             failure_step = _safe_step(exc, step)
