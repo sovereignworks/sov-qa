@@ -453,12 +453,21 @@ def fetch_ci_evidence(owner: str, repo: str, head_sha: str, *, github_token: str
     successes = [run for run in matching if run.get("conclusion") == "success"]
     if not successes:
         raise OrchestratorError("ci_run_missing")
+    from sov_qa.ci_evidence import CiEvidenceError, extract_ci_evidence_from_check_runs
+    try:
+        verified_evidence = extract_ci_evidence_from_check_runs(successes, head_sha=head_sha)
+    except CiEvidenceError as exc:
+        raise OrchestratorError("invalid_ci_evidence") from exc
     matched = successes[0]
     for run in successes:
         if "/actions/runs/" in _run_url(run):
             matched = run
             break
-    return {"run_url": _run_url(matched), "run_head_sha": head_sha, "conclusion": "success", "gate_stage": "ci"}
+    result = {"run_url": _run_url(matched), "run_head_sha": head_sha, "conclusion": "success", "gate_stage": "ci"}
+    for _evidence_key in ("tested_main_sha", "integration_result_ref", "red_on_base", "full_suite", "mutation"):
+        if _evidence_key in verified_evidence:
+            result[_evidence_key] = verified_evidence[_evidence_key]
+    return result
 
 
 def merge_pr_head_guarded(owner: str, repo: str, pr: int, head_sha: str, *, commit_title: str, commit_message: str, github_token: str, dry_run: bool = False, opener=None, api_base: str = "https://api.github.com", allowed_hosts=None) -> dict:

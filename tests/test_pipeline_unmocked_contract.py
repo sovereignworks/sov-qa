@@ -149,6 +149,8 @@ def _agent_payload(verdict):
                 "run_head_sha": HEAD_SHA,
                 "conclusion": "success",
                 "gate_stage": "ci",
+                "tested_main_sha": BASE_SHA,
+                "integration_result_ref": CI_URL,
             }
         },
         "findings": findings,
