@@ -19,7 +19,7 @@ from .pr_picker import REVIEW_CHECK_NAME, _positive_id, _target
 from .read_token import DEFAULT_MIRROR_ROOT, _base, _request, _scrub, _token, pinned_pack_dirs, scoped_read_token, scoped_review_token
 from .run_job import assert_allowed_files, assert_allowed_target
 
-__all__ = ["ReviewJobError", "build_review_check_payload", "extract_author_call_id", "fetch_head_commit_message", "pinned_pack_dirs", "post_review_check_run", "resolve_author_family_from_broker", "run_review_job_for_pr", "main"]
+__all__ = ["ReviewJobError", "build_review_check_payload", "extract_author_call_id", "fetch_head_commit_message", "fetch_head_commit_timestamp", "fetch_pr_commit_message", "fetch_pr_head_commit", "pinned_pack_dirs", "post_review_check_run", "resolve_author_family_from_broker", "run_review_job", "run_review_job_for_pr", "main"]
 
 _MAX_AGENT_JSON = 4 * 1024 * 1024
 _AUTHOR_CALL_ID_RE = r"[A-Za-z0-9_.-]{4,128}"
@@ -124,6 +124,46 @@ def fetch_head_commit_message(owner, repo, head_sha, *, github_token, opener=Non
     return message if isinstance(message, str) else ""
 
 
+def _parse_commit_timestamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        from datetime import datetime, timezone as _tz
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_tz.utc)
+        result = parsed.timestamp()
+        return result if math.isfinite(result) else None
+    except Exception:
+        return None
+
+
+def fetch_pr_head_commit(owner, repo, head_sha, *, github_token, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> dict:
+    _target(owner, repo)
+    validate_sha40(head_sha)
+    _token(github_token)
+    base = _base(api_base, allowed_hosts)
+    _, _, data = _request("GET", f"{base}/repos/{owner}/{repo}/commits/{head_sha}", github_token, opener=opener, timeout_s=timeout_s)
+    if not isinstance(data, dict):
+        raise ValueError("invalid_commit_response")
+    commit = data.get("commit") if isinstance(data.get("commit"), dict) else {}
+    message = commit.get("message") if isinstance(commit.get("message"), str) else ""
+    timestamp = None
+    committer = commit.get("committer")
+    if isinstance(committer, dict):
+        timestamp = _parse_commit_timestamp(committer.get("date"))
+    return {"sha": head_sha, "message": message, "timestamp": timestamp, "commit_ts": timestamp, "head_commit_ts": timestamp}
+
+
+def fetch_pr_commit_message(owner, repo, head_sha, *, github_token, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> str:
+    return fetch_pr_head_commit(owner, repo, head_sha, github_token=github_token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s)["message"]
+
+
+def fetch_head_commit_timestamp(owner, repo, head_sha, *, github_token, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0):
+    return fetch_pr_head_commit(owner, repo, head_sha, github_token=github_token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s)["timestamp"]
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
@@ -217,7 +257,63 @@ def _broker_get(url, token, *, opener=None, timeout_s=30.0):
                     raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
 
 
-def resolve_author_family_from_broker(call_id: str, *, agent_url: str, sov_agent_token: str, opener=None, timeout_s: float = 30.0) -> str:
+def _binding_repo_match(expected, actual):
+    if not isinstance(expected, str) or not isinstance(actual, str) or not expected.strip() or not actual.strip() or expected.strip() != expected or actual.strip() != actual:
+        return False
+    ep, ap = expected.split("/"), actual.split("/")
+    if len(ep) not in (1, 2) or len(ap) not in (1, 2):
+        return False
+    if any(part in {".", ".."} or re.fullmatch(r"[A-Za-z0-9_.-]+", part) is None for part in ep + ap):
+        return False
+    if expected == actual:
+        return True
+    if len(ep) == 1 or len(ap) == 1:
+        return ep[-1] == ap[-1]
+    return False
+
+
+def _validate_author_binding(data, *, expected_caller=None, expected_repo=None, expected_branch=None, head_commit_ts=None, clock_skew_s=0.0, require_binding=False):
+    def fail():
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+    if not isinstance(require_binding, bool):
+        fail()
+    if head_commit_ts is not None and (isinstance(head_commit_ts, bool) or not isinstance(head_commit_ts, (int, float)) or not math.isfinite(float(head_commit_ts))):
+        fail()
+    if isinstance(clock_skew_s, bool) or not isinstance(clock_skew_s, (int, float)) or not math.isfinite(float(clock_skew_s)):
+        fail()
+    if require_binding:
+        if expected_caller != "sovworks-run" or expected_repo is None or expected_branch is None or head_commit_ts is None or clock_skew_s != 0:
+            fail()
+        caller = data.get("caller")
+        trepo = data.get("target_repo")
+        tbranch = data.get("target_branch")
+        finished = data.get("finished_at")
+        if not isinstance(caller, str) or not caller.strip():
+            fail()
+        if not isinstance(trepo, str) or not trepo.strip() or not _binding_repo_match(trepo, trepo):
+            fail()
+        if not isinstance(tbranch, str) or not tbranch.strip():
+            fail()
+        if isinstance(finished, bool) or not isinstance(finished, (int, float)) or not math.isfinite(float(finished)):
+            fail()
+    if expected_caller is not None and (require_binding or "caller" in data):
+        if not isinstance(expected_caller, str) or not expected_caller or data.get("caller") != expected_caller:
+            fail()
+    if expected_repo is not None and (require_binding or data.get("target_repo") is not None):
+        if not _binding_repo_match(expected_repo, data.get("target_repo")):
+            fail()
+    if expected_branch is not None and (require_binding or data.get("target_branch") is not None):
+        if not isinstance(expected_branch, str) or not expected_branch or data.get("target_branch") != expected_branch:
+            fail()
+    if head_commit_ts is not None and (require_binding or data.get("finished_at") is not None):
+        finished = data.get("finished_at")
+        if isinstance(finished, bool) or not isinstance(finished, (int, float)) or not math.isfinite(float(finished)):
+            fail()
+        if float(finished) > float(head_commit_ts) + float(clock_skew_s):
+            fail()
+
+
+def resolve_author_family_from_broker(call_id: str, *, agent_url: str, sov_agent_token: str, opener=None, timeout_s: float = 30.0, expected_caller: str | None = None, expected_repo: str | None = None, expected_branch: str | None = None, head_commit_ts: float | None = None, clock_skew_s: float = 0.0, require_binding: bool = False) -> str:
     try:
         if not isinstance(call_id, str) or re.fullmatch(_AUTHOR_CALL_ID_RE, call_id) is None:
             raise ValueError
@@ -234,12 +330,13 @@ def resolve_author_family_from_broker(call_id: str, *, agent_url: str, sov_agent
     if status == 404:
         status, data = _broker_get(f"{base}/v1/calls/{quoted}", sov_agent_token, opener=opener, timeout_s=float(timeout_s))
     if status != 200 or not isinstance(data, dict):
-        raise ReviewJobError("author_attestation_failed")
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
     if data.get("state") != "done":
-        raise ReviewJobError("author_attestation_failed")
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+    _validate_author_binding(data, expected_caller=expected_caller, expected_repo=expected_repo, expected_branch=expected_branch, head_commit_ts=head_commit_ts, clock_skew_s=clock_skew_s, require_binding=require_binding)
     family = data.get("family")
     if not isinstance(family, str) or not family.strip():
-        raise ReviewJobError("author_attestation_failed")
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
     return family.strip()
 
 
@@ -276,7 +373,41 @@ def post_review_check_run(owner: str, repo: str, head_sha: str, *, verdict: str,
         raise ReviewJobError("review_check_post_failed", step="post_review_check") from None
 
 
-def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, review_app_token: str, sov_agent_token: str, review_fn=None, expected_head_sha: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=DEFAULT_MIRROR_ROOT, timeout_s=600.0, dry_run: bool = False, agent_url: str | None = None, agent_opener=None, author_attestation_fn=None) -> dict:
+def _snapshot_head_ref(snapshot):
+    if not isinstance(snapshot, dict):
+        return None
+    for key in ("head_ref", "head_branch", "pr_head_ref", "target_branch", "branch"):
+        value = snapshot.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    head = snapshot.get("head")
+    if isinstance(head, dict):
+        for key in ("ref", "branch", "name"):
+            value = head.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _snapshot_commit_ts(snapshot):
+    if not isinstance(snapshot, dict):
+        return None
+    for key in ("head_commit_ts", "commit_ts", "head_commit_timestamp", "commit_timestamp", "committed_at"):
+        value = snapshot.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+            return float(value)
+        parsed = _parse_commit_timestamp(value)
+        if parsed is not None:
+            return parsed
+    commit = snapshot.get("commit")
+    if isinstance(commit, dict):
+        committer = commit.get("committer")
+        if isinstance(committer, dict):
+            return _parse_commit_timestamp(committer.get("date"))
+    return None
+
+
+def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, review_app_token: str, sov_agent_token: str, review_fn=None, expected_head_sha: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=DEFAULT_MIRROR_ROOT, timeout_s=600.0, dry_run: bool = False, agent_url: str | None = None, agent_opener=None, author_attestation_fn=None, require_author_binding: bool = False) -> dict:
     # Finding #16: broker call-to-PR binding is bounded by Gen 5 broker DB schema per Helm 2026-12-03T21:24Z decision; a present author_call_id is always validated via author_attestation_fn or broker, absence is only tolerated for legacy review_fn unit tests.
     step = "validate_args"
     try:
@@ -284,6 +415,8 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
     except Exception as exc:
         raise ReviewJobError(_resolve_error_code(exc, step), step=_safe_step(exc, step)) from None
     if not isinstance(dry_run, bool):
+        raise ReviewJobError("invalid_arguments", step=step)
+    if not isinstance(require_author_binding, bool):
         raise ReviewJobError("invalid_arguments", step=step)
     try:
         _target(owner, repo)
@@ -362,19 +495,40 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
             except Exception:
                 raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+        pr_head_ref = _snapshot_head_ref(snapshot)
+        head_commit_ts = _snapshot_commit_ts(snapshot)
+        if require_author_binding:
+            if author_call_id is None or pr_head_ref is None:
+                raise ReviewJobError("author_attestation_failed", step="author_attestation")
+            if head_commit_ts is None:
+                try:
+                    head_commit_ts = fetch_pr_head_commit(owner, repo, head_sha, github_token=read_token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s if isinstance(timeout_s, (int, float)) and timeout_s <= 30 else 30.0).get("timestamp")
+                except Exception:
+                    raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+            if head_commit_ts is None:
+                raise ReviewJobError("author_attestation_failed", step="author_attestation")
+        def _call_custom(fn):
+            try:
+                return fn(author_call_id, expected_caller="sovworks-run", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
+            except TypeError:
+                if require_author_binding:
+                    raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+                return fn(author_call_id)
+        def _call_broker():
+            return resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener, expected_caller="sovworks-run", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
         if review_fn is None:
             if not author_call_id:
                 raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")
             elif author_attestation_fn is not None:
-                author_family = _attest(lambda: author_attestation_fn(author_call_id))
+                author_family = _attest(lambda: _call_custom(author_attestation_fn))
             else:
-                author_family = _attest(lambda: resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener))
+                author_family = _attest(_call_broker)
         else:
             if author_call_id is not None:
                 if author_attestation_fn is not None:
-                    author_family = _attest(lambda: author_attestation_fn(author_call_id))
+                    author_family = _attest(lambda: _call_custom(author_attestation_fn))
                 elif resolved_agent_url:
-                    author_family = _attest(lambda: resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener))
+                    author_family = _attest(_call_broker)
                 else:
                     raise ReviewJobError("author_attestation_failed", step="author_attestation")
             else:
@@ -462,6 +616,7 @@ def main(argv=None):
     parser.add_argument("--mirror-root", default=DEFAULT_MIRROR_ROOT)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--agent-url", default=None)
+    parser.add_argument("--require-author-binding", action="store_true")
     args = parser.parse_args(argv)
     step = "validate_args"
     try:
@@ -484,11 +639,12 @@ def main(argv=None):
             use_review_for_reads = False
         step = "load_tokens"
         agent_token = _token(args.sov_agent_token_file.read_text(encoding="ascii").strip())
+        require_author_binding = bool(getattr(args, "require_author_binding", False) or os.environ.get("SOVWORKS_REQUIRE_AUTHOR_BINDING", "").strip() == "1")
         def _run(review_token):
             if use_review_for_reads:
-                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=review_token, review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base, mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url)
+                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=review_token, review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base, mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url, require_author_binding=require_author_binding)
             with scoped_read_token(cmd=read_cmd, api_base=args.api_base) as token:
-                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=token, review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base, mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url)
+                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=token, review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base, mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url, require_author_binding=require_author_binding)
         if args.review_app_token_file is None:
             with scoped_review_token(cmd=review_cmd, api_base=args.api_base) as review_token:
                 result = _run(review_token)

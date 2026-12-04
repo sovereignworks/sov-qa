@@ -18,6 +18,7 @@ from .auto_merge_orchestrator import build_github_opener
 
 DEFAULT_READ_TOKEN_CMD = ("sudo", "-n", "-u", "sovworks-merge", "/usr/local/sbin/sovworks-read-token")
 DEFAULT_REVIEW_TOKEN_CMD = ("/usr/local/sbin/sovworks-review-token",)
+DEFAULT_AUTHOR_TOKEN_CMD = ("/usr/local/sbin/sovworks-author-token",)
 DEFAULT_MIRROR_ROOT = "/var/lib/sovworks/mirrors/sovereignworks"
 ALLOWED_API_HOSTS = frozenset({"api.github.com"})
 _MAX_JSON = 4 * 1024 * 1024
@@ -148,6 +149,41 @@ def mint_review_token(*, cmd=None, timeout_s=15.0) -> str:
         raise ReadTokenError("review_token_mint_failed") from None
 
 
+def mint_author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=15.0, runner=None) -> str:
+    try:
+        if not isinstance(repo, str) or not repo.strip() or any(ch.isspace() or ord(ch) < 33 or ord(ch) == 127 for ch in repo):
+            raise ValueError
+        repo_name = repo.strip()
+        if any(part in {"", ".", ".."} or re.fullmatch(r"[A-Za-z0-9_.-]+", part) is None for part in repo_name.split("/")) or len(repo_name.split("/")) > 2:
+            raise ValueError
+        command = DEFAULT_AUTHOR_TOKEN_CMD if helper_cmd is None else helper_cmd
+        if not isinstance(command, (list, tuple)) or not command:
+            raise ValueError
+        if any(not isinstance(part, str) or not part or "\x00" in part for part in command):
+            raise ValueError
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+            raise ValueError
+        full_cmd = list(command) + [repo_name]
+        effective_runner = runner if runner is not None else subprocess.run
+        result = effective_runner(full_cmd, capture_output=True, text=True, timeout=timeout_s, check=False, shell=False)
+        if isinstance(result, str):
+            output, returncode = result, 0
+        elif isinstance(result, (bytes, bytearray)):
+            output, returncode = bytes(result).decode("utf-8"), 0
+        else:
+            output = getattr(result, "stdout", "")
+            returncode = getattr(result, "returncode", 0)
+        if returncode != 0 or not isinstance(output, str):
+            raise ValueError
+        if output.endswith("\r\n"):
+            output = output[:-2]
+        elif output.endswith("\n"):
+            output = output[:-1]
+        return _token(output)
+    except Exception:
+        raise ReadTokenError("author_token_failed") from None
+
+
 def revoke_installation_token(token: str, *, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=15.0) -> bool:
     try:
         base = _base(api_base, allowed_hosts)
@@ -179,6 +215,32 @@ def scoped_read_token(*, cmd=None, opener=None, api_base="https://api.github.com
             if body_error is None:
                 raise ReadTokenError("read_token_revoke_failed") from None
             body_error.add_note("read_token_revoke_failed")
+
+
+@contextmanager
+def author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=15.0, runner=None, opener=None, api_base="https://api.github.com", allowed_hosts=None):
+    try:
+        _base(api_base, allowed_hosts)
+    except Exception:
+        raise ReadTokenError("author_token_failed") from None
+    token = mint_author_token(repo, helper_cmd=helper_cmd, timeout_s=timeout_s, runner=runner)
+    body_error = None
+    try:
+        yield token
+    except BaseException as exc:
+        body_error = exc
+        raise
+    finally:
+        try:
+            if revoke_installation_token(token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s) is not True:
+                raise ReadTokenError("author_token_failed")
+        except BaseException:
+            if body_error is None:
+                raise ReadTokenError("author_token_failed") from None
+            body_error.add_note("author_token_failed")
+
+
+scoped_author_token = author_token
 
 
 @contextmanager
