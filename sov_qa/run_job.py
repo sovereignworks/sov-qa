@@ -48,7 +48,14 @@ _DEFAULT_REPORT_DIR = "/var/lib/sovworks-test-deploy/reports"
 
 
 class RunJobError(RuntimeError):
-    """A fail-closed error containing only a fixed, nonsecret code."""
+    """A fixed error code with optional merge-attempt metadata."""
+
+    def __init__(self, code, *, merge_attempted=False, repo=None, pr=None, head_sha=None):
+        super().__init__(code)
+        self.merge_attempted = merge_attempted
+        self.repo = repo
+        self.pr = pr
+        self.head_sha = head_sha
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -631,6 +638,8 @@ def run_autonomous_pr_job(
     gh = github_token or ""
     key_pem = private_key_pem
     key_file = private_key_file
+    merge_attempted = False
+    merge_error = None
     try:
         _token(sov_agent_token)
         if github_token is None:
@@ -704,6 +713,7 @@ def run_autonomous_pr_job(
             pinned_target = (owner, repo, pr, head_sha)
 
             def merge_fn(*, owner, repo, pr, head_sha, dry_run):
+                nonlocal merge_attempted, merge_error
                 assert_allowed_target(repo)
                 assert_allowed_files(snap.get("files"))
                 if dry_run is not False or (owner, repo, pr, head_sha) != pinned_target:
@@ -712,13 +722,24 @@ def run_autonomous_pr_job(
                 cmd = (
                     ["sudo", "-n", "-u", "sovworks-merge"] if merge_use_sudo else []
                 ) + [merge_bin, repo, str(pr), head_sha]
-                completed = (merge_runner or subprocess.run)(
-                    cmd, capture_output=True, text=True,
-                    timeout=merge_timeout, check=False, shell=False,
-                )
-                if type(completed.returncode) is not int or completed.returncode != 0:
-                    raise RunJobError("merge_execution_failed")
-                merged_sha = _parse_merge_stdout(completed.stdout)
+                target = {"repo": repo, "pr": pr, "head_sha": head_sha}
+                try:
+                    try:
+                        merge_attempted = True
+                        completed = (merge_runner or subprocess.run)(
+                            cmd, capture_output=True, text=True,
+                            timeout=merge_timeout, check=False, shell=False,
+                        )
+                        returncode = completed.returncode
+                        stdout = completed.stdout if type(returncode) is int and returncode == 0 else None
+                    except subprocess.TimeoutExpired:
+                        raise RunJobError("merge_timeout", merge_attempted=True, **target) from None
+                    except Exception:
+                        raise RunJobError("merge_execution_failed", merge_attempted=True, **target) from None
+                    merged_sha = _require_merge_sha(returncode, stdout, target)
+                except RunJobError as exc:
+                    merge_error = exc
+                    raise
                 return {
                     "ok": True, "action": "merged",
                     "sha": merged_sha, "merged_sha": merged_sha,
@@ -747,6 +768,8 @@ def run_autonomous_pr_job(
                 smoke_options,
             )
         outcome = run_pr_autopilot(**arguments)
+        if merge_error is not None:
+            raise merge_error from None
         if not isinstance(outcome, dict):
             raise RunJobError("invalid_autopilot_result")
         if outcome.get("head_sha", head_sha) != head_sha:
@@ -763,6 +786,7 @@ def run_autonomous_pr_job(
             "ci_run_url": outcome.get("ci_run_url"),
             "action": outcome.get("action"),
             "dry_run": dry_run,
+            "merge_attempted": merge_attempted,
             "ok": outcome.get("ok") is True or (
                 outcome.get("done") is True and outcome.get("action") == "merged"
             ),
@@ -809,13 +833,30 @@ def run_autonomous_pr_job(
                 audit["done"] = deployed["done"]
         return _scrub(audit, gh, sov_agent_token, key_pem or "")
     except RunJobError as exc:
+        if merge_error is not None:
+            if exc is merge_error:
+                raise
+            raise merge_error from None
         # Do not propagate dependency-controlled exception text.
-        if str(exc) == "forbidden_protected_path":
-            raise RunJobError("forbidden_protected_path") from None
-        if str(exc) == "missing_merge_sha":
-            raise RunJobError("missing_merge_sha") from None
-        raise RunJobError("autonomous_pr_job_failed") from None
+        code = str(exc)
+        safe_codes = {"forbidden_protected_path", "missing_merge_sha"}
+        if merge_attempted:
+            safe_codes.update({"forbidden_repo", "invalid_autopilot_result", "autopilot_head_changed"})
+        raise RunJobError(
+            code if code in safe_codes else "autonomous_pr_job_failed",
+            merge_attempted=merge_attempted,
+            repo=repo if merge_attempted else None,
+            pr=pr if merge_attempted else None,
+            head_sha=head_sha if merge_attempted else None,
+        ) from None
     except Exception:
+        if merge_error is not None:
+            raise merge_error from None
+        if merge_attempted:
+            raise RunJobError(
+                "merge_execution_failed", merge_attempted=True,
+                repo=repo, pr=pr, head_sha=head_sha,
+            ) from None
         raise RunJobError("autonomous_pr_job_failed") from None
 
 
@@ -851,6 +892,15 @@ def _parse_merge_stdout(stdout: str) -> str:
         except Exception:
             return lines[-1].lower()
     raise RunJobError("invalid_merge_result")
+
+
+def _require_merge_sha(returncode, stdout, target) -> str:
+    if type(returncode) is not int or returncode != 0:
+        raise RunJobError("merge_execution_failed", merge_attempted=True, **target)
+    try:
+        return _parse_merge_stdout(stdout)
+    except Exception:
+        raise RunJobError("missing_merge_sha", merge_attempted=True, **target) from None
 
 
 def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: str, expected_head_sha: str | None = None, required_label: str | None = None, api_base: str = "https://api.github.com", allowed_hosts=None, opener=None, dry_run: bool = True, deploy_after_merge: bool = True, deploy_bin: str = _DEFAULT_DEPLOY, use_sudo: bool = True, timeout_s: float = 1600.0, runner=None, report_dir: str = _DEFAULT_REPORT_DIR, smoke_report: dict | None = None, smoke_options: dict | None = None, merge_bin: str = "/usr/local/sbin/sovworks-merge", merge_use_sudo: bool = True, merge_runner=None, instance: str = "ai.sovworks.agent.test", bundle_bytes: bytes | None = None) -> dict:
@@ -902,28 +952,41 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
         raise RunJobError("invalid_merge_options")
     cmd = (["sudo", "-n", "-u", "sovworks-merge"] if merge_use_sudo else []) + [merge_bin, repo, str(pr), head_sha]
     if dry_run is True:
-        return _scrub({"ok": True, "done": False, "dry_run": True, "action": "dry_run", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": None, "ci_run_url": ci["run_url"], "would_merge_cmd": cmd, "deploy_result": None, "smoke_calls": []}, gh)
+        return _scrub({"ok": True, "done": False, "dry_run": True, "merge_attempted": False, "action": "dry_run", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": None, "ci_run_url": ci["run_url"], "would_merge_cmd": cmd, "deploy_result": None, "smoke_calls": []}, gh)
     if deploy_after_merge and not dry_run:
         _deploy_bin(deploy_bin)
-    completed = (merge_runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=merge_timeout, check=False, shell=False)
-    if type(getattr(completed, "returncode", None)) is not int or completed.returncode != 0:
-        raise RunJobError("merge_execution_failed")
-    merged_sha = _parse_merge_stdout(completed.stdout)
-    audit = {"ok": True, "done": True, "dry_run": False, "action": "merged", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": merged_sha, "sha": merged_sha, "ci_run_url": ci["run_url"], "deploy_result": None, "smoke_calls": []}
-    if deploy_after_merge:
-        try:
-            deployed = trigger_test_deploy(merged_sha, deploy_bin=deploy_bin, use_sudo=use_sudo, timeout_s=timeout_s, runner=runner, report_dir=report_dir, smoke_report=smoke_report, smoke_options=smoke_options, repo=repo, instance=instance, bundle_bytes=bundle_bytes)
-        except Exception:
-            audit.update({"ok": False, "done": False, "deploy_error": "deploy_failed"})
-            return _scrub(audit, gh)
-        if not isinstance(deployed, dict) or not isinstance(deployed.get("ok"), bool) or not isinstance(deployed.get("done"), bool):
-            audit.update({"ok": False, "done": False, "deploy_error": "deploy_failed", "deploy_result": deployed if isinstance(deployed, dict) else None})
-            return _scrub(audit, gh)
-        audit["deploy_result"] = deployed
-        audit["smoke_calls"] = deployed.get("smoke_calls") or []
-        audit["ok"] = deployed["ok"]
-        audit["done"] = deployed["done"]
-    return _scrub(audit, gh)
+    target = {"repo": repo, "pr": pr, "head_sha": head_sha}
+    try:
+        merge_attempted = True
+        completed = (merge_runner or subprocess.run)(
+            cmd, capture_output=True, text=True,
+            timeout=merge_timeout, check=False, shell=False,
+        )
+        returncode = completed.returncode
+        stdout = completed.stdout if type(returncode) is int and returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        raise RunJobError("merge_timeout", merge_attempted=True, **target) from None
+    except Exception:
+        raise RunJobError("merge_execution_failed", merge_attempted=True, **target) from None
+    merged_sha = _require_merge_sha(returncode, stdout, target)
+    try:
+        audit = {"ok": True, "done": True, "dry_run": False, "merge_attempted": merge_attempted, "action": "merged", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": merged_sha, "sha": merged_sha, "ci_run_url": ci["run_url"], "deploy_result": None, "smoke_calls": []}
+        if deploy_after_merge:
+            try:
+                deployed = trigger_test_deploy(merged_sha, deploy_bin=deploy_bin, use_sudo=use_sudo, timeout_s=timeout_s, runner=runner, report_dir=report_dir, smoke_report=smoke_report, smoke_options=smoke_options, repo=repo, instance=instance, bundle_bytes=bundle_bytes)
+            except Exception:
+                audit.update({"ok": False, "done": False, "deploy_error": "deploy_failed"})
+                return _scrub(audit, gh)
+            if not isinstance(deployed, dict) or not isinstance(deployed.get("ok"), bool) or not isinstance(deployed.get("done"), bool):
+                audit.update({"ok": False, "done": False, "deploy_error": "deploy_failed", "deploy_result": deployed if isinstance(deployed, dict) else None})
+                return _scrub(audit, gh)
+            audit["deploy_result"] = deployed
+            audit["smoke_calls"] = deployed.get("smoke_calls") or []
+            audit["ok"] = deployed["ok"]
+            audit["done"] = deployed["done"]
+        return _scrub(audit, gh)
+    except Exception:
+        raise RunJobError("merge_execution_failed", merge_attempted=True, **target) from None
 
 
 def _configured_secret(env_name: str, filename: str | None, *, required=False):
@@ -1044,12 +1107,17 @@ def main(argv=None) -> int:
             print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0 if result.get("ok") is True else 1
     except RunJobError as exc:
-        safe_code = (
-            str(exc)
-            if str(exc) in {"forbidden_repo", "forbidden_protected_path", "missing_merge_sha"}
-            else "run_job_failed"
-        )
-        print(json.dumps({"ok": False, "done": False, "error": safe_code}))
+        code = str(exc)
+        safe_codes = {
+            "merge_execution_failed", "merge_timeout", "missing_merge_sha",
+            "forbidden_repo", "forbidden_protected_path",
+        }
+        failure = {"ok": False, "done": False, "error": code if code in safe_codes else "run_job_failed"}
+        if exc.merge_attempted:
+            failure.update(
+                merge_attempted=True, repo=exc.repo, pr=exc.pr, head_sha=exc.head_sha,
+            )
+        print(json.dumps(failure))
         return 1
     except Exception:
         print('{"ok": false, "done": false, "error": "run_job_failed"}')
