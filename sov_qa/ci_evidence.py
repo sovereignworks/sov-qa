@@ -51,6 +51,49 @@ def _fail() -> None:
     raise CiEvidenceError(_ERROR_CODE)
 
 
+def parse_unittest_summary(text: str) -> dict:
+    """Parse a single unittest result block from a log."""
+    if type(text) is not str:
+        _fail()
+    runs = list(re.finditer(
+        r"^Ran ([0-9]+) tests? in [0-9]+(?:\.[0-9]+)?s[ \t]*\r?$",
+        text,
+        re.MULTILINE,
+    ))
+    if len(runs) != 1:
+        _fail()
+    run = runs[0]
+    summary = re.match(
+        r"\r?\n(?:[ \t]*\r?\n)*(OK|FAILED)(?: \(([^\r\n()]*)\))?[ \t]*(?:\r?\n|$)",
+        text[run.end():],
+    )
+    if summary is None:
+        _fail()
+    status, detail = summary.groups()
+    counters = {}
+    try:
+        ran = int(run[1])
+        if detail is not None:
+            for item in detail.split(", "):
+                counter = re.fullmatch(
+                    r"(failures|errors|skipped|expected failures|unexpected successes)=([0-9]+)",
+                    item,
+                )
+                if counter is None or counter[1] in counters:
+                    _fail()
+                counters[counter[1]] = int(counter[2])
+    except ValueError:
+        _fail()
+    bad_counts = ("failures", "errors", "unexpected successes")
+    ok = status == "OK"
+    if ok:
+        if any(name in counters for name in bad_counts):
+            _fail()
+    elif not any(counters.get(name, 0) for name in bad_counts):
+        _fail()
+    return {"ran": ran, "ok": ok, "skipped": counters.get("skipped", 0)}
+
+
 def _is_sha40(value: object) -> bool:
     return type(value) is str and _SHA40_RE.fullmatch(value) is not None
 
@@ -356,6 +399,7 @@ def main(argv=None) -> int:
     parser.add_argument("--full-suite-ran", type=int)
     parser.add_argument("--full-suite-ok")
     parser.add_argument("--full-suite-skipped", type=int)
+    parser.add_argument("--unittest-log")
     parser.add_argument("--mutation-json")
     parser.add_argument("--append-summary")
     try:
@@ -369,7 +413,15 @@ def main(argv=None) -> int:
             gate_result = _load_json_file(args.red_green_json)
             payload["red_on_base"] = build_red_on_base_from_gate(gate_result)
         full_suite_values = (args.full_suite_ran, args.full_suite_ok, args.full_suite_skipped)
-        if any(value is not None for value in full_suite_values):
+        if args.unittest_log is not None:
+            if any(value is not None for value in full_suite_values):
+                _fail()
+            try:
+                log = Path(args.unittest_log).read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                _fail()
+            payload["full_suite"] = parse_unittest_summary(log)
+        elif any(value is not None for value in full_suite_values):
             if any(value is None for value in full_suite_values):
                 _fail()
             payload["full_suite"] = {
@@ -379,8 +431,17 @@ def main(argv=None) -> int:
             }
         if args.mutation_json is not None:
             mutation_data = _load_json_file(args.mutation_json)
-            if type(mutation_data) is dict and type(mutation_data.get("mutation")) is dict and set(mutation_data.keys()) == {"mutation"}:
-                mutation_data = mutation_data["mutation"]
+            if type(mutation_data) is dict and type(mutation_data.get("mutation")) is dict:
+                if set(mutation_data) == {"mutation"}:
+                    mutation_data = mutation_data["mutation"]
+                elif (set(mutation_data) == {"ok", "stage", "mutation"}
+                      and type(mutation_data["ok"]) is bool
+                      and mutation_data["stage"] in (
+                          "mutation_verified", "mutation_survivors",
+                          "mutation_crash_not_kill", "baseline_failed", "no_mutants",
+                      )
+                      and mutation_data["ok"] == (mutation_data["stage"] in ("mutation_verified", "no_mutants"))):
+                    mutation_data = mutation_data["mutation"]
             payload["mutation"] = mutation_data
         marker = format_ci_evidence_marker(payload)
         print(marker)
