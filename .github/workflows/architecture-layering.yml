@@ -1,0 +1,23 @@
+name: Architecture Layering
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  architecture-layering:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Set up Python 3.12
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: "3.12"
+      - name: Architecture layering gate
+        run: python3 -W error -m sov_qa.layer_gate --package-root sov_qa --package-name sov_qa --preset sov_qa
+      - name: Architecture layering tests
+        run: python3 -W error -m unittest tests/test_ee8803ac_rule6_architecture_layering.py -v
