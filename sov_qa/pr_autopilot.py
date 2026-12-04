@@ -690,7 +690,10 @@ def run_pr_autopilot(
             github_token=token, opener=github_opener, api_base=base, allowed_hosts=allowed_hosts,
         )
     except Exception as exc:
-        ci = {"ok": False, "error": _sanitize(str(exc), token, sov_agent_token)}
+        error = _sanitize(str(exc), token, sov_agent_token)
+        ci = {"ok": False, "error": error}
+        if error == "ci_run_missing":
+            ci["pending"] = True
     if not isinstance(ci, dict):
         ci = {"ok": False}
     ci_run_url = ""
@@ -705,6 +708,13 @@ def run_pr_autopilot(
     )
     if ci_green:
         ci = dict(ci, ok=True)
+    elif ci.get("pending") is not True:
+        failed_conclusion = ci.get("conclusion") not in (None, "", "success", "neutral", "skipped")
+        if ci.get("failing_checks") or (
+            failed_conclusion
+            and (ci.get("status") == "completed" or ci.get("run_head_sha") == head_sha)
+        ):
+            ci = dict(ci, ok=False, pending=False, failed=True)
     if not ci_green or not ci_run_url:
         return {
             "done": False,
