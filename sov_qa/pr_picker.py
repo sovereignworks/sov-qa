@@ -153,6 +153,8 @@ def has_two_family_review_checks(owner, repo, head_sha, *, github_token, check_n
         raise ValueError("invalid_review_identity")
     query = urlencode({"check_name": check_name, "filter": "all", "per_page": 100})
     latest = {}
+    latest_blocking_key = None
+    latest_blocking_id = 0
     for page in range(1, 101):
         url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?{query}"
         if page > 1:
@@ -166,19 +168,39 @@ def has_two_family_review_checks(owner, repo, head_sha, *, github_token, check_n
             app = check.get("app")
             if (
                 check.get("name") != check_name or check.get("head_sha") != head_sha
-                or check.get("status") != "completed" or not isinstance(app, dict)
+                or not isinstance(app, dict)
                 or type(app.get("id")) is not int or app["id"] != review_app_id
             ):
                 continue
-            parsed = _two_family_header(check, head_sha)
-            if parsed is None:
-                continue
-            family, author, verdict = parsed
             started = check.get("started_at")
             run_id = check.get("id")
             key = (started if isinstance(started, str) else "", run_id if type(run_id) is int else 0)
-            if family not in latest or key > latest[family][0]:
-                latest[family] = (key, author, verdict, check.get("conclusion"))
+            parsed = _two_family_header(check, head_sha)
+            completed = check.get("status") == "completed"
+            approved = (completed and check.get("conclusion") == "success"
+                        and parsed is not None and parsed[2] == "APPROVE")
+            if not approved and not key[0]:
+                if key[1] <= 0:
+                    return False
+                latest_blocking_id = max(latest_blocking_id, key[1])
+            elif not completed or parsed is None:
+                if latest_blocking_key is None or key > latest_blocking_key:
+                    latest_blocking_key = key
+            if parsed is None:
+                continue
+            family, author, _ = parsed
+            previous = latest.get(family)
+            if previous is None:
+                latest[family] = (key, author, approved)
+                continue
+            previous_key = previous[0]
+            order_key, previous_order_key = key, previous_key
+            if (not key[0] or not previous_key[0]) and key[1] > 0 and previous_key[1] > 0:
+                order_key, previous_order_key = key[1], previous_key[1]
+            if order_key > previous_order_key:
+                latest[family] = (key, author, approved)
+            elif order_key == previous_order_key and (author != previous[1] or not approved):
+                latest[family] = (key, author, False)
         link = headers.get("Link") or headers.get("link") or ""
         if not (isinstance(link, str) and 'rel="next"' in link.lower()):
             break
@@ -186,9 +208,10 @@ def has_two_family_review_checks(owner, repo, head_sha, *, github_token, check_n
         raise ValueError("check_list_truncated")
     return (
         len(latest) >= 2
-        and all(family != author and verdict == "APPROVE" and conclusion == "success"
-                for family, (_, author, verdict, conclusion) in latest.items())
-        and len({author for _, author, _, _ in latest.values()}) == 1
+        and all(family != author and approved for family, (_, author, approved) in latest.items())
+        and len({author for _, author, _ in latest.values()}) == 1
+        and (latest_blocking_key is None or latest_blocking_key < min(key for key, _, _ in latest.values()))
+        and (latest_blocking_id == 0 or all(key[1] > latest_blocking_id for key, _, _ in latest.values()))
     )
 
 
