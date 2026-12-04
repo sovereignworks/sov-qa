@@ -564,7 +564,7 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
         "story_id": story_id,
     }
     deadline = time.monotonic() + deadline_s
-    _, created = _broker_json("POST", base + "/v1/calls", tok, payload=payload, opener=opener, timeout_s=timeout_s)
+    _, created = _broker_json("POST", base + "/v1/calls", tok, payload=payload, opener=opener, timeout_s=timeout_s, accepted=(200, 201, 202))
     if not isinstance(created, dict):
         raise AuthorJobError("author_call_failed", step="call_author_lane")
     call_id = created.get("id") or created.get("call_id")
@@ -575,7 +575,7 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     state = final.get("state") or final.get("status")
     polls = 0
     while state not in {"done", "completed", "success", "succeeded"}:
-        if isinstance(state, str) and state in {"failed", "error", "cancelled", "canceled"}:
+        if isinstance(state, str) and state in {"failed", "error", "cancelled", "canceled", "in_doubt"}:
             raise AuthorJobError("author_call_failed", step="call_author_lane")
         remaining = deadline - time.monotonic()
         if remaining <= 0 or (max_polls is not None and polls >= max_polls):
@@ -586,7 +586,7 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
             if remaining <= 0:
                 raise AuthorJobError("author_call_failed", step="call_author_lane")
         polls += 1
-        _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=min(timeout_s, remaining), accepted=(200,))
+        _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=min(timeout_s, remaining), accepted=(200, 202))
         if not isinstance(final, dict):
             raise AuthorJobError("author_call_failed", step="call_author_lane")
         state = final.get("state") or final.get("status")
