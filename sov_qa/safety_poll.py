@@ -27,8 +27,48 @@ _MAX_EVENTS = 1000
 _MAX_STATE_BYTES = 16 * 1024 * 1024
 
 
+_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "missing_author_call_id", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed", "safety_poll_failed", "review_dispatch_failed", "invalid_poll_state", "poll_state_read_failed", "poll_state_write_failed", "invalid_delivery_id", "invalid_timestamp", "invalid_pr_updated_at", "invalid_poll_arguments", "dry_run_not_supported"})
+_SAFE_STEPS = frozenset({"validate_args", "load_tokens", "load_state", "fetch_open_prs", "pick_candidates", "review_dispatch", "save_state", "fetch_pr_snapshot", "check_allowed_files", "extract_author_call_id", "author_attestation", "run_review", "post_review_check", "unknown"})
+_ERROR_CODE_ALIASES = {"author_call_id_missing": "missing_author_call_id", "review_snapshot_failed": "pr_fetch_failed", "review_head_drift": "head_sha_mismatch", "author_attestation_missing": "author_attestation_failed", "protected_path_requires_human": "forbidden_protected_path", "review_failed_or_identity_invalid": "review_failed", "invalid_dry_run": "invalid_arguments"}
+
+
+def _safe_error_code(value, default="safety_poll_failed"):
+    raw = getattr(value, "code", None)
+    if not isinstance(raw, str) or not raw:
+        raw = value if isinstance(value, str) else (str(value) if isinstance(value, BaseException) else "")
+    raw = _ERROR_CODE_ALIASES.get(raw.strip(), raw.strip())
+    return raw if raw in _SAFE_ERROR_CODES else default
+
+
+def _safe_step(value, fallback="unknown"):
+    raw = value if isinstance(value, str) else getattr(value, "step", None)
+    if isinstance(raw, str) and raw in _SAFE_STEPS:
+        return raw
+    if isinstance(fallback, str) and fallback in _SAFE_STEPS:
+        return fallback
+    return "unknown"
+
+
+def _resolve_error_code(exc, step=None):
+    code = _safe_error_code(exc, default="")
+    if code:
+        return code
+    class_name = type(exc).__name__ if isinstance(exc, BaseException) else ""
+    if "ReadToken" in class_name:
+        return "read_token_failed"
+    if "ReviewToken" in class_name:
+        return "review_token_failed"
+    effective_step = _safe_step(exc, step if isinstance(step, str) else "unknown")
+    return {"validate_args": "invalid_arguments", "load_tokens": "read_token_failed", "load_state": "poll_state_read_failed", "fetch_open_prs": "pr_fetch_failed", "pick_candidates": "pr_fetch_failed", "review_dispatch": "review_dispatch_failed", "save_state": "poll_state_write_failed", "extract_author_call_id": "missing_author_call_id", "author_attestation": "author_attestation_failed", "run_review": "review_failed", "post_review_check": "review_check_post_failed", "fetch_pr_snapshot": "pr_fetch_failed", "check_allowed_files": "forbidden_protected_path"}.get(effective_step, "safety_poll_failed")
+
+
 class SafetyPollError(RuntimeError):
     """A fixed, non-secret polling failure."""
+
+    def __init__(self, code, *, step=None):
+        self.code = code
+        self.step = step
+        super().__init__(code)
 
 
 def _empty_state():
@@ -59,7 +99,7 @@ def load_poll_state(state_path: Path) -> dict:
     except FileNotFoundError:
         return _empty_state()
     except Exception:
-        raise SafetyPollError("poll_state_read_failed") from None
+        raise SafetyPollError("poll_state_read_failed", step="load_state") from None
 
 
 def save_poll_state(state_path: Path, state: dict):
@@ -78,7 +118,7 @@ def save_poll_state(state_path: Path, state: dict):
         os.replace(temporary, path)
         temporary = None
     except Exception:
-        raise SafetyPollError("poll_state_write_failed") from None
+        raise SafetyPollError("poll_state_write_failed", step="save_state") from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -122,12 +162,13 @@ def _past_grace(candidate, now, grace_s):
 
 
 def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, review_dispatch_fn, missed_issue_fn=None, missed_log_path: Path | None = None, read_token_cmd=None, github_token: str | None = None, dry_run: bool = False, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, grace_s: float = 30.0, now_fn=None, timeout_s: float = 30.0) -> dict:
+    step = "validate_args"
     if not isinstance(repos, list) or not callable(review_dispatch_fn):
-        raise SafetyPollError("invalid_poll_arguments")
+        raise SafetyPollError("invalid_poll_arguments", step=step)
     if not isinstance(dry_run, bool):
-        raise SafetyPollError("invalid_poll_arguments")
+        raise SafetyPollError("invalid_poll_arguments", step=step)
     if missed_issue_fn is not None and not callable(missed_issue_fn):
-        raise SafetyPollError("invalid_poll_arguments")
+        raise SafetyPollError("invalid_poll_arguments", step=step)
     if github_token is not None:
         try:
             _token(github_token)
@@ -138,16 +179,20 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
     _base(api_base, allowed_hosts)
     grace_s = _timestamp(grace_s)
     now = _timestamp((now_fn or time.time)())
+    step = "load_state"
     state = load_poll_state(state_path)
+    step = "load_tokens"
     summary = {"ok": True, "dry_run": dry_run, "repos_checked": 0, "not_modified": 0,
                "candidates_found": 0, "dispatched": [], "missed_events": []}
     token_context = nullcontext(github_token) if github_token is not None else scoped_read_token(cmd=read_token_cmd, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s)
     with token_context as token:
+        active_exc = False
         try:
             for repo in dict.fromkeys(repos):
                 summary["repos_checked"] += 1
                 saved_etag = state["etags"].get(repo)
                 state["etags"].pop(repo, None)
+                step = "fetch_open_prs"
                 response = fetch_open_prs_with_etag(owner, repo, github_token=token,
                     etag=saved_etag, opener=opener, api_base=api_base,
                     allowed_hosts=allowed_hosts, timeout_s=timeout_s)
@@ -156,6 +201,7 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                     if response["etag"] is not None:
                         state["etags"][repo] = response["etag"]
                     continue
+                step = "pick_candidates"
                 candidates = pick_review_candidates(owner, repo, response["prs"],
                     github_token=token, opener=opener, api_base=api_base,
                     allowed_hosts=allowed_hosts, timeout_s=timeout_s, required_label=required_label)
@@ -197,6 +243,7 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                     if dispatch.get("ok") is True and not dispatch.get("redispatch_requested"):
                         state["dispatched"][key] = dispatch
                         continue
+                    step = "review_dispatch"
                     try:
                         if dry_run:
                             accepts_dry = False
@@ -216,31 +263,54 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                         outcome = {"repo": repo, "pr": candidate["pr"],
                                    "head_sha": candidate["head_sha"], "dispatched_at": now,
                                    "ok": successful, "redispatch_requested": not successful}
+                        if isinstance(result, dict) and result.get("ok") is False and (result.get("error_code") is not None or result.get("error") is not None or result.get("step") is not None):
+                            outcome["error"] = _safe_error_code(result.get("error_code") or result.get("error"), "review_dispatch_failed")
+                            outcome["error_code"] = outcome["error"]
+                            outcome["step"] = _safe_step(result.get("step"), "review_dispatch")
                         if dry_run:
                             outcome["dry_run"] = True
                             if isinstance(result, dict):
                                 outcome["would_post_check_run"] = result.get("would_post_check_run")
                     except SafetyPollError:
                         raise
-                    except Exception:
+                    except Exception as exc:
+                        _dispatch_code = _resolve_error_code(exc, "review_dispatch")
+                        _dispatch_step = _safe_step(exc, "review_dispatch")
                         dispatch.update({"ok": False, "redispatch_requested": True,
-                                         "error": "review_dispatch_failed", "dispatched_at": now})
+                                         "error": _dispatch_code, "error_code": _dispatch_code, "step": _dispatch_step, "dispatched_at": now})
                         state["dispatched"][key] = dispatch
-                        raise SafetyPollError("review_dispatch_failed") from None
+                        raise SafetyPollError(_dispatch_code, step=_dispatch_step) from None
+                    for _k in ("error", "error_code", "step"): dispatch.pop(_k, None)
                     dispatch.update(outcome)
                     state["dispatched"][key] = dispatch
                     summary["dispatched"].append(outcome)
                     retry = retry or not successful
                     summary["ok"] = summary["ok"] and successful
+                    if not successful and "error_code" not in summary:
+                        _first_code = outcome.get("error_code") or outcome.get("error") or "review_dispatch_failed"
+                        _first_step = outcome.get("step") or "review_dispatch"
+                        summary["error"] = _first_code
+                        summary["error_code"] = _first_code
+                        summary["step"] = _first_step
                     if not dry_run:
                         save_poll_state(state_path, _scrub(state, token))
                 if not candidates and not retry and response["etag"] is not None:
                     state["etags"][repo] = response["etag"]
-        except Exception:
-            raise SafetyPollError("safety_poll_failed") from None
+        except Exception as exc:
+            active_exc = True
+            raise SafetyPollError(_resolve_error_code(exc, step), step=_safe_step(exc, step)) from None
+        except BaseException:
+            active_exc = True
+            raise
         finally:
             if not dry_run:
-                save_poll_state(state_path, _scrub(state, token))
+                _save_error = None
+                try:
+                    save_poll_state(state_path, _scrub(state, token))
+                except Exception as _save_exc:
+                    _save_error = _save_exc
+                if _save_error is not None and not active_exc:
+                    raise SafetyPollError("poll_state_write_failed", step="save_state") from None
         summary = _scrub(summary, token)
     return summary
 
@@ -264,6 +334,7 @@ def main(argv=None):
     parser.add_argument("--agent-url", default=None)
     parser.add_argument("--required-label", default="sovworks-auto")
     args = parser.parse_args(argv)
+    step = "validate_args"
     try:
         for repo in args.repos:
             _target(args.owner, repo)
@@ -273,6 +344,7 @@ def main(argv=None):
             review_cmd = json.loads(args.review_token_cmd)
             if not isinstance(review_cmd, list):
                 raise ValueError("invalid_arguments")
+        step = "load_tokens"
         agent_token = _token(args.sov_agent_token_file.read_text(encoding="ascii").strip())
         def _sweep(review_token):
             def dispatch(candidate, *, read_token, dry_run=False):
@@ -296,12 +368,23 @@ def main(argv=None):
             with scoped_review_token(cmd=review_cmd, api_base=args.api_base) as review_token:
                 result = _sweep(review_token)
         else:
-            review_token = _token(args.review_app_token_file.read_text(encoding="ascii").strip())
+            try:
+                review_token = _token(args.review_app_token_file.read_text(encoding="ascii").strip())
+            except (OSError, ValueError):
+                raise SafetyPollError("review_token_failed", step="load_tokens") from None
             result = _sweep(review_token)
+        if isinstance(result, dict) and result.get("ok") is False:
+            _dispatched = result.get("dispatched") if isinstance(result.get("dispatched"), list) else []
+            _first_failed = next((entry for entry in _dispatched if isinstance(entry, dict) and entry.get("ok") is False), {})
+            _main_code = result.get("error_code") or result.get("error") or _first_failed.get("error_code") or _first_failed.get("error") or "review_dispatch_failed"
+            _main_step = result.get("step") or _first_failed.get("step") or "review_dispatch"
+            result = {**result, "error": _main_code, "error_code": _main_code, "step": _main_step}
         print(json.dumps(_scrub(result, review_token, agent_token), allow_nan=False))
         return 0 if result["ok"] else 1
-    except Exception:
-        print(json.dumps({"ok": False, "error": "safety_poll_failed"}))
+    except Exception as exc:
+        safe_code = _resolve_error_code(exc, step)
+        safe_step = _safe_step(exc, step)
+        print(json.dumps({"ok": False, "error": safe_code, "error_code": safe_code, "step": safe_step}))
         return 1
 
 
