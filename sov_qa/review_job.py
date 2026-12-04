@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import json
 import math
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,7 +19,7 @@ from .auto_merge_orchestrator import validate_sha40
 from .pr_autopilot import fetch_pr_snapshot, run_pr_autopilot
 from .pr_picker import REVIEW_CHECK_NAME, _positive_id, _target
 from .read_token import DEFAULT_MIRROR_ROOT, _base, _request, _scrub, _token, pinned_pack_dirs, scoped_read_token, scoped_review_token
-from .run_job import assert_allowed_files, assert_allowed_target
+from .run_job import assert_allowed_target, is_two_family_pr, validate_pr_file_paths
 
 __all__ = ["ReviewJobError", "build_review_check_payload", "extract_author_call_id", "fetch_head_commit_message", "fetch_head_commit_timestamp", "fetch_pr_commit_message", "fetch_pr_head_commit", "pinned_pack_dirs", "post_review_check_run", "resolve_author_family_from_broker", "run_review_job", "run_review_job_for_pr", "main"]
 
@@ -282,7 +284,7 @@ def _validate_author_binding(data, *, expected_caller=None, expected_repo=None, 
     if isinstance(clock_skew_s, bool) or not isinstance(clock_skew_s, (int, float)) or not math.isfinite(float(clock_skew_s)):
         fail()
     if require_binding:
-        if expected_caller != "sovworks-run" or expected_repo is None or expected_branch is None or head_commit_ts is None or clock_skew_s != 0:
+        if expected_caller != "sovworks-author" or expected_repo is None or expected_branch is None or head_commit_ts is None or clock_skew_s != 0:
             fail()
         caller = data.get("caller")
         trepo = data.get("target_repo")
@@ -309,7 +311,8 @@ def _validate_author_binding(data, *, expected_caller=None, expected_repo=None, 
         finished = data.get("finished_at")
         if isinstance(finished, bool) or not isinstance(finished, (int, float)) or not math.isfinite(float(finished)):
             fail()
-        if float(finished) > float(head_commit_ts) + float(clock_skew_s):
+        deadline = float(head_commit_ts) + float(clock_skew_s)
+        if float(finished) > deadline or (require_binding and float(finished) == deadline):
             fail()
 
 
@@ -340,29 +343,38 @@ def resolve_author_family_from_broker(call_id: str, *, agent_url: str, sov_agent
     return family.strip()
 
 
-def build_review_check_payload(head_sha, *, verdict, summary, reviewer_family, reviewer_call_id, check_name=REVIEW_CHECK_NAME, secrets=()):
+def build_review_check_payload(head_sha, *, verdict, summary, reviewer_family, reviewer_call_id, author_family=None, check_name=REVIEW_CHECK_NAME, secrets=()):
     validate_sha40(head_sha)
     if not _text(reviewer_family) or not _text(reviewer_call_id) or not _text(check_name):
         raise ValueError("invalid_check_payload")
-    if not isinstance(verdict, str) or not isinstance(summary, str):
+    if not isinstance(summary, str):
         raise ValueError("invalid_check_payload")
+    header_values = [verdict, reviewer_family, reviewer_call_id, check_name]
+    if author_family is not None:
+        header_values.append(author_family)
+    if any(not isinstance(value, str) or "\r" in value or "\n" in value or len(value.splitlines()) > 1
+           for value in header_values):
+        raise ValueError("invalid_check_payload")
+    header = [f"head_sha: {head_sha}", f"verdict: {verdict}",
+              f"reviewer_family: {reviewer_family}", f"reviewer_call_id: {reviewer_call_id}"]
+    if author_family:
+        header.append(f"author_family: {author_family}")
     secret_tuple = tuple(secrets) if isinstance(secrets, (list, tuple)) else (secrets,)
     conclusion = "success" if verdict == "APPROVE" else "failure"
     output = _scrub({
         "title": f"{check_name}: {verdict}",
-        "summary": (f"head_sha: {head_sha}\nverdict: {verdict}\n"
-                    f"reviewer_family: {reviewer_family}\nreviewer_call_id: {reviewer_call_id}\n\n{summary}")
+        "summary": "\n".join(header) + "\n\n" + summary,
     }, *secret_tuple)
     return {"name": check_name, "head_sha": head_sha, "status": "completed", "conclusion": conclusion, "output": output}
 
 
-def post_review_check_run(owner: str, repo: str, head_sha: str, *, verdict: str, summary: str, reviewer_family: str, reviewer_call_id: str, review_app_token: str, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, payload=None) -> dict:
+def post_review_check_run(owner: str, repo: str, head_sha: str, *, verdict: str, summary: str, reviewer_family: str, reviewer_call_id: str, review_app_token: str, author_family: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, payload=None) -> dict:
     try:
         _target(owner, repo)
         validate_sha40(head_sha)
         _token(review_app_token)
         base = _base(api_base, allowed_hosts)
-        payload = payload if payload is not None else build_review_check_payload(head_sha, verdict=verdict, summary=summary, reviewer_family=reviewer_family, reviewer_call_id=reviewer_call_id, check_name=check_name, secrets=(review_app_token,))
+        payload = payload if payload is not None else build_review_check_payload(head_sha, verdict=verdict, summary=summary, reviewer_family=reviewer_family, reviewer_call_id=reviewer_call_id, author_family=author_family, check_name=check_name, secrets=(review_app_token,))
         _, _, result = _request("POST", f"{base}/repos/{owner}/{repo}/check-runs",
                                 review_app_token, opener=opener, timeout_s=timeout_s,
                                 payload=payload, accepted=(201,))
@@ -392,23 +404,134 @@ def _snapshot_head_ref(snapshot):
 def _snapshot_commit_ts(snapshot):
     if not isinstance(snapshot, dict):
         return None
-    for key in ("head_commit_ts", "commit_ts", "head_commit_timestamp", "commit_timestamp", "committed_at"):
+    for key in ("github_head_ts", "check_suite_created_at", "updated_at", "created_at", "head_commit_ts"):
         value = snapshot.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
             return float(value)
         parsed = _parse_commit_timestamp(value)
         if parsed is not None:
             return parsed
-    commit = snapshot.get("commit")
-    if isinstance(commit, dict):
-        committer = commit.get("committer")
-        if isinstance(committer, dict):
-            return _parse_commit_timestamp(committer.get("date"))
     return None
 
 
-def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, review_app_token: str, sov_agent_token: str, review_fn=None, expected_head_sha: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=DEFAULT_MIRROR_ROOT, timeout_s=600.0, dry_run: bool = False, agent_url: str | None = None, agent_opener=None, author_attestation_fn=None, require_author_binding: bool = False) -> dict:
-    # Finding #16: broker call-to-PR binding is bounded by Gen 5 broker DB schema per Helm 2026-12-03T21:24Z decision; a present author_call_id is always validated via author_attestation_fn or broker, absence is only tolerated for legacy review_fn unit tests.
+def fetch_github_head_timestamp(owner, repo, head_sha, *, github_token, snapshot=None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0):
+    _target(owner, repo)
+    validate_sha40(head_sha)
+    _token(github_token)
+    base = _base(api_base, allowed_hosts)
+    earliest = None
+    try:
+        for page in range(1, 101):
+            url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-suites"
+            if page > 1:
+                url += f"?page={page}"
+            status, headers, data = _request("GET", url, github_token, opener=opener, timeout_s=timeout_s)
+            suites = data.get("check_suites") if status == 200 and isinstance(data, dict) else None
+            if not isinstance(suites, list):
+                break
+            for suite in suites:
+                if isinstance(suite, dict) and suite.get("head_sha") == head_sha:
+                    timestamp = _parse_commit_timestamp(suite.get("created_at"))
+                    if timestamp is not None and (earliest is None or timestamp < earliest):
+                        earliest = timestamp
+            link = headers.get("Link") or headers.get("link") or ""
+            if not (isinstance(link, str) and 'rel="next"' in link.lower()):
+                break
+    except Exception:
+        pass
+    if earliest is not None:
+        return earliest
+    if isinstance(snapshot, dict):
+        return _snapshot_commit_ts({key: snapshot.get(key) for key in ("updated_at", "created_at")})
+    return None
+
+
+def _update_seen_author_calls(path, key, binding, *, dry_run):
+    try:
+        with path.open(encoding="utf-8") as source:
+            data = json.load(source)
+    except FileNotFoundError:
+        data = {"calls": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("calls"), dict):
+        raise ValueError
+    calls = data["calls"]
+    identity = ("owner", "repo", "pr", "head_sha")
+    for record in calls.values():
+        if (not isinstance(record, dict) or type(record.get("pr")) is not int
+                or any(not isinstance(record.get(field), str) or not record[field]
+                       for field in ("owner", "repo", "head_sha"))):
+            raise ValueError
+    if key in calls:
+        if any(calls[key][field] != binding[field] for field in identity):
+            raise ValueError
+        return
+    if dry_run:
+        return
+    calls[key] = binding
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            json.dump(data, output, allow_nan=False)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def verify_and_record_author_call_binding(call_id, *, owner, repo, pr, head_sha, branch, author_ledger_path=None, seen_calls_path=None, dry_run=False):
+    try:
+        key = call_id.lower()
+        if author_ledger_path is not None:
+            matched = False
+            with Path(author_ledger_path).open(encoding="utf-8") as source:
+                for line in source:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError
+                    if str(row.get("author_call_id") or "").strip().lower() != key:
+                        continue
+                    matched = True
+                    if (not _binding_repo_match(repo, row.get("repo")) or row.get("branch") != branch
+                            or row.get("head_sha") != head_sha
+                            or (row.get("pr") is not None and (type(row["pr"]) is not int or row["pr"] != pr))):
+                        raise ValueError
+            if not matched:
+                raise ValueError
+        if seen_calls_path is not None:
+            path = Path(seen_calls_path)
+            binding = dict(owner=owner, repo=repo, pr=pr, branch=branch, head_sha=head_sha)
+            if dry_run:
+                _update_seen_author_calls(path, key, binding, dry_run=True)
+            else:
+                lock_path = path.with_name(path.name + ".lock")
+                with lock_path.open("a", encoding="utf-8") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    _update_seen_author_calls(path, key, binding, dry_run=False)
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+
+
+def _second_review_families(agent_url, token, *, opener=None):
+    try:
+        status, capacity = _broker_get(f"{_validate_agent_url(agent_url)}/v1/capacity", token, opener=opener)
+        lanes = capacity.get("lanes") if isinstance(capacity, dict) else capacity
+        if status == 200 and isinstance(lanes, list):
+            return tuple(dict.fromkeys(
+                _text(lane.get("family")).casefold() for lane in lanes
+                if isinstance(lane, dict) and lane.get("review_tier") == "top"
+                and not lane.get("held") and _text(lane.get("family"))
+            ))
+    except ReviewJobError:
+        pass
+    return ("openai", "meta", "google", "xai", "anthropic")
+
+
+def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, review_app_token: str, sov_agent_token: str, review_fn=None, expected_head_sha: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=DEFAULT_MIRROR_ROOT, timeout_s=600.0, dry_run: bool = False, agent_url: str | None = None, agent_opener=None, author_attestation_fn=None, require_author_binding: bool = True, author_ledger_path=None, seen_calls_path=None) -> dict:
     step = "validate_args"
     try:
         assert_allowed_target(repo)
@@ -416,7 +539,7 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
         raise ReviewJobError(_resolve_error_code(exc, step), step=_safe_step(exc, step)) from None
     if not isinstance(dry_run, bool):
         raise ReviewJobError("invalid_arguments", step=step)
-    if not isinstance(require_author_binding, bool):
+    if not isinstance(require_author_binding, bool) or (review_fn is None and require_author_binding is not True):
         raise ReviewJobError("invalid_arguments", step=step)
     try:
         _target(owner, repo)
@@ -438,12 +561,15 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
     secrets = (read_token, review_app_token, sov_agent_token)
     verdict, summary = "ERROR", "review_failed"
     approved = False
+    two_family = False
+    author_family = ""
     reviewer_family, reviewer_call_id = "unavailable", "unavailable"
     failure_code = None
     failure_step = None
     step = "check_allowed_files"
     try:
-        assert_allowed_files(snapshot["files"])
+        validate_pr_file_paths(snapshot["files"])
+        two_family = is_two_family_pr(repo, snapshot["files"])
     except Exception as exc:
         summary = "protected_path_requires_human"
         failure_code = _resolve_error_code(exc, step)
@@ -483,7 +609,6 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
         author_call_id = body_call_id or commit_call_id
         raw_agent_url = agent_url if agent_url is not None else os.environ.get("SOV_QA_AGENT_URL", "")
         resolved_agent_url = raw_agent_url.strip() if isinstance(raw_agent_url, str) else ""
-        author_family = ""
         step = "author_attestation"
         def _attest(call):
             try:
@@ -495,31 +620,33 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
             except Exception:
                 raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+        if review_fn is None and not author_call_id:
+            raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")
         pr_head_ref = _snapshot_head_ref(snapshot)
         head_commit_ts = _snapshot_commit_ts(snapshot)
         if require_author_binding:
             if author_call_id is None or pr_head_ref is None:
                 raise ReviewJobError("author_attestation_failed", step="author_attestation")
-            if head_commit_ts is None:
-                try:
-                    head_commit_ts = fetch_pr_head_commit(owner, repo, head_sha, github_token=read_token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s if isinstance(timeout_s, (int, float)) and timeout_s <= 30 else 30.0).get("timestamp")
-                except Exception:
-                    raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+            try:
+                head_commit_ts = fetch_github_head_timestamp(
+                    owner, repo, head_sha, github_token=read_token, snapshot=snapshot,
+                    opener=opener, api_base=api_base, allowed_hosts=allowed_hosts,
+                    timeout_s=timeout_s if isinstance(timeout_s, (int, float)) and timeout_s <= 30 else 30.0)
+            except Exception:
+                raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
             if head_commit_ts is None:
                 raise ReviewJobError("author_attestation_failed", step="author_attestation")
         def _call_custom(fn):
             try:
-                return fn(author_call_id, expected_caller="sovworks-run", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
+                return fn(author_call_id, expected_caller="sovworks-author", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
             except TypeError:
                 if require_author_binding:
                     raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
                 return fn(author_call_id)
         def _call_broker():
-            return resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener, expected_caller="sovworks-run", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
+            return resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener, expected_caller="sovworks-author", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
         if review_fn is None:
-            if not author_call_id:
-                raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")
-            elif author_attestation_fn is not None:
+            if author_attestation_fn is not None:
                 author_family = _attest(lambda: _call_custom(author_attestation_fn))
             else:
                 author_family = _attest(_call_broker)
@@ -535,52 +662,69 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 author_family = _text(snapshot.get("author_family"))
         if author_call_id is not None and not author_family:
             raise ReviewJobError("author_attestation_failed", step="author_attestation")
-        step = "run_review"
-        try:
+        if author_call_id is not None and (author_ledger_path is not None or seen_calls_path is not None):
+            verify_and_record_author_call_binding(
+                author_call_id, owner=owner, repo=repo, pr=pr, head_sha=head_sha, branch=pr_head_ref,
+                author_ledger_path=author_ledger_path, seen_calls_path=seen_calls_path, dry_run=dry_run)
+
+        def request_review(*, round_number=1, candidate=None):
+            review_snapshot = copy.deepcopy(snapshot)
             if review_fn is not None:
-                result = review_fn(copy.deepcopy(snapshot))
-            else:
-                if not resolved_agent_url:
-                    raise ReviewJobError("review_configuration_missing", step="run_review")
-                review_pack_dir, governance_pack_dir = pinned_pack_dirs()
-                result = run_pr_autopilot(
-                    owner=owner, repo=repo, pr=pr, github_token=read_token,
-                    sov_agent_url=resolved_agent_url, sov_agent_token=sov_agent_token,
-                    review_pack_dir=review_pack_dir,
-                    governance_pack_dir=governance_pack_dir,
-                    author_family=author_family, dry_run=True, post_comment=False,
-                    github_opener=opener, api_base=api_base, allowed_hosts=allowed_hosts,
-                    timeout_s=timeout_s, expected_head_sha=head_sha,
-                    snapshot=copy.deepcopy(snapshot), reviewer_select={"review_tier": "top"})
-            if not isinstance(result, dict):
+                if round_number == 2:
+                    review_snapshot.update(exclude_families=[author_family, reviewer_family], review_round=2)
+                return review_fn(review_snapshot)
+            if not resolved_agent_url:
+                raise ReviewJobError("review_configuration_missing", step="run_review")
+            review_pack_dir, governance_pack_dir = pinned_pack_dirs()
+            reviewer_select = {"review_tier": "top"}
+            if candidate is not None:
+                reviewer_select["family"] = candidate
+            return run_pr_autopilot(
+                owner=owner, repo=repo, pr=pr, github_token=read_token,
+                sov_agent_url=resolved_agent_url, sov_agent_token=sov_agent_token,
+                review_pack_dir=review_pack_dir, governance_pack_dir=governance_pack_dir,
+                author_family=author_family, dry_run=True, post_comment=False,
+                github_opener=opener, api_base=api_base, allowed_hosts=allowed_hosts,
+                timeout_s=timeout_s, expected_head_sha=head_sha,
+                snapshot=review_snapshot, reviewer_select=reviewer_select)
+
+        def parse_review(result, *, second=False):
+            if not isinstance(result, dict) or not isinstance(result.get("review", result), dict):
                 raise ReviewJobError("invalid_review_result")
             review = result.get("review", result)
-            if not isinstance(review, dict):
-                raise ReviewJobError("invalid_review_result")
-            author_family = author_family or (_text(result.get("author_family")) if author_call_id is None else "")
+            author = author_family or (_text(result.get("author_family")) if author_call_id is None else "")
             family = _text(review.get("reviewer_family"))
             call_id = _text(review.get("reviewer_call_id"))
-            if not author_family or not family or not call_id or family.casefold() == author_family.casefold():
+            excluded = {author.casefold(), "unavailable"}
+            if second:
+                excluded.add(reviewer_family.casefold())
+            if (not author or not family or not call_id or family.casefold() in excluded
+                    or (second and call_id.casefold() == reviewer_call_id.casefold())):
                 raise ReviewJobError("opposite_family_required")
-            reviewer_family, reviewer_call_id = family, call_id
-            verdict = review.get("verdict")
-            if verdict is None:
-                rm_v = result.get("rm_verdict")
-                if isinstance(rm_v, str):
-                    verdict = rm_v
-                elif isinstance(result.get("rm"), dict):
-                    verdict = (result.get("rm") or {}).get("verdict")
-            if verdict is None:
-                verdict = "ERROR"
-            summary = review.get("summary", "review_completed")
-            if not isinstance(verdict, str) or not isinstance(summary, str):
+            reported = review.get("verdict")
+            if reported is None:
+                reported = result.get("rm_verdict")
+                if not isinstance(reported, str):
+                    rm = result.get("rm")
+                    reported = rm.get("verdict") if isinstance(rm, dict) else None
+            if reported is None:
+                reported = "ERROR"
+            text = review.get("summary", "review_completed")
+            if not isinstance(reported, str) or not isinstance(text, str):
+                raise ReviewJobError("invalid_review_result")
+            if any(value.splitlines() != [value] for value in (author, family, call_id)):
                 raise ReviewJobError("invalid_review_result")
             if result.get("ok") is False or review.get("ok") is False:
-                verdict, summary = "ERROR", "review_failed"
+                reported, text = "ERROR", "review_failed"
             if review_fn is None:
-                approved = verdict in ("APPROVE", "GO") and result.get("ok") is True and result.get("action") in ("dry_run", "merged")
+                accepted = reported in {"APPROVE", "GO"} and result.get("ok") is True and result.get("action") in {"dry_run", "merged"}
             else:
-                approved = verdict == "APPROVE" and result.get("ok") is not False and review.get("ok") is not False
+                accepted = reported == "APPROVE"
+            return author, family, call_id, reported, text, accepted
+
+        step = "run_review"
+        try:
+            author_family, reviewer_family, reviewer_call_id, verdict, summary, approved = parse_review(request_review())
         except Exception as exc:
             failure_code = _resolve_error_code(exc, _safe_step(exc, step))
             failure_step = _safe_step(exc, step)
@@ -588,19 +732,57 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
             approved = False
     clean = _scrub({"verdict": verdict, "summary": summary,
                     "reviewer_family": reviewer_family, "reviewer_call_id": reviewer_call_id}, *secrets)
-    failure_info = {"error": failure_code, "error_code": failure_code, "step": failure_step or "run_review"} if failure_code else ({"error": "review_failed", "error_code": "review_failed", "step": "run_review"} if not approved else {})
-    payload = build_review_check_payload(head_sha, verdict="APPROVE" if approved else "ERROR", summary=f"reported_verdict: {clean['verdict']}\n{clean['summary']}", reviewer_family=clean["reviewer_family"], reviewer_call_id=clean["reviewer_call_id"], check_name=check_name, secrets=secrets)
+    check_runs = []
+    would_post_check_runs = []
+
+    def publish_review(family, call_id, reported, text, accepted):
+        check_fields = dict(
+            verdict="APPROVE" if accepted else "REWORK" if reported == "REWORK" else "ERROR",
+            summary=f"reported_verdict: {reported}\n{text}", reviewer_family=family,
+            reviewer_call_id=call_id, author_family=author_family or "unavailable", check_name=check_name)
+        payload = build_review_check_payload(head_sha, **check_fields, secrets=secrets)
+        if dry_run:
+            would_post_check_runs.append(payload)
+        else:
+            check_runs.append(post_review_check_run(
+                owner, repo, head_sha, **check_fields, review_app_token=review_app_token,
+                opener=opener, api_base=api_base, allowed_hosts=allowed_hosts,
+                timeout_s=timeout_s, payload=payload))
+
+    publish_review(reviewer_family, reviewer_call_id, verdict, summary, approved)
+    if two_family and approved:
+        approved = False
+        published_second = False
+        excluded = {author_family.casefold(), reviewer_family.casefold()}
+        candidates = (None,) if review_fn is not None else (
+            family for family in _second_review_families(resolved_agent_url, sov_agent_token, opener=agent_opener)
+            if family.casefold() not in excluded)
+        for candidate in candidates:
+            try:
+                _, family, call_id, reported, text, accepted = parse_review(
+                    request_review(round_number=2, candidate=candidate), second=True)
+            except Exception as exc:
+                failure_code = _resolve_error_code(exc, "run_review")
+                failure_step = "run_review"
+                continue
+            publish_review(family, call_id, reported, text, accepted)
+            published_second = True
+            approved = accepted
+            failure_code = failure_step = None
+            break
+        if not published_second:
+            publish_review("unavailable", "unavailable", "ERROR", "second_review_failed", False)
+    failure_info = {}
+    if not approved:
+        code = failure_code or "review_failed"
+        failure_info = {"error": code, "error_code": code, "step": failure_step or "run_review"}
+    result = {"ok": approved, "dry_run": dry_run, "owner": owner, "repo": repo, "pr": pr,
+              "head_sha": head_sha, **clean, **failure_info,
+              "tier": "two-family" if two_family else "one-review", "check_runs": check_runs,
+              "check_run": check_runs[0] if check_runs else None}
     if dry_run:
-        return _scrub({"ok": approved, "dry_run": True, "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, **clean, **failure_info, "check_run": None, "would_post_check_run": payload}, *secrets)
-    step = "post_review_check"
-    check = post_review_check_run(
-        owner, repo, head_sha, verdict="APPROVE" if approved else "ERROR",
-        summary=f"reported_verdict: {clean['verdict']}\n{clean['summary']}",
-        reviewer_family=clean["reviewer_family"], reviewer_call_id=clean["reviewer_call_id"],
-        review_app_token=review_app_token, check_name=check_name, opener=opener,
-        api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s, payload=payload)
-    return _scrub({"ok": approved, "dry_run": False, "owner": owner, "repo": repo, "pr": pr,
-                   "head_sha": head_sha, **clean, **failure_info, "check_run": check}, *secrets)
+        result.update(would_post_check_run=would_post_check_runs[0], would_post_check_runs=would_post_check_runs)
+    return _scrub(result, *secrets)
 
 
 def main(argv=None):
@@ -617,6 +799,8 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--agent-url", default=None)
     parser.add_argument("--require-author-binding", action="store_true")
+    parser.add_argument("--author-ledger-path", type=Path)
+    parser.add_argument("--seen-calls-path", type=Path)
     args = parser.parse_args(argv)
     step = "validate_args"
     try:
@@ -639,12 +823,23 @@ def main(argv=None):
             use_review_for_reads = False
         step = "load_tokens"
         agent_token = _token(args.sov_agent_token_file.read_text(encoding="ascii").strip())
-        require_author_binding = bool(getattr(args, "require_author_binding", False) or os.environ.get("SOVWORKS_REQUIRE_AUTHOR_BINDING", "").strip() == "1")
+        seen_calls_path = args.seen_calls_path
+        if seen_calls_path is None:
+            configured_path = os.environ.get("SOVWORKS_SEEN_CALLS_PATH")
+            if configured_path:
+                seen_calls_path = Path(configured_path)
+            elif Path("/var/lib/sovworks-review").is_dir():
+                seen_calls_path = Path("/var/lib/sovworks-review/author-call-bindings.json")
+
         def _run(review_token):
+            options = dict(review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base,
+                           mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url,
+                           require_author_binding=True, author_ledger_path=args.author_ledger_path,
+                           seen_calls_path=seen_calls_path)
             if use_review_for_reads:
-                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=review_token, review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base, mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url, require_author_binding=require_author_binding)
+                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=review_token, **options)
             with scoped_read_token(cmd=read_cmd, api_base=args.api_base) as token:
-                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=token, review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base, mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url, require_author_binding=require_author_binding)
+                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=token, **options)
         if args.review_app_token_file is None:
             with scoped_review_token(cmd=review_cmd, api_base=args.api_base) as review_token:
                 result = _run(review_token)

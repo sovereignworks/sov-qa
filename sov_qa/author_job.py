@@ -22,7 +22,7 @@ from .pr_picker import REVIEW_APP_ID, REVIEW_CHECK_NAME
 from .read_token import DEFAULT_AUTHOR_TOKEN_CMD, DEFAULT_READ_TOKEN_CMD, _base, _request, _scrub, _token, author_token, scoped_read_token
 from .review_job import extract_author_call_id, resolve_author_family_from_broker
 
-__all__ = ["AuthorJobError", "AgileClient", "MAX_REWORK_ROUNDS", "ALLOWLISTED_REPOS", "ALLOWED_REPOS", "apply_author_changes", "apply_author_response", "append_ledger_row", "build_author_prompt", "call_author_lane", "check_changed_paths", "commit_workspace", "count_rework_rounds", "create_commit", "evaluate_deadman_alerts", "extract_blocking_findings", "find_rework_candidates", "get_changed_paths", "main", "open_or_update_pr", "pick_next_stories", "prepare_workspace", "push_branch", "record_delivery", "run_author_job", "run_rework_cycle", "run_story_authoring", "select_next_story", "sync_merged_story", "update_pr_labels", "validate_agile_url", "write_prometheus_metrics"]
+__all__ = ["AuthorJobError", "AgileClient", "MAX_REWORK_ROUNDS", "ALLOWLISTED_REPOS", "ALLOWED_REPOS", "apply_author_changes", "apply_author_response", "append_ledger_row", "build_author_prompt", "call_author_lane", "check_changed_paths", "commit_workspace", "count_rework_rounds", "create_commit", "evaluate_deadman_alerts", "extract_blocking_findings", "extract_payload_paths", "find_rework_candidates", "get_changed_paths", "main", "open_or_update_pr", "pick_next_stories", "prepare_workspace", "push_branch", "record_delivery", "run_author_job", "run_rework_cycle", "run_story_authoring", "select_next_story", "sync_merged_story", "update_pr_labels", "validate_agile_url", "write_prometheus_metrics"]
 
 MAX_REWORK_ROUNDS = 3
 ALLOWLISTED_REPOS = frozenset({"sov-agent", "sov-agile", "sov-console", "sov-qa"})
@@ -31,7 +31,8 @@ AUTO_LABEL = "sovworks-auto"
 _DEFAULT_OWNER = "sovereignworks"
 _CALL_ID_RE = re.compile(r"[0-9a-fA-F]{32}")
 _STORY8_RE = re.compile(r"[0-9a-z_-]{4,16}")
-_PROTECTED_PREFIXES = (".github/", ".sov-qa/", "governance_pack/", "review_pack/")
+_PROTECTED_COMPONENTS = frozenset({".github", ".sov-qa", "governance_pack", "review_pack", "rules"})
+_FORBIDDEN_GIT_BASENAMES = frozenset({".gitattributes", ".gitmodules"})
 _PROTECTED_FILES = frozenset({"sov_qa/review_job.py", "sov_qa/run_job.py", "sov_qa/author_job.py", "sov_qa/pr_picker.py"})
 _MAX_JSON = 4 * 1024 * 1024
 
@@ -198,6 +199,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
 
+AGILE_STORY_STATUSES = frozenset({"todo", "in_progress", "review", "accepted", "parked"})
+
+
 class AgileClient:
     def __init__(self, base_url=None, token=None, *, agile_url=None, agile_token=None, opener=None, timeout_s=30.0, allowed_hosts=None):
         url = agile_url if agile_url is not None else base_url
@@ -226,7 +230,7 @@ class AgileClient:
     def list_ready_stories(self, label="sovworks-auto"):
         if not isinstance(label, str) or not label.strip():
             raise AuthorJobError("invalid_arguments", step="validate_args")
-        q = urllib.parse.urlencode({"label": label, "status": "ready", "archived": "false"})
+        q = urllib.parse.urlencode({"label": label, "status": "todo", "archived": "false"})
         data = self._request("GET", "/v1/backlog-stories/search?" + q)
         items = data
         if isinstance(data, dict):
@@ -362,7 +366,8 @@ def pick_next_stories(stories, open_prs=None, *, allowed_repos=None, repos=None,
         if AUTO_LABEL not in labels or "needs-mark" in labels or "parked" in labels:
             continue
         status = story.get("status")
-        if status != "ready" or story.get("archived", False) is not False:
+        if (status != "todo" or story.get("archived", False) is not False
+                or story.get("archived_at") is not None):
             continue
         repo = _story_target_repo(story)
         if repo is None or repo not in allow:
@@ -393,11 +398,30 @@ def _story8(story_id):
 
 def _run_cmd(cmd, *, cwd=None, runner=None, env=None, timeout_s=120.0, step="git"):
     try:
-        eff_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_TRACE") and key != "GIT_CURL_VERBOSE"}
+        env_keys = ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")
+        eff_env = {key: os.environ[key] for key in env_keys if key in os.environ}
+        eff_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        eff_env["GIT_TERMINAL_PROMPT"] = "0"
         if env is not None:
             eff_env.update(env)
+        cmd_list = list(cmd)
+        if cmd_list and cmd_list[0] == "git":
+            hardening = (
+                "core.hooksPath=" + os.devnull,
+                "core.fsmonitor=false",
+                "core.attributesFile=" + os.devnull,
+                "filter.lfs.smudge=",
+                "filter.lfs.clean=",
+                "filter.lfs.process=",
+            )
+            args = cmd_list[1:]
+            for setting in hardening:
+                if args[:2] == ["-c", setting]:
+                    del args[:2]
+            flags = [arg for setting in hardening for arg in ("-c", setting)]
+            cmd_list = ["git", *flags, *args]
         execute = subprocess.run if runner is None else runner
-        result = execute(list(cmd), cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout_s, check=False, shell=False, env=eff_env)
+        result = execute(cmd_list, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout_s, check=False, shell=False, env=eff_env)
         if isinstance(result, int):
             rc, out = result, ""
         else:
@@ -439,14 +463,16 @@ def prepare_workspace(mirror_root, repo, story_id, *, workspace_root=None, work_
     if ws.exists() and any(ws.iterdir()):
         raise AuthorJobError("workspace_exists", step="prepare_workspace")
     ws.parent.mkdir(parents=True, exist_ok=True)
-    _run_cmd(["git", "clone", str(mirror), str(ws)], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
-    _run_cmd(["git", "-C", str(ws), "fetch", "origin"], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+    git = ["git", "-c", "core.hooksPath=" + os.devnull]
+    _run_cmd([*git, "clone", str(mirror), str(ws)], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+    git_workspace = [*git, "-C", str(ws)]
+    _run_cmd([*git_workspace, "fetch", "origin"], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     do_rework = bool(rework or existing_branch)
     if do_rework:
-        _run_cmd(["git", "-C", str(ws), "fetch", "origin", "+refs/heads/" + br + ":refs/remotes/origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
-        _run_cmd(["git", "-C", str(ws), "checkout", "-B", br, "origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+        _run_cmd([*git_workspace, "fetch", "origin", "+refs/heads/" + br + ":refs/remotes/origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+        _run_cmd([*git_workspace, "checkout", "-B", br, "origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     else:
-        _run_cmd(["git", "-C", str(ws), "checkout", "-b", br, base_ref], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+        _run_cmd([*git_workspace, "checkout", "-b", br, base_ref], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     return ws
 
 def build_author_prompt(story, *, repo=None, sov_program_toml=None, workspace=None, blocking_findings=None, previous_check_summary=None, rework_findings=None, check_summary=None):
@@ -511,7 +537,7 @@ def _unwrap_payload(data):
         return cur
     return cur
 
-def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFAULT_OWNER, repo=None, target_repo=None, branch=None, story_id=None, prompt=None, author_family=None, family=None, deadline_s=600.0, timeout_s=30.0, opener=None, idempotency_key=None, poll_interval_s=0.0, max_polls=100):
+def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFAULT_OWNER, repo=None, target_repo=None, branch=None, story_id=None, prompt=None, author_family=None, family=None, deadline_s=600.0, timeout_s=30.0, opener=None, idempotency_key=None, poll_interval_s=2.0, max_polls=None):
     tok = sov_agent_token if sov_agent_token is not None else token
     base = _validate_agent_url(agent_url)
     try:
@@ -522,11 +548,22 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     if not trepo or _repo_suffix(repo or trepo) is None or not branch or not story_id or not isinstance(prompt, str):
         raise AuthorJobError("author_call_failed", step="call_author_lane")
     fam = author_family or family
-    select = {"capability": "code_author"}
+    select = {"review_tier": "top"}
     if fam:
         select["family"] = fam
     idem = idempotency_key or hashlib.sha256((str(story_id) + ":" + str(branch) + ":" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()).encode("utf-8")).hexdigest()
-    payload = {"schema_version": 1, "input_tiers": ["external_ok"], "target_repo": trepo, "target_branch": branch, "story_id": story_id, "select": select, "wait_s": 0, "deadline_s": deadline_s, "idempotency_key": idem, "prompt": prompt, "input": prompt}
+    payload = {
+        "prompt": prompt,
+        "select": select,
+        "input_tiers": ["external_ok"],
+        "idempotency_key": idem,
+        "wait_s": 0,
+        "deadline_s": deadline_s,
+        "target_repo": trepo,
+        "target_branch": branch,
+        "story_id": story_id,
+    }
+    deadline = time.monotonic() + deadline_s
     _, created = _broker_json("POST", base + "/v1/calls", tok, payload=payload, opener=opener, timeout_s=timeout_s)
     if not isinstance(created, dict):
         raise AuthorJobError("author_call_failed", step="call_author_lane")
@@ -540,12 +577,16 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     while state not in {"done", "completed", "success", "succeeded"}:
         if isinstance(state, str) and state in {"failed", "error", "cancelled", "canceled"}:
             raise AuthorJobError("author_call_failed", step="call_author_lane")
-        if polls >= max_polls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (max_polls is not None and polls >= max_polls):
             raise AuthorJobError("author_call_failed", step="call_author_lane")
-        polls += 1
         if poll_interval_s:
-            time.sleep(float(poll_interval_s))
-        _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=timeout_s, accepted=(200,))
+            time.sleep(min(float(poll_interval_s), remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AuthorJobError("author_call_failed", step="call_author_lane")
+        polls += 1
+        _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=min(timeout_s, remaining), accepted=(200,))
         if not isinstance(final, dict):
             raise AuthorJobError("author_call_failed", step="call_author_lane")
         state = final.get("state") or final.get("status")
@@ -556,7 +597,7 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     att_family = att.get("family") or att.get("author_family")
     if not isinstance(att_id, str) or _CALL_ID_RE.fullmatch(att_id.strip()) is None or not isinstance(att_family, str) or not att_family.strip():
         raise AuthorJobError("author_attestation_failed", step="call_author_lane")
-    if att.get("state") != "done" or att.get("caller") != "sovworks-run" or (fam is not None and att_family.strip() != fam):
+    if att.get("state") != "done" or att.get("caller") != "sovworks-author" or (fam is not None and att_family.strip() != fam):
         raise AuthorJobError("author_attestation_failed", step="call_author_lane")
     if _CALL_ID_RE.fullmatch(call_id) is None or att_id.strip().lower() != call_id.lower():
         raise AuthorJobError("author_attestation_failed", step="call_author_lane")
@@ -575,6 +616,8 @@ def _safe_rel_path(workspace, rel):
     if os.path.isabs(rel):
         raise AuthorJobError("invalid_author_path", step="apply_author_changes")
     parts = rel.split("/")
+    if parts[-1].casefold() in _FORBIDDEN_GIT_BASENAMES:
+        raise AuthorJobError("invalid_author_path", step="apply_author_changes")
     if any(p.lower() in {"", ".", "..", ".git"} or "\x00" in p for p in parts):
         raise AuthorJobError("invalid_author_path", step="apply_author_changes")
     root = Path(workspace).resolve()
@@ -592,67 +635,81 @@ def _safe_rel_path(workspace, rel):
         raise AuthorJobError("invalid_author_path", step="apply_author_changes") from None
     return target
 
-def apply_author_changes(workspace, payload):
+def _payload_changes(payload):
     data = _unwrap_payload(payload)
-    if isinstance(data, str):
-        raise AuthorJobError("invalid_author_response", step="apply_author_changes")
     if not isinstance(data, dict):
         raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-    files = data.get("files") or {}
-    edits = data.get("edits") or {}
+    files = data.get("files", {})
+    edits = data.get("edits", {})
     if not isinstance(files, dict) or not isinstance(edits, dict):
         raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-    changed = []
+    return files, edits
+
+
+def extract_payload_paths(payload) -> list[str]:
+    files, edits = _payload_changes(payload)
+    return list(dict.fromkeys([*files, *edits]))
+
+
+def apply_author_changes(workspace, payload):
+    files, edits = _payload_changes(payload)
     root = Path(workspace)
     if not root.is_dir():
         raise AuthorJobError("invalid_author_response", step="apply_author_changes")
+    targets = {rel: _safe_rel_path(root, rel) for rel in dict.fromkeys([*files, *edits])}
+    pending = {}
     for rel, content in files.items():
         if not isinstance(content, str):
             raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-        target = _safe_rel_path(root, rel)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.parent.is_symlink() or not str(target.parent.resolve()).startswith(str(root.resolve())):
-            raise AuthorJobError("invalid_author_path", step="apply_author_changes")
-        target.write_text(content, encoding="utf-8")
-        changed.append(rel)
+        pending[rel] = content
     for rel, ops in edits.items():
         if not isinstance(ops, list):
             raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-        target = _safe_rel_path(root, rel)
-        if not target.is_file():
+        target = targets[rel]
+        if rel in pending:
+            text = pending[rel].replace("\r\n", "\n").replace("\r", "\n")
+        elif target.is_file():
+            text = target.read_text(encoding="utf-8")
+        else:
             raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-        text = target.read_text(encoding="utf-8")
         for op in ops:
             if not isinstance(op, dict) or not isinstance(op.get("old"), str) or not isinstance(op.get("new"), str) or text.count(op["old"]) != 1:
                 raise AuthorJobError("invalid_author_response", step="apply_author_changes")
             text = text.replace(op["old"], op["new"], 1)
-        target.write_text(text, encoding="utf-8")
-        if rel not in changed:
-            changed.append(rel)
-    return changed
+        pending[rel] = text
+    for rel, content in pending.items():
+        target = targets[rel]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return list(pending)
 
 apply_author_response = apply_author_changes
 apply_structured_response = apply_author_changes
 
-def check_changed_paths(changed_paths, story=None, *, labels=None, story_labels=None):
+def check_changed_paths(changed_paths, story=None, *, labels=None, story_labels=None, repo=None):
     if changed_paths is None or (isinstance(changed_paths, (list, tuple)) and len(changed_paths) == 0):
         raise AuthorJobError("empty_author_diff", step="check_changed_paths")
     if not isinstance(changed_paths, (list, tuple)):
         raise AuthorJobError("invalid_changed_paths", step="check_changed_paths")
     labs = list(labels or story_labels or (_story_labels(story) if isinstance(story, dict) else []))
     needs_mark = "needs-mark-merge" in labs
+    repo_name = _repo_suffix(repo) if repo else None
+    gate_code_allowed = "gate-code" in labs and (repo_name == "sov-qa" or "repo:sov-qa" in labs)
     out = []
     for raw in changed_paths:
         if not isinstance(raw, str) or not raw:
             raise AuthorJobError("protected_path_requires_mark_merge", step="check_changed_paths")
         norm = raw.replace("\\", "/")
-        parts = norm.split("/")
+        parts = norm.casefold().split("/")
+        if parts[-1] in _FORBIDDEN_GIT_BASENAMES:
+            raise AuthorJobError("invalid_author_path", step="check_changed_paths")
+        if parts[:2] == [".github", "workflows"]:
+            raise AuthorJobError("workflow_path_forbidden", step="check_changed_paths")
         if norm.startswith("/") or any(p in {"", ".", ".."} for p in parts):
             raise AuthorJobError("protected_path_requires_mark_merge", step="check_changed_paths")
-        if norm == ".github/workflows" or norm.startswith(".github/workflows/"):
-            raise AuthorJobError("workflow_path_forbidden", step="check_changed_paths")
-        protected = norm in _PROTECTED_FILES or any(norm == p.rstrip("/") or norm.startswith(p) for p in _PROTECTED_PREFIXES)
-        if protected and not needs_mark:
+        protected_dir = not _PROTECTED_COMPONENTS.isdisjoint(parts)
+        gate_code = norm.startswith("sov_qa/") or norm in _PROTECTED_FILES
+        if not needs_mark and (protected_dir or (gate_code and not gate_code_allowed)):
             raise AuthorJobError("protected_path_requires_mark_merge", step="check_changed_paths")
         out.append(norm)
     if not out:
@@ -667,10 +724,11 @@ def create_commit(workspace, *, author_call_id, story_id, message=None, runner=N
     if not isinstance(author_call_id, str) or _CALL_ID_RE.fullmatch(author_call_id.strip()) is None:
         raise AuthorJobError("invalid_author_call_id", step="create_commit")
     cid = author_call_id.strip()
-    _run_cmd(["git", "-C", str(workspace), "add", "-A"], runner=runner, step="create_commit")
+    git_workspace = ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(workspace)]
+    _run_cmd([*git_workspace, "add", "-A"], runner=runner, step="create_commit")
     subject = message or ("SovWorks author " + str(story_id))
     trailers = "Sov-Author-Call-Id: " + cid + "\nSov-Story-Id: " + str(story_id)
-    _run_cmd(["git", "-C", str(workspace), "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false", "-c", "user.name=SovWorks Author", "-c", "user.email=sovworks-author@localhost", "commit", "-m", subject, "-m", trailers], runner=runner, step="create_commit")
+    _run_cmd([*git_workspace, "-c", "commit.gpgSign=false", "-c", "user.name=SovWorks Author", "-c", "user.email=sovworks-author@localhost", "commit", "-m", subject, "-m", trailers], runner=runner, step="create_commit")
     sha = _run_cmd(["git", "-C", str(workspace), "rev-parse", "HEAD"], runner=runner, step="create_commit").strip()
     return sha
 
@@ -687,7 +745,7 @@ def push_branch(workspace, owner, repo, branch, *, author_token_cmd=DEFAULT_AUTH
         basic = _b64.b64encode(("x-access-token:" + tok).encode("utf-8")).decode("ascii")
         env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0": "Authorization: Basic " + basic}
         url = "https://github.com/" + owner + "/" + repo_name + ".git"
-        _run_cmd(["git", "-C", str(workspace), "-c", "core.hooksPath=" + os.devnull, "-c", "http.followRedirects=false", "push", url, "HEAD:refs/heads/" + branch], runner=runner, env=env, step="push_branch")
+        _run_cmd(["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(workspace), "-c", "http.followRedirects=false", "push", url, "HEAD:refs/heads/" + branch], runner=runner, env=env, step="push_branch")
     return True
 
 def open_or_update_pr(owner, repo, branch, *, github_token, title, body, labels=None, base_branch="main", opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0):
@@ -939,6 +997,20 @@ def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=
         return {"ok": True, "dry_run": True, "action": "would_author", "story_id": story_id, "repo": repo_name, "branch": branch, "pr": None}
     if mirror_root is None:
         raise AuthorJobError("workspace_failed", step="prepare_workspace")
+    if agile_client is not None and not story.get("body") and not story.get("description") and not story.get("acceptance_criteria"):
+        detail = agile_client.get_story(str(story_id))
+        merged_story = {**detail, **story}
+        if "labels" in detail and "labels" in story:
+            labels = []
+            for source in (detail, story):
+                source_labels = source.get("labels") or []
+                if isinstance(source_labels, str):
+                    source_labels = [source_labels]
+                for label in source_labels:
+                    if label not in labels:
+                        labels.append(label)
+            merged_story["labels"] = labels
+        story = merged_story
     ws = prepare_workspace(mirror_root, repo_name, str(story_id), workspace_root=workspace_root, runner=runner)
     prompt = build_author_prompt(story, repo=repo_name, workspace=ws)
     if author_call_fn is not None:
@@ -951,14 +1023,12 @@ def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=
         cid, fam, payload = _normalize_lane_result(res)
     if not isinstance(cid, str) or _CALL_ID_RE.fullmatch(cid.strip()) is None:
         raise AuthorJobError("invalid_author_call_id", step="call_author_lane")
-    applied = apply_author_changes(ws, payload)
-    check_changed_paths(applied, story=story)
-    check_changed_paths(get_changed_paths(ws, runner=runner), story=story)
+    check_changed_paths(extract_payload_paths(payload), story=story, repo=repo_name)
+    apply_author_changes(ws, payload)
+    check_changed_paths(get_changed_paths(ws, runner=runner), story=story, repo=repo_name)
     head_sha = create_commit(ws, author_call_id=cid, story_id=str(story_id), runner=runner)
     push_branch(ws, owner, repo_name, branch, author_token_cmd=author_token_cmd, runner=runner, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts)
-    labs = [AUTO_LABEL]
-    if "needs-mark-merge" in _story_labels(story):
-        labs.append("needs-mark-merge")
+    labs = ["needs-mark-merge"] if "needs-mark-merge" in _story_labels(story) else [AUTO_LABEL]
     title = _text(story.get("title")) or ("SovWorks " + str(story_id))
     body = title + "\n\nStory-Id: " + str(story_id) + "\nSov-Author-Call-Id: " + cid + "\nSov-Story-Id: " + str(story_id) + "\n"
     with author_token(repo_name, helper_cmd=author_token_cmd, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts) as pr_tok:
@@ -1068,9 +1138,9 @@ def run_rework_cycle(owner=_DEFAULT_OWNER, repo=None, pr=None, *, pr_data=None, 
         raise AuthorJobError("invalid_author_call_id", step="call_author_lane")
     if isinstance(orig_call, str) and cid.strip().lower() == orig_call.strip().lower():
         raise AuthorJobError("author_attestation_failed", step="rework")
-    applied = apply_author_changes(ws, payload)
-    check_changed_paths(applied, labels=labs)
-    check_changed_paths(get_changed_paths(ws, runner=runner), labels=labs)
+    check_changed_paths(extract_payload_paths(payload), labels=labs, repo=repo_name)
+    apply_author_changes(ws, payload)
+    check_changed_paths(get_changed_paths(ws, runner=runner), labels=labs, repo=repo_name)
     new_head = create_commit(ws, author_call_id=cid, story_id=str(sid), runner=runner)
     push_branch(ws, owner, repo_name, head_ref, author_token_cmd=author_token_cmd, runner=runner, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts)
     with author_token(repo_name, helper_cmd=author_token_cmd, opener=opener or github_opener, api_base=api_base, allowed_hosts=allowed_hosts) as tok:

@@ -560,10 +560,8 @@ class PipelineUnmockedContractTests(unittest.TestCase):
                 self.assertIn("tier2_governance", json.dumps(outcome2))
 
     def test_unmocked_forbidden_repo_and_protected_path_blocked(self):
-        for repo in ("gateway-checks", "sov-qa"):
-            with self.subTest(repo=repo):
-                with self.assertRaises(RunJobError):
-                    self._run_job(repo=repo, files=["src/hello.py"], verdict="GO")
+        with self.assertRaises(RunJobError):
+            self._run_job(repo="gateway-checks", files=["src/hello.py"], verdict="GO")
         for path in (".github/workflows/ci.yml", ".sov-qa/approved-behaviour-changes"):
             with self.subTest(path=path):
                 with self.assertRaises(RunJobError):

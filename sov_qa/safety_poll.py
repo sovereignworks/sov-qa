@@ -351,7 +351,8 @@ def main(argv=None):
                 return run_review_job_for_pr(candidate["owner"], candidate["repo"], candidate["pr"],
                     read_token=read_token, dry_run=dry_run, review_app_token=review_token, sov_agent_token=agent_token,
                     expected_head_sha=candidate["head_sha"], api_base=args.api_base,
-                    mirror_root=args.mirror_root, agent_url=args.agent_url)
+                    mirror_root=args.mirror_root, agent_url=args.agent_url, require_author_binding=True,
+                    seen_calls_path=args.state_path.parent / "author-call-bindings.json")
             if args.read_token_cmd == "review-token":
                 sweep_token = review_token
                 sweep_cmd = None

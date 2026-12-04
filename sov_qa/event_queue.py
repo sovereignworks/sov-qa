@@ -14,7 +14,7 @@ __all__ = ['EventQueueError', 'NOTIFY_CHANNEL', 'DEFAULT_DEDUPE_TTL_S', 'DEFAULT
 NOTIFY_CHANNEL = 'sovworks_repo_dirty'
 DEFAULT_DEDUPE_TTL_S = 86400.0
 DEFAULT_POLL_FALLBACK_S = 2.0
-_FORBIDDEN = frozenset({'gateway-checks', 'sov-qa'})
+_FORBIDDEN = frozenset({'gateway-checks'})
 _REPO_RE = re.compile(r'[a-z0-9-]+')
 
 class EventQueueError(RuntimeError):

@@ -12,7 +12,7 @@ from sov_qa import pr_picker, run_job
 
 OWNER = "test-owner"
 REPO = "sov-agent"
-FORBIDDEN_REPO = "sov-qa"
+FORBIDDEN_REPO = "gateway-checks"
 PR = 42
 HEAD_SHA = "1234567890abcdef1234567890abcdef12345678"
 MERGED_SHA = "abcdef1234567890abcdef1234567890abcdef12"
