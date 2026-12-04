@@ -282,7 +282,7 @@ def _validate_author_binding(data, *, expected_caller=None, expected_repo=None, 
     if isinstance(clock_skew_s, bool) or not isinstance(clock_skew_s, (int, float)) or not math.isfinite(float(clock_skew_s)):
         fail()
     if require_binding:
-        if expected_caller != "sovworks-run" or expected_repo is None or expected_branch is None or head_commit_ts is None or clock_skew_s != 0:
+        if expected_caller != "sovworks-author" or expected_repo is None or expected_branch is None or head_commit_ts is None or clock_skew_s != 0:
             fail()
         caller = data.get("caller")
         trepo = data.get("target_repo")
@@ -509,13 +509,13 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 raise ReviewJobError("author_attestation_failed", step="author_attestation")
         def _call_custom(fn):
             try:
-                return fn(author_call_id, expected_caller="sovworks-run", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
+                return fn(author_call_id, expected_caller="sovworks-author", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
             except TypeError:
                 if require_author_binding:
                     raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
                 return fn(author_call_id)
         def _call_broker():
-            return resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener, expected_caller="sovworks-run", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
+            return resolve_author_family_from_broker(author_call_id, agent_url=resolved_agent_url, sov_agent_token=sov_agent_token, opener=agent_opener, expected_caller="sovworks-author", expected_repo=f"{owner}/{repo}", expected_branch=pr_head_ref, head_commit_ts=head_commit_ts, clock_skew_s=0.0, require_binding=require_author_binding)
         if review_fn is None:
             if not author_call_id:
                 raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")

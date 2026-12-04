@@ -38,7 +38,7 @@ LEDGER_KEYS = set('timestamp action story_id repo branch pr head_sha author_call
 
 
 def story(repo=REPO, **overrides):
-    return dict({'id': STORY, 'target_repo': repo, 'status': 'ready',
+    return dict({'id': STORY, 'target_repo': repo, 'status': 'todo',
                  'labels': ['sovworks-auto'], 'title': 'Author test'}, **overrides)
 
 
@@ -84,7 +84,7 @@ class ContractCase(unittest.TestCase):
         self.url = 'http://127.0.0.1:' + str(self.server.server_port)
         self.agile = author.AgileClient(self.url, AGILE, allowed_hosts=HOSTS)
         self.attestation = {'id': CALL, 'state': 'done', 'family': FAMILY,
-                            'caller': 'sovworks-run', 'target_repo': OWNER + '/' + REPO,
+                            'caller': 'sovworks-author', 'target_repo': OWNER + '/' + REPO,
                             'target_branch': BRANCH, 'story_id': STORY, 'finished_at': 100}
         self.known_call_ids = {CALL}
         self.family_by_call = {}
@@ -150,7 +150,7 @@ class ContractCase(unittest.TestCase):
     def test_b1_bound_and_fail_closed(self):
         baseline = dict(self.attestation)
         binding = dict(agent_url=self.url, sov_agent_token=AGENT,
-                       expected_caller='sovworks-run', expected_repo=OWNER + '/' + REPO,
+                       expected_caller='sovworks-author', expected_repo=OWNER + '/' + REPO,
                        expected_branch=BRANCH, head_commit_ts=100, require_binding=True)
         for repo, finished in ((OWNER + '/' + REPO, 100), (REPO, 99.5)):
             with self.subTest(repo=repo, finished=finished):
@@ -202,7 +202,7 @@ class ContractCase(unittest.TestCase):
             with read_token.author_token(REPO, **options) as token:
                 self.assertEqual(token, TOKEN)
         self.assertNotIn(TOKEN, ''.join(traceback.format_exception(caught.exception)))
-        self.assert_revocations(3)
+        self.assert_revocations(4)
 
     def test_agile_intake_caps_and_merged_delivery(self):
         self.ready = [story('outside'), story('other/sov-agent'), story('sov-agent', status='accepted'),
@@ -210,7 +210,7 @@ class ContractCase(unittest.TestCase):
                       story('sov-agile'), story('sov-console')]
         ready = self.agile.list_ready_stories()
         query = self.requests('GET', BACKLOG + 'search')[0][4]
-        self.assertEqual(parse_qs(query), {'label': ['sovworks-auto'], 'status': ['ready'], 'archived': ['false']})
+        self.assertEqual(parse_qs(query), {'label': ['sovworks-auto'], 'status': ['todo'], 'archived': ['false']})
         self.assertEqual(author.pick_next_stories(ready), [self.ready[3], self.ready[4]])
         active = {'repo': REPO, 'head': {'ref': BRANCH}, 'labels': ['sovworks-auto']}
         self.assertEqual(author.pick_next_stories(ready, [active]), [self.ready[4]])
@@ -310,7 +310,7 @@ class ContractCase(unittest.TestCase):
         request = self.calls[0]
         self.assertEqual({k: request[k] for k in ('target_repo', 'target_branch', 'story_id')},
                          {'target_repo': OWNER + '/' + REPO, 'target_branch': BRANCH, 'story_id': STORY})
-        self.assertEqual(request['select'], {'capability': 'code_author'})
+        self.assertEqual(request['select'], {'review_tier': 'top'})
         self.assertEqual(self.pr['head'], BRANCH)
         self.assertIn('Sov-Story-Id: ' + STORY, self.pr['body'].splitlines())
         self.assertIn('Sov-Author-Call-Id: ' + result['author_call_id'], self.pr['body'].splitlines())
@@ -415,9 +415,9 @@ class ContractCase(unittest.TestCase):
                 self.assertEqual(len(post_indexes), 1)
                 self.assertLess(attestation_indexes[0], post_indexes[0])
                 self.assertEqual(round_requests[post_indexes[0]][2]['select'],
-                                 {'capability': 'code_author', 'family': 'openai'})
+                                 {'review_tier': 'top', 'family': 'openai'})
                 self.assertEqual((result['action'], result['rework_round']), ('reworked', round_number))
-                self.assertEqual(self.calls[-1]['select'], {'capability': 'code_author', 'family': 'openai'})
+                self.assertEqual(self.calls[-1]['select'], {'review_tier': 'top', 'family': 'openai'})
                 self.assertEqual(self.calls[-1]['target_branch'], BRANCH)
                 self.assertEqual(self.calls[-1]['story_id'], STORY)
                 cid = result['author_call_id']

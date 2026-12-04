@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +23,9 @@ DEFAULT_AUTHOR_TOKEN_CMD = ("/usr/local/sbin/sovworks-author-token",)
 DEFAULT_MIRROR_ROOT = "/var/lib/sovworks/mirrors/sovereignworks"
 ALLOWED_API_HOSTS = frozenset({"api.github.com"})
 _MAX_JSON = 4 * 1024 * 1024
+MIN_AUTHOR_TOKEN_TIMEOUT_S = 15.0
+_AUTHOR_TOKEN_LOCK = threading.Lock()
+_ACTIVE_AUTHOR_TOKEN_REPOS: set[str] = set()
 
 
 class ReadTokenError(RuntimeError):
@@ -149,7 +153,14 @@ def mint_review_token(*, cmd=None, timeout_s=15.0) -> str:
         raise ReadTokenError("review_token_mint_failed") from None
 
 
-def mint_author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=15.0, runner=None) -> str:
+def _validate_author_token_timeout(timeout_s):
+    if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+            or not MIN_AUTHOR_TOKEN_TIMEOUT_S <= timeout_s < float("inf")):
+        raise ReadTokenError("author_token_failed")
+
+
+def mint_author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=20.0, runner=None) -> str:
+    _validate_author_token_timeout(timeout_s)
     try:
         if not isinstance(repo, str) or not repo.strip() or any(ch.isspace() or ord(ch) < 33 or ord(ch) == 127 for ch in repo):
             raise ValueError
@@ -160,8 +171,6 @@ def mint_author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=15
         if not isinstance(command, (list, tuple)) or not command:
             raise ValueError
         if any(not isinstance(part, str) or not part or "\x00" in part for part in command):
-            raise ValueError
-        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
             raise ValueError
         full_cmd = list(command) + [repo_name]
         effective_runner = runner if runner is not None else subprocess.run
@@ -194,6 +203,21 @@ def revoke_installation_token(token: str, *, opener=None, api_base="https://api.
         raise ReadTokenError("read_token_revoke_failed") from None
 
 
+def revoke_author_token(token: str, *, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=20.0) -> bool:
+    try:
+        base = _base(api_base, allowed_hosts)
+    except Exception:
+        raise ReadTokenError("author_token_failed") from None
+    for _ in range(2):
+        try:
+            _request("DELETE", base + "/installation/token", token, opener=opener,
+                     timeout_s=timeout_s, accepted=(204,))
+            return True
+        except Exception:
+            continue
+    raise ReadTokenError("author_token_failed")
+
+
 @contextmanager
 def scoped_read_token(*, cmd=None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=15.0):
     try:
@@ -218,26 +242,39 @@ def scoped_read_token(*, cmd=None, opener=None, api_base="https://api.github.com
 
 
 @contextmanager
-def author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=15.0, runner=None, opener=None, api_base="https://api.github.com", allowed_hosts=None):
+def author_token(repo, *, helper_cmd=DEFAULT_AUTHOR_TOKEN_CMD, timeout_s=20.0, runner=None, opener=None, api_base="https://api.github.com", allowed_hosts=None):
+    _validate_author_token_timeout(timeout_s)
     try:
         _base(api_base, allowed_hosts)
+        if not isinstance(repo, str):
+            raise ValueError
+        repo_key = repo.strip().rsplit("/", 1)[-1]
     except Exception:
         raise ReadTokenError("author_token_failed") from None
-    token = mint_author_token(repo, helper_cmd=helper_cmd, timeout_s=timeout_s, runner=runner)
-    body_error = None
+    with _AUTHOR_TOKEN_LOCK:
+        if repo_key in _ACTIVE_AUTHOR_TOKEN_REPOS:
+            raise ReadTokenError("author_token_already_active")
+        _ACTIVE_AUTHOR_TOKEN_REPOS.add(repo_key)
     try:
-        yield token
-    except BaseException as exc:
-        body_error = exc
-        raise
-    finally:
+        token = mint_author_token(repo, helper_cmd=helper_cmd, timeout_s=timeout_s, runner=runner)
+        body_error = None
         try:
-            if revoke_installation_token(token, opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s) is not True:
-                raise ReadTokenError("author_token_failed")
-        except BaseException:
-            if body_error is None:
-                raise ReadTokenError("author_token_failed") from None
-            body_error.add_note("author_token_failed")
+            yield token
+        except BaseException as exc:
+            body_error = exc
+            raise
+        finally:
+            try:
+                if revoke_author_token(token, opener=opener, api_base=api_base,
+                                       allowed_hosts=allowed_hosts, timeout_s=timeout_s) is not True:
+                    raise ReadTokenError("author_token_failed")
+            except BaseException:
+                if body_error is None:
+                    raise ReadTokenError("author_token_failed") from None
+                body_error.add_note("author_token_failed")
+    finally:
+        with _AUTHOR_TOKEN_LOCK:
+            _ACTIVE_AUTHOR_TOKEN_REPOS.discard(repo_key)
 
 
 scoped_author_token = author_token

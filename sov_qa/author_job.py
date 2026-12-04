@@ -198,6 +198,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "redirect_refused", headers, fp)
 
+AGILE_STORY_STATUSES = frozenset({"todo", "in_progress", "review", "accepted", "parked"})
+
+
 class AgileClient:
     def __init__(self, base_url=None, token=None, *, agile_url=None, agile_token=None, opener=None, timeout_s=30.0, allowed_hosts=None):
         url = agile_url if agile_url is not None else base_url
@@ -226,7 +229,7 @@ class AgileClient:
     def list_ready_stories(self, label="sovworks-auto"):
         if not isinstance(label, str) or not label.strip():
             raise AuthorJobError("invalid_arguments", step="validate_args")
-        q = urllib.parse.urlencode({"label": label, "status": "ready", "archived": "false"})
+        q = urllib.parse.urlencode({"label": label, "status": "todo", "archived": "false"})
         data = self._request("GET", "/v1/backlog-stories/search?" + q)
         items = data
         if isinstance(data, dict):
@@ -362,7 +365,8 @@ def pick_next_stories(stories, open_prs=None, *, allowed_repos=None, repos=None,
         if AUTO_LABEL not in labels or "needs-mark" in labels or "parked" in labels:
             continue
         status = story.get("status")
-        if status != "ready" or story.get("archived", False) is not False:
+        if (status != "todo" or story.get("archived", False) is not False
+                or story.get("archived_at") is not None):
             continue
         repo = _story_target_repo(story)
         if repo is None or repo not in allow:
@@ -393,11 +397,29 @@ def _story8(story_id):
 
 def _run_cmd(cmd, *, cwd=None, runner=None, env=None, timeout_s=120.0, step="git"):
     try:
-        eff_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_TRACE") and key != "GIT_CURL_VERBOSE"}
+        env_keys = ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")
+        eff_env = {key: os.environ[key] for key in env_keys if key in os.environ}
+        eff_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        eff_env["GIT_TERMINAL_PROMPT"] = "0"
         if env is not None:
             eff_env.update(env)
+        cmd_list = list(cmd)
+        if cmd_list and cmd_list[0] == "git":
+            hardening = (
+                "core.hooksPath=" + os.devnull,
+                "core.fsmonitor=false",
+                "filter.lfs.smudge=",
+                "filter.lfs.clean=",
+                "filter.lfs.process=",
+            )
+            args = cmd_list[1:]
+            for setting in hardening:
+                if args[:2] == ["-c", setting]:
+                    del args[:2]
+            flags = [arg for setting in hardening for arg in ("-c", setting)]
+            cmd_list = ["git", *flags, *args]
         execute = subprocess.run if runner is None else runner
-        result = execute(list(cmd), cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout_s, check=False, shell=False, env=eff_env)
+        result = execute(cmd_list, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout_s, check=False, shell=False, env=eff_env)
         if isinstance(result, int):
             rc, out = result, ""
         else:
@@ -439,14 +461,16 @@ def prepare_workspace(mirror_root, repo, story_id, *, workspace_root=None, work_
     if ws.exists() and any(ws.iterdir()):
         raise AuthorJobError("workspace_exists", step="prepare_workspace")
     ws.parent.mkdir(parents=True, exist_ok=True)
-    _run_cmd(["git", "clone", str(mirror), str(ws)], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
-    _run_cmd(["git", "-C", str(ws), "fetch", "origin"], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+    git = ["git", "-c", "core.hooksPath=" + os.devnull]
+    _run_cmd([*git, "clone", str(mirror), str(ws)], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+    git_workspace = [*git, "-C", str(ws)]
+    _run_cmd([*git_workspace, "fetch", "origin"], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     do_rework = bool(rework or existing_branch)
     if do_rework:
-        _run_cmd(["git", "-C", str(ws), "fetch", "origin", "+refs/heads/" + br + ":refs/remotes/origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
-        _run_cmd(["git", "-C", str(ws), "checkout", "-B", br, "origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+        _run_cmd([*git_workspace, "fetch", "origin", "+refs/heads/" + br + ":refs/remotes/origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+        _run_cmd([*git_workspace, "checkout", "-B", br, "origin/" + br], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     else:
-        _run_cmd(["git", "-C", str(ws), "checkout", "-b", br, base_ref], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
+        _run_cmd([*git_workspace, "checkout", "-b", br, base_ref], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     return ws
 
 def build_author_prompt(story, *, repo=None, sov_program_toml=None, workspace=None, blocking_findings=None, previous_check_summary=None, rework_findings=None, check_summary=None):
@@ -511,7 +535,7 @@ def _unwrap_payload(data):
         return cur
     return cur
 
-def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFAULT_OWNER, repo=None, target_repo=None, branch=None, story_id=None, prompt=None, author_family=None, family=None, deadline_s=600.0, timeout_s=30.0, opener=None, idempotency_key=None, poll_interval_s=0.0, max_polls=100):
+def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFAULT_OWNER, repo=None, target_repo=None, branch=None, story_id=None, prompt=None, author_family=None, family=None, deadline_s=600.0, timeout_s=30.0, opener=None, idempotency_key=None, poll_interval_s=2.0, max_polls=None):
     tok = sov_agent_token if sov_agent_token is not None else token
     base = _validate_agent_url(agent_url)
     try:
@@ -522,11 +546,22 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     if not trepo or _repo_suffix(repo or trepo) is None or not branch or not story_id or not isinstance(prompt, str):
         raise AuthorJobError("author_call_failed", step="call_author_lane")
     fam = author_family or family
-    select = {"capability": "code_author"}
+    select = {"review_tier": "top"}
     if fam:
         select["family"] = fam
     idem = idempotency_key or hashlib.sha256((str(story_id) + ":" + str(branch) + ":" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()).encode("utf-8")).hexdigest()
-    payload = {"schema_version": 1, "input_tiers": ["external_ok"], "target_repo": trepo, "target_branch": branch, "story_id": story_id, "select": select, "wait_s": 0, "deadline_s": deadline_s, "idempotency_key": idem, "prompt": prompt, "input": prompt}
+    payload = {
+        "prompt": prompt,
+        "select": select,
+        "input_tiers": ["external_ok"],
+        "idempotency_key": idem,
+        "wait_s": 0,
+        "deadline_s": deadline_s,
+        "target_repo": trepo,
+        "target_branch": branch,
+        "story_id": story_id,
+    }
+    deadline = time.monotonic() + deadline_s
     _, created = _broker_json("POST", base + "/v1/calls", tok, payload=payload, opener=opener, timeout_s=timeout_s)
     if not isinstance(created, dict):
         raise AuthorJobError("author_call_failed", step="call_author_lane")
@@ -540,12 +575,16 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     while state not in {"done", "completed", "success", "succeeded"}:
         if isinstance(state, str) and state in {"failed", "error", "cancelled", "canceled"}:
             raise AuthorJobError("author_call_failed", step="call_author_lane")
-        if polls >= max_polls:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (max_polls is not None and polls >= max_polls):
             raise AuthorJobError("author_call_failed", step="call_author_lane")
-        polls += 1
         if poll_interval_s:
-            time.sleep(float(poll_interval_s))
-        _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=timeout_s, accepted=(200,))
+            time.sleep(min(float(poll_interval_s), remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AuthorJobError("author_call_failed", step="call_author_lane")
+        polls += 1
+        _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=min(timeout_s, remaining), accepted=(200,))
         if not isinstance(final, dict):
             raise AuthorJobError("author_call_failed", step="call_author_lane")
         state = final.get("state") or final.get("status")
@@ -556,7 +595,7 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     att_family = att.get("family") or att.get("author_family")
     if not isinstance(att_id, str) or _CALL_ID_RE.fullmatch(att_id.strip()) is None or not isinstance(att_family, str) or not att_family.strip():
         raise AuthorJobError("author_attestation_failed", step="call_author_lane")
-    if att.get("state") != "done" or att.get("caller") != "sovworks-run" or (fam is not None and att_family.strip() != fam):
+    if att.get("state") != "done" or att.get("caller") != "sovworks-author" or (fam is not None and att_family.strip() != fam):
         raise AuthorJobError("author_attestation_failed", step="call_author_lane")
     if _CALL_ID_RE.fullmatch(call_id) is None or att_id.strip().lower() != call_id.lower():
         raise AuthorJobError("author_attestation_failed", step="call_author_lane")
@@ -667,10 +706,11 @@ def create_commit(workspace, *, author_call_id, story_id, message=None, runner=N
     if not isinstance(author_call_id, str) or _CALL_ID_RE.fullmatch(author_call_id.strip()) is None:
         raise AuthorJobError("invalid_author_call_id", step="create_commit")
     cid = author_call_id.strip()
-    _run_cmd(["git", "-C", str(workspace), "add", "-A"], runner=runner, step="create_commit")
+    git_workspace = ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(workspace)]
+    _run_cmd([*git_workspace, "add", "-A"], runner=runner, step="create_commit")
     subject = message or ("SovWorks author " + str(story_id))
     trailers = "Sov-Author-Call-Id: " + cid + "\nSov-Story-Id: " + str(story_id)
-    _run_cmd(["git", "-C", str(workspace), "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgSign=false", "-c", "user.name=SovWorks Author", "-c", "user.email=sovworks-author@localhost", "commit", "-m", subject, "-m", trailers], runner=runner, step="create_commit")
+    _run_cmd([*git_workspace, "-c", "commit.gpgSign=false", "-c", "user.name=SovWorks Author", "-c", "user.email=sovworks-author@localhost", "commit", "-m", subject, "-m", trailers], runner=runner, step="create_commit")
     sha = _run_cmd(["git", "-C", str(workspace), "rev-parse", "HEAD"], runner=runner, step="create_commit").strip()
     return sha
 
@@ -687,7 +727,7 @@ def push_branch(workspace, owner, repo, branch, *, author_token_cmd=DEFAULT_AUTH
         basic = _b64.b64encode(("x-access-token:" + tok).encode("utf-8")).decode("ascii")
         env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader", "GIT_CONFIG_VALUE_0": "Authorization: Basic " + basic}
         url = "https://github.com/" + owner + "/" + repo_name + ".git"
-        _run_cmd(["git", "-C", str(workspace), "-c", "core.hooksPath=" + os.devnull, "-c", "http.followRedirects=false", "push", url, "HEAD:refs/heads/" + branch], runner=runner, env=env, step="push_branch")
+        _run_cmd(["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(workspace), "-c", "http.followRedirects=false", "push", url, "HEAD:refs/heads/" + branch], runner=runner, env=env, step="push_branch")
     return True
 
 def open_or_update_pr(owner, repo, branch, *, github_token, title, body, labels=None, base_branch="main", opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0):
