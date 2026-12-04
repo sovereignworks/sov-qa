@@ -59,8 +59,8 @@ class MutationGateTests(unittest.TestCase):
         return ci_evidence.extract_ci_evidence_from_check_runs(runs, head_sha=head_sha)
 
     def test_strong_tests_kill_all_mutants_and_ci_evidence_round_trip(self):
-        base = {'guarded.py': 'def describe(value):\n    return "base"\n', 'test_guarded.py': 'import unittest\nimport guarded\n\nclass GuardedTests(unittest.TestCase):\n    def test_negative(self):\n        with self.assertRaises(ValueError):\n            guarded.describe(-1)\n    def test_zero(self):\n        self.assertEqual(guarded.describe(0), "zero")\n    def test_positive(self):\n        self.assertEqual(guarded.describe(1), "positive")\n\nif __name__ == "__main__":\n    unittest.main()\n'}
-        head = {'guarded.py': 'def describe(value):\n    if value < 0:\n        raise ValueError("negative")\n    if value == 0:\n        return "zero"\n    return "positive"\n'}
+        base = {'guarded.py': 'def describe(value):\n    return "base"\n', 'test_guarded.py': 'import unittest\nimport guarded\n\nclass GuardedTests(unittest.TestCase):\n    def test_negative(self):\n        self.assertEqual(guarded.describe(-1), "negative")\n    def test_zero(self):\n        self.assertEqual(guarded.describe(0), "zero")\n    def test_positive(self):\n        self.assertEqual(guarded.describe(1), "positive")\n\nif __name__ == "__main__":\n    unittest.main()\n'}
+        head = {'guarded.py': 'def describe(value):\n    if value < 0:\n        return "negative"\n    if value == 0:\n        return "zero"\n    return "positive"\n'}
         repo, base_sha, head_sha = self._make_repo(base, head)
         code, payload, raw = self._gate(repo, base_sha)
         self.assertEqual(code, 0)

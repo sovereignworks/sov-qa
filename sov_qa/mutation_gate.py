@@ -28,7 +28,6 @@ _HUNK = re.compile(rb'^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@')
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 _FAILURE = re.compile(r'^FAIL: ', re.MULTILINE)
 _ERROR = re.compile(r'^ERROR:', re.MULTILINE)
-_FAILED_SUMMARY = re.compile(r'^FAILED \(([^\r\n()]*)\)[ \t]*\r?$', re.MULTILINE)
 
 
 def _environment(pass_env):
@@ -157,13 +156,15 @@ def _run(command, cwd, env, timeout):
 
 
 def _assertion_failure(text):
-    if _FAILURE.search(text):
-        return True
-    for summary in _FAILED_SUMMARY.finditer(text):
-        for counter in summary[1].split(', '):
-            if re.fullmatch(r'failures=0*[1-9][0-9]*', counter):
-                return True
-    return False
+    if _ERROR.search(text) is not None:
+        return False
+    try:
+        summary = parse_unittest_summary(text, include_counters=True)
+    except CiEvidenceError:
+        return False
+    counters = summary['counters']
+    return (summary['ok'] is False and summary['ran'] > 0
+            and counters.get('failures', 0) >= 1 and 'errors' not in counters)
 
 
 def _classify(snapshot, work, rel, original, mutant, command, env, timeout):

@@ -51,7 +51,7 @@ def _fail() -> None:
     raise CiEvidenceError(_ERROR_CODE)
 
 
-def parse_unittest_summary(text: str) -> dict:
+def parse_unittest_summary(text: str, *, include_counters: bool = False) -> dict:
     """Parse a single unittest result block from a log."""
     if type(text) is not str:
         _fail()
@@ -91,7 +91,10 @@ def parse_unittest_summary(text: str) -> dict:
             _fail()
     elif not any(counters.get(name, 0) for name in bad_counts):
         _fail()
-    return {"ran": ran, "ok": ok, "skipped": counters.get("skipped", 0)}
+    result = {"ran": ran, "ok": ok, "skipped": counters.get("skipped", 0)}
+    if include_counters:
+        result["counters"] = counters
+    return result
 
 
 def _is_sha40(value: object) -> bool:
@@ -431,16 +434,14 @@ def main(argv=None) -> int:
             }
         if args.mutation_json is not None:
             mutation_data = _load_json_file(args.mutation_json)
-            if type(mutation_data) is dict and type(mutation_data.get("mutation")) is dict:
-                if set(mutation_data) == {"mutation"}:
+            if type(mutation_data) is dict:
+                if "ok" in mutation_data or "stage" in mutation_data:
+                    if (set(mutation_data) != {"ok", "stage", "mutation"}
+                            or mutation_data["ok"] is not True
+                            or mutation_data["stage"] not in ("mutation_verified", "no_mutants")):
+                        _fail()
                     mutation_data = mutation_data["mutation"]
-                elif (set(mutation_data) == {"ok", "stage", "mutation"}
-                      and type(mutation_data["ok"]) is bool
-                      and mutation_data["stage"] in (
-                          "mutation_verified", "mutation_survivors",
-                          "mutation_crash_not_kill", "baseline_failed", "no_mutants",
-                      )
-                      and mutation_data["ok"] == (mutation_data["stage"] in ("mutation_verified", "no_mutants"))):
+                elif set(mutation_data) == {"mutation"}:
                     mutation_data = mutation_data["mutation"]
             payload["mutation"] = mutation_data
         marker = format_ci_evidence_marker(payload)
