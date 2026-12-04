@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -475,6 +476,152 @@ def prepare_workspace(mirror_root, repo, story_id, *, workspace_root=None, work_
         _run_cmd([*git_workspace, "checkout", "-b", br, base_ref], runner=runner, timeout_s=timeout_s, step="prepare_workspace")
     return ws
 
+def _contains_privacy_filtered_literal(text):
+    patterns = (
+        r"-----(?:BEGIN|END) [^\r\n]+?-----",
+        r"[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@]+:[^\s/@]+@",
+        r"\b(?:gh[pous]_|github_pat_|sk-|xox[bpas]-)[A-Za-z0-9_-]+",
+        r"\bAKIA[A-Z0-9]{16}\b",
+        r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+        r"(?i:\b(?:Basic|Bearer)[ \t]+[A-Za-z0-9._~+/=-]{8,})",
+        r"(?i:\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.ts\.net\b)",
+    )
+    if any(re.search(pattern, text) for pattern in patterns):
+        return True
+    for candidate in re.findall(r"(?<![\d.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?!\d|\.[0-9])", text):
+        try:
+            address = ipaddress.IPv4Address(candidate)
+        except ValueError:
+            continue
+        a, b, _, _ = address.packed
+        if (
+            a == 10
+            or (a == 172 and 16 <= b <= 31)
+            or (a == 192 and b == 168)
+            or (a == 100 and 64 <= b <= 127)
+        ):
+            return True
+    for candidate in re.findall(r"(?<![0-9A-Fa-f:])[0-9A-Fa-f]*:[0-9A-Fa-f:]+(?:\.[0-9]+){0,3}(?:%[\w.-]+)?\.?", text):
+        try:
+            address = ipaddress.IPv6Address(candidate.rstrip(".").split("%", 1)[0])
+        except ValueError:
+            continue
+        if address.is_private or address.is_link_local:
+            return True
+    return False
+
+
+def _collect_workspace_context(workspace, story, *, findings="", max_list_files=200, max_context_bytes=120_000, max_file_bytes=45_000):
+    if workspace is None:
+        return [], []
+    ws = Path(workspace)
+    try:
+        if ws.is_symlink() or not ws.is_dir():
+            return [], []
+        root = ws.resolve()
+    except (OSError, RuntimeError):
+        return [], []
+    ignored_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+    all_paths = []
+    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        parent = Path(directory)
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith(".") and name not in ignored_dirs and not (parent / name).is_symlink())
+        for name in filenames:
+            path = parent / name
+            try:
+                if not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root):
+                    rel = path.relative_to(root).as_posix()
+                    if not _contains_privacy_filtered_literal(rel):
+                        all_paths.append(rel)
+            except (OSError, RuntimeError):
+                continue
+    all_paths.sort()
+    file_list = all_paths[:max_list_files]
+    if len(all_paths) > max_list_files:
+        file_list.append(f"... (+{len(all_paths) - max_list_files} more)")
+
+    fields = ("title", "body", "description", "acceptance_criteria", "acceptanceCriteria")
+    story_blob = "\n".join([*(str(story.get(field) or "") for field in fields), findings])
+    stopwords = set("the and for with that this from when only never even every other all are not can will should must into their them then than also each both more some have has been does done use using used add new one two".split())
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", story_blob.lower())) - stopwords
+    extensions = {".py", ".toml", ".sql", ".json", ".yml", ".yaml", ".md"}
+    protected = {"credentials", "credential", "secrets", "secret", "id_rsa", "id_ed25519"}
+    candidates = []
+    for rel in all_paths:
+        path = root / rel
+        name = path.name.lower()
+        suffix = path.suffix.lower()
+        if (suffix not in extensions or rel == "sov-program.toml" or rel.startswith(".github/")
+                or name.startswith((".", "credentials.", "secrets.")) or path.stem.lower() in protected):
+            continue
+        try:
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+                continue
+            if not 0 < path.stat().st_size <= max_file_bytes:
+                continue
+            with path.open("rb") as source:
+                raw = source.read(max_file_bytes + 1)
+            if not raw or len(raw) > max_file_bytes or b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8", errors="strict")
+        except (OSError, RuntimeError, UnicodeError):
+            continue
+        is_test = rel.startswith("tests/")
+        lower_rel, lower_text = rel.lower(), text.lower()
+        path_hits = sum(token in lower_rel for token in tokens)
+        content_hits = sum(token in lower_text for token in tokens)
+        score = 20 * path_hits + (1 if is_test else 3) * content_hits
+        if not is_test and suffix == ".py" and content_hits:
+            score += 2
+        if _contains_privacy_filtered_literal(text):
+            block = f"--- {rel} [omitted: contains privacy-filtered literal] ---"
+        else:
+            block = f"--- {rel} ---\n{text}\n--- end {rel} ---"
+        block_bytes = len(block.encode("utf-8"))
+        if block_bytes > max_context_bytes:
+            continue
+        candidates.append((score, is_test, rel, len(raw), block, block_bytes))
+
+    matched = any(candidate[0] > 0 for candidate in candidates)
+    if matched:
+        candidates = [item for item in candidates if item[0] > 0]
+        candidates.sort(key=lambda candidate: (-candidate[0], candidate[1], candidate[2]))
+    else:
+        candidates = [item for item in candidates if not item[1] and item[2].lower().endswith(".py")]
+        candidates.sort(key=lambda candidate: (candidate[3], candidate[2]))
+    excerpts = []
+    remaining = max_context_bytes
+
+    def pack(batch, reserve=0):
+        nonlocal remaining
+        unpacked = []
+        for index, candidate in enumerate(batch):
+            _, _, _, _, block, block_bytes = candidate
+            cost = block_bytes + bool(excerpts)
+            if cost <= remaining - reserve:
+                excerpts.append(block)
+                remaining -= cost
+            else:
+                unpacked.append(candidate)
+            if remaining < 256:
+                unpacked.extend(batch[index + 1:])
+                break
+        return unpacked
+
+    if matched:
+        prod_candidates = [c for c in candidates if not c[1]]
+        test_candidates = [c for c in candidates if c[1]]
+        if test_candidates and max_context_bytes >= 1024:
+            test_reserve = min(35_000, max_context_bytes // 3)
+            unpacked_prod = pack(prod_candidates, reserve=test_reserve)
+            pack(test_candidates)
+            if remaining >= 256:
+                pack(unpacked_prod)
+            return file_list, excerpts
+    pack(candidates)
+    return file_list, excerpts
+
+
 def build_author_prompt(story, *, repo=None, sov_program_toml=None, workspace=None, blocking_findings=None, previous_check_summary=None, rework_findings=None, check_summary=None):
     if not isinstance(story, dict):
         raise AuthorJobError("invalid_story", step="build_author_prompt")
@@ -500,11 +647,16 @@ def build_author_prompt(story, *, repo=None, sov_program_toml=None, workspace=No
         ac_text = str(ac)
     findings = blocking_findings or rework_findings or ""
     prev = previous_check_summary or check_summary or ""
-    parts = ["You are the SovWorks code_author lane. Implement exactly this story.", "Story-Id: " + str(story.get("id", "")), "Title: " + str(story.get("title", "")), "Target-Repo: " + str(repo or _story_target_repo(story) or ""), "Body:", str(story.get("body") or story.get("description") or ""), "Acceptance criteria:", ac_text, "Repo sov-program.toml:", toml_text, "Test hygiene rules: tests first; assertions on exact error codes and exact errors; no sleeps; no fixed ports; no hardcoded /tmp paths; use temporary directories and ephemeral ports.", "Output ONLY the JSON object (no leading prose, no markdown fences): {\"files\": {rel: content}, \"edits\": {rel: [{\"old\": ..., \"new\": ...}]}, \"summary\": \"...\"}. Do not commit, push, or open a PR; the job does that."]
+    parts = ["You are the SovWorks code_author lane. Implement exactly this story.", "Story-Id: " + str(story.get("id", "")), "Title: " + str(story.get("title", "")), "Target-Repo: " + str(repo or _story_target_repo(story) or ""), "Body:", str(story.get("body") or story.get("description") or ""), "Acceptance criteria:", ac_text, "Repo sov-program.toml:", toml_text, "Test hygiene rules: tests first; use Python stdlib unittest.TestCase (discovered by python3 -m unittest discover -s tests; never import pytest); assertions on exact error codes and exact errors; no sleeps; no fixed ports; no hardcoded /tmp paths; use temporary directories and ephemeral ports.", "Output ONLY the JSON object (no leading prose, no markdown fences): {\"files\": {rel: content}, \"edits\": {rel: [{\"old\": ..., \"new\": ...}]}, \"summary\": \"...\"}. Do not commit, push, or open a PR; the job does that."]
     if findings:
         parts += ["Blocking findings (rework, same author family, same branch):", str(findings)]
     if prev:
         parts += ["Previous check-run summary:", str(prev)]
+    file_list, excerpts = _collect_workspace_context(workspace, story, findings=str(findings))
+    if file_list:
+        parts += ["Repo files:", "\n".join(file_list)]
+        if excerpts:
+            parts += ["Repo source excerpts (use these directly; do not run shell commands to dump files):", "\n".join(excerpts)]
     return "\n".join(parts)
 
 def _broker_json(method, url, token, *, payload=None, opener=None, timeout_s=30.0, accepted=(200, 201)):
