@@ -223,7 +223,7 @@ class QueueTests(SQLiteFixture):
         wait.assert_called_once_with(2.0)
 
     def test_forbidden_targets_never_enqueue(self):
-        for repo in ('sov-qa', 'gateway-checks', ' SOV-QA ', [], '../escape'):
+        for repo in ('gateway-checks', ' GATEWAY-CHECKS ', [], '../escape'):
             with self.subTest(repo=repo):
                 with self.assertRaises(eq.EventQueueError):
                     self.store.mark_repo_dirty(repo, 'blocked')
@@ -601,9 +601,7 @@ class AutoMergeTests(unittest.TestCase):
             'Bearer' + ' ' + TOKEN)])
 
     def test_forbidden_repositories(self):
-        for repo in ('sov-qa', 'gateway-checks'):
-            with self.subTest(repo=repo):
-                self.assert_blocked('forbidden_repo', repo=repo)
+        self.assert_blocked('forbidden_repo', repo='gateway-checks')
         self.assertEqual(self.requests, [])
 
     def test_protected_file(self):

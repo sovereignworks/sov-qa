@@ -106,6 +106,8 @@ class ContractCase(unittest.TestCase):
             return self.revocation_status, None
         if (method, path) == ('GET', BACKLOG + 'search'):
             return 200, {'stories': self.ready}
+        if (method, path) == ('GET', BACKLOG + STORY):
+            return 200, story()
         if (method, path) in {('PUT', BACKLOG + STORY + '/status'),
                               ('POST', BACKLOG + STORY + '/delivery')}:
             return 204, None
@@ -152,7 +154,7 @@ class ContractCase(unittest.TestCase):
         binding = dict(agent_url=self.url, sov_agent_token=AGENT,
                        expected_caller='sovworks-author', expected_repo=OWNER + '/' + REPO,
                        expected_branch=BRANCH, head_commit_ts=100, require_binding=True)
-        for repo, finished in ((OWNER + '/' + REPO, 100), (REPO, 99.5)):
+        for repo, finished in ((OWNER + '/' + REPO, 99), (REPO, 99.5)):
             with self.subTest(repo=repo, finished=finished):
                 self.attestation = dict(baseline, target_repo=repo, finished_at=finished)
                 self.assertEqual(review_job.resolve_author_family_from_broker(CALL, **binding), FAMILY)
@@ -345,7 +347,7 @@ class ContractCase(unittest.TestCase):
         self.assertEqual(self.requests('POST', PR), [])
         result = author.run_story_authoring(marked, **self.options('protected-allowed'))
         head = self.assert_head(result)
-        self.assertEqual(self.labels, {'sovworks-auto', 'needs-mark-merge'})
+        self.assertEqual(self.labels, {'needs-mark-merge'})
         self.assertEqual(self.git('--git-dir', str(self.mirror), 'show', head + ':review_pack/PROMPT.md'), 'fixture')
         self.assertEqual(self.git('--git-dir', str(self.mirror), 'show', head + ':sov_qa/review_job.py'), '# fixture')
         workspace = self.root / 'protected-allowed' / (REPO + '-' + STORY)

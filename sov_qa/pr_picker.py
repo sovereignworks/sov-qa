@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlencode
 
 from .auto_merge_orchestrator import validate_sha40
 from .read_token import _base, _request, _token
-from .run_job import assert_allowed_target
+from .run_job import assert_allowed_target, is_two_family_pr
 
 REVIEW_APP_ID = 6029924
 REVIEW_CHECK_NAME = "review/cross-family"
@@ -38,6 +39,16 @@ def _has_required_label(pr, required_label):
     if not isinstance(labels, list):
         return False
     return any(isinstance(label, dict) and label.get("name") == required_label for label in labels)
+
+
+def _has_manual_merge_label(labels):
+    if not isinstance(labels, list):
+        return False
+    for item in labels:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name.casefold() in {"needs-mark", "needs-mark-merge"}:
+            return True
+    return False
 
 
 def fetch_open_prs_with_etag(owner: str, repo: str, *, github_token: str, etag: str | None = None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> dict:
@@ -106,6 +117,81 @@ def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_tok
     raise ValueError("check_list_truncated")
 
 
+def _two_family_header(check, head_sha):
+    output = check.get("output")
+    summary = output.get("summary") or output.get("text") if isinstance(output, dict) else None
+    if not isinstance(summary, str):
+        return None
+    lines = summary.splitlines()
+    if not lines or lines[0] != f"head_sha: {head_sha}":
+        return None
+    fields = {}
+    required = {"reviewer_family", "author_family", "verdict"}
+    for line in lines[1:]:
+        if not line.strip():
+            break
+        field, _, value = line.partition(":")
+        if field not in required:
+            continue
+        if field in fields or not value.strip():
+            return None
+        fields[field] = value.strip()
+    if fields.keys() != required or fields["verdict"] not in {"APPROVE", "REWORK", "ERROR"}:
+        return None
+    reviewer = fields["reviewer_family"].casefold()
+    if reviewer == "unavailable":
+        return None
+    return reviewer, fields["author_family"].casefold(), fields["verdict"]
+
+
+def has_two_family_review_checks(owner, repo, head_sha, *, github_token, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> bool:
+    _target(owner, repo)
+    validate_sha40(head_sha)
+    _token(github_token)
+    base = _base(api_base, allowed_hosts)
+    if not isinstance(check_name, str) or not check_name.strip() or type(review_app_id) is not int or review_app_id <= 0:
+        raise ValueError("invalid_review_identity")
+    query = urlencode({"check_name": check_name, "filter": "all", "per_page": 100})
+    latest = {}
+    for page in range(1, 101):
+        url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?{query}"
+        if page > 1:
+            url += f"&page={page}"
+        _, headers, data = _request("GET", url, github_token, opener=opener, timeout_s=timeout_s)
+        if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+            raise ValueError("invalid_check_response")
+        for check in data["check_runs"]:
+            if not isinstance(check, dict):
+                continue
+            app = check.get("app")
+            if (
+                check.get("name") != check_name or check.get("head_sha") != head_sha
+                or check.get("status") != "completed" or not isinstance(app, dict)
+                or type(app.get("id")) is not int or app["id"] != review_app_id
+            ):
+                continue
+            parsed = _two_family_header(check, head_sha)
+            if parsed is None:
+                continue
+            family, author, verdict = parsed
+            started = check.get("started_at")
+            run_id = check.get("id")
+            key = (started if isinstance(started, str) else "", run_id if type(run_id) is int else 0)
+            if family not in latest or key > latest[family][0]:
+                latest[family] = (key, author, verdict, check.get("conclusion"))
+        link = headers.get("Link") or headers.get("link") or ""
+        if not (isinstance(link, str) and 'rel="next"' in link.lower()):
+            break
+    else:
+        raise ValueError("check_list_truncated")
+    return (
+        len(latest) >= 2
+        and all(family != author and verdict == "APPROVE" and conclusion == "success"
+                for family, (_, author, verdict, conclusion) in latest.items())
+        and len({author for _, author, _, _ in latest.values()}) == 1
+    )
+
+
 def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> list[dict]:
     _target(owner, repo)
     _token(github_token)
@@ -161,10 +247,15 @@ def pick_merge_candidates(owner, repo, prs, *, github_token, check_name=REVIEW_C
         head_sha = validate_sha40(head.get("sha"))
         base_sha = validate_sha40(base.get("sha"))
         number = _positive_id(pr.get("number"))
-        if not has_current_review_check(owner, repo, head_sha, github_token=github_token,
-                                    check_name=check_name, review_app_id=review_app_id,
-                                    opener=opener, api_base=api_base,
-                                    allowed_hosts=allowed_hosts, timeout_s=timeout_s, require_success=True):
+        if _has_manual_merge_label(pr.get("labels")):
+            continue
+        review_options = dict(github_token=github_token, check_name=check_name, review_app_id=review_app_id,
+                              opener=opener, api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s)
+        if is_two_family_pr(repo, pr.get("files") if isinstance(pr.get("files"), list) else None):
+            review_ok = has_two_family_review_checks(owner, repo, head_sha, **review_options)
+        else:
+            review_ok = has_current_review_check(owner, repo, head_sha, require_success=True, **review_options)
+        if not review_ok:
             continue
         user = pr.get("user")
         candidates.append({"owner": owner, "repo": repo, "pr": number,

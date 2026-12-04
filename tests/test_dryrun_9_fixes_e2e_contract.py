@@ -240,6 +240,10 @@ class _Handler(BaseHTTPRequestHandler):
                     "family": "openai",
                     "review_tier": "top",
                     "created_at": 1700000000.0,
+                    "caller": "sovworks-author",
+                    "target_repo": "sovereignworks/sov-agent",
+                    "target_branch": "contract-pr-20",
+                    "finished_at": 1699999990.0,
                 })
             elif path in {"/v1/calls/call_unknown_99/attestation", "/v1/calls/call_unknown_99"}:
                 self._send({"ok": False, "error": "call_not_found"}, 404)
@@ -282,6 +286,15 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send(state.prs[1])
+        elif path == REPO_PATH + f"/commits/{HEAD_SHA}/check-suites":
+            self._send({
+                "total_count": 1,
+                "check_suites": [{
+                    "id": 1,
+                    "head_sha": HEAD_SHA,
+                    "created_at": "2023-11-14T22:13:20Z",
+                }],
+            })
         elif path == REPO_PATH + f"/commits/{HEAD_SHA}/check-runs":
             checks = copy.deepcopy(state.checks)
             checks.extend(

@@ -16,7 +16,7 @@ __all__ = ['DEFAULT_PATH', 'MAX_BODY_BYTES', 'ALLOWED_EVENTS', 'verify_github_si
 DEFAULT_PATH = '/webhook/github'
 MAX_BODY_BYTES = 262144
 ALLOWED_EVENTS = frozenset({'pull_request', 'check_suite', 'check_run', 'workflow_run', 'status', 'ping'})
-_FORBIDDEN = frozenset({'gateway-checks', 'sov-qa'})
+_FORBIDDEN = frozenset({'gateway-checks'})
 _REPO_RE = re.compile(r'[a-z0-9-]+')
 _SIG_RE = re.compile(r'[0-9a-f]{64}')
 

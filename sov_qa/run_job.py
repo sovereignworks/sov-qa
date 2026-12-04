@@ -39,7 +39,8 @@ from .auto_merge_orchestrator import (
 from .pr_autopilot import fetch_pr_snapshot, run_pr_autopilot
 
 
-FORBIDDEN_REPOS = frozenset({"gateway-checks", "sov-qa"})
+FORBIDDEN_REPOS = frozenset({"gateway-checks"})
+TWO_FAMILY_REPOS = frozenset({"sov-qa"})
 _PROTECTED = frozenset({".github", ".sov-qa", "governance_pack", "review_pack"})
 _HOSTS = frozenset({"api.github.com"})
 _MAX_JSON = 4 * 1024 * 1024
@@ -95,6 +96,32 @@ def assert_allowed_files(files: list[str]) -> None:
             or ":" in normalized
         ):
             raise RunJobError("forbidden_protected_path")
+
+
+def validate_pr_file_paths(files: list[str]) -> None:
+    if not isinstance(files, list) or not files:
+        raise RunJobError("forbidden_protected_path")
+    for name in files:
+        if not isinstance(name, str) or not name:
+            raise RunJobError("forbidden_protected_path")
+        normalized = name.replace("\\", "/")
+        if (
+            normalized.startswith("/")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+            or any(part in {"", ".", ".."} or part != part.strip() for part in normalized.split("/"))
+            or ":" in normalized
+        ):
+            raise RunJobError("forbidden_protected_path")
+
+
+def is_two_family_pr(repo: str, files: list[str] | None = None) -> bool:
+    if isinstance(repo, str) and repo.strip().lower() in TWO_FAMILY_REPOS:
+        return True
+    return any(
+        part.strip().casefold() in _PROTECTED
+        for name in files or () if isinstance(name, str)
+        for part in name.replace("\\", "/").split("/")
+    )
 
 
 def _sha(value: Any) -> str:
@@ -916,14 +943,16 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
     snap = fetch_pr_snapshot(owner, repo, pr, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
     if not isinstance(snap, dict):
         raise RunJobError("invalid_pr_snapshot")
-    assert_allowed_files(snap.get("files"))
+    validate_pr_file_paths(snap.get("files"))
     head_sha = _sha(snap.get("head_sha"))
     if expected_head_sha is not None and head_sha != expected_head_sha:
         raise RunJobError("expected_head_sha_mismatch")
-    from .pr_picker import AUTO_LABEL, REVIEW_APP_ID, REVIEW_CHECK_NAME, fetch_open_prs_with_etag, has_current_review_check, pick_merge_candidates
+    from .pr_picker import AUTO_LABEL, REVIEW_APP_ID, REVIEW_CHECK_NAME, _has_manual_merge_label, fetch_open_prs_with_etag, has_current_review_check, has_two_family_review_checks, pick_merge_candidates
     from .read_token import pinned_pack_dirs, scoped_read_token
+    labels = snap.get("labels")
+    if _has_manual_merge_label(labels):
+        raise RunJobError("needs_mark_merge_blocked")
     if required_label is not None:
-        labels = snap.get("labels")
         if not isinstance(labels, list):
             raise RunJobError("missing_required_label")
         normalized_labels = []
@@ -936,7 +965,11 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
                 raise RunJobError("missing_required_label")
         if required_label not in normalized_labels:
             raise RunJobError("missing_required_label")
-    review_ok = has_current_review_check(owner, repo, head_sha, github_token=gh, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, require_success=True, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
+    review_options = dict(github_token=gh, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
+    if is_two_family_pr(repo, snap.get("files")):
+        review_ok = has_two_family_review_checks(owner, repo, head_sha, **review_options)
+    else:
+        review_ok = has_current_review_check(owner, repo, head_sha, require_success=True, **review_options)
     if review_ok is not True:
         raise RunJobError("review_check_missing")
     ci = fetch_ci_evidence(owner, repo, head_sha, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)

@@ -303,7 +303,7 @@ def _review_fn(verdict="APPROVE", reviewer_family="claude", author_family="codex
 
 
 def _run_review(github, number, *, review_fn, expected=None):
-    return run_review_job_for_pr(OWNER, REPO, number, read_token=READ_TOKEN, review_app_token=REVIEW_TOKEN, sov_agent_token=AGENT_TOKEN, review_fn=review_fn, expected_head_sha=expected, opener=github.opener, api_base=github.api_base, allowed_hosts=github.allowed_hosts)
+    return run_review_job_for_pr(OWNER, REPO, number, read_token=READ_TOKEN, review_app_token=REVIEW_TOKEN, sov_agent_token=AGENT_TOKEN, review_fn=review_fn, require_author_binding=False, expected_head_sha=expected, opener=github.opener, api_base=github.api_base, allowed_hosts=github.allowed_hosts)
 
 
 class TestStep2ReviewPickerAndSafetyPoll(unittest.TestCase):
@@ -381,7 +381,7 @@ class TestStep2ReviewPickerAndSafetyPoll(unittest.TestCase):
 
     def test_picker_refuses_blocked_repos(self):
         github = self.github
-        for repo in ("gateway-checks", "sov-qa"):
+        for repo in ("gateway-checks",):
             with self.assertRaises(Exception):
                 fetch_open_prs_with_etag(OWNER, repo, github_token=READ_TOKEN, opener=github.opener, api_base=github.api_base, allowed_hosts=github.allowed_hosts)
             with self.assertRaises(Exception):
@@ -484,7 +484,7 @@ class TestStep2ReviewPickerAndSafetyPoll(unittest.TestCase):
         alerts = []
 
         def dispatch(candidate, *, read_token):
-            return run_review_job_for_pr(candidate["owner"], candidate["repo"], candidate["pr"], read_token=read_token, review_app_token=REVIEW_TOKEN, sov_agent_token=AGENT_TOKEN, review_fn=_review_fn(call_id="call-%s" % candidate["pr"]), expected_head_sha=candidate["head_sha"], opener=github.opener, api_base=github.api_base, allowed_hosts=github.allowed_hosts)
+            return run_review_job_for_pr(candidate["owner"], candidate["repo"], candidate["pr"], read_token=read_token, review_app_token=REVIEW_TOKEN, sov_agent_token=AGENT_TOKEN, review_fn=_review_fn(call_id="call-%s" % candidate["pr"]), require_author_binding=False, expected_head_sha=candidate["head_sha"], opener=github.opener, api_base=github.api_base, allowed_hosts=github.allowed_hosts)
 
         cmd = (_good_script(tmp_path),)
         summary = run_safety_poll_sweep(OWNER, [REPO], state_path=state_path, review_dispatch_fn=dispatch, missed_issue_fn=alerts.append, missed_log_path=missed_log, read_token_cmd=cmd, opener=github.opener, api_base=github.api_base, allowed_hosts=github.allowed_hosts, grace_s=30.0, now_fn=lambda: 1700003600.0)

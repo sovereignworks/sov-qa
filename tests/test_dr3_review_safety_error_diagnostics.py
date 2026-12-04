@@ -36,7 +36,10 @@ class ReviewSafetyErrorDiagnosticsTests(unittest.TestCase):
             "files": ["sov_agent_lite/probes.py"],
             "body": f"Sov-Author-Call-Id: {CALL_ID}",
             "head_commit_message": "",
+            "head_ref": "sovworks/test",
+            "updated_at": "2026-12-04T05:00:00Z",
         }
+        self.patch("sov_qa.review_job.fetch_github_head_timestamp", return_value=2000000000.0)
 
     def token_text(self, path, *, encoding):
         self.assertEqual(encoding, "ascii")
@@ -135,7 +138,7 @@ class ReviewSafetyErrorDiagnosticsTests(unittest.TestCase):
 
     def test_review_forbidden_repo(self):
         fetch = self.patch("sov_qa.review_job.fetch_pr_snapshot")
-        result = self.review_cli(repo="sov-qa")
+        result = self.review_cli(repo="gateway-checks")
         self.assertEqual(result["error"], "forbidden_repo")
         self.assertEqual(result["error_code"], "forbidden_repo")
         self.assertIn(result["step"], ("validate_args", "check_allowed_files"))

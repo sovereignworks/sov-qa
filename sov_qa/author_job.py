@@ -22,7 +22,7 @@ from .pr_picker import REVIEW_APP_ID, REVIEW_CHECK_NAME
 from .read_token import DEFAULT_AUTHOR_TOKEN_CMD, DEFAULT_READ_TOKEN_CMD, _base, _request, _scrub, _token, author_token, scoped_read_token
 from .review_job import extract_author_call_id, resolve_author_family_from_broker
 
-__all__ = ["AuthorJobError", "AgileClient", "MAX_REWORK_ROUNDS", "ALLOWLISTED_REPOS", "ALLOWED_REPOS", "apply_author_changes", "apply_author_response", "append_ledger_row", "build_author_prompt", "call_author_lane", "check_changed_paths", "commit_workspace", "count_rework_rounds", "create_commit", "evaluate_deadman_alerts", "extract_blocking_findings", "find_rework_candidates", "get_changed_paths", "main", "open_or_update_pr", "pick_next_stories", "prepare_workspace", "push_branch", "record_delivery", "run_author_job", "run_rework_cycle", "run_story_authoring", "select_next_story", "sync_merged_story", "update_pr_labels", "validate_agile_url", "write_prometheus_metrics"]
+__all__ = ["AuthorJobError", "AgileClient", "MAX_REWORK_ROUNDS", "ALLOWLISTED_REPOS", "ALLOWED_REPOS", "apply_author_changes", "apply_author_response", "append_ledger_row", "build_author_prompt", "call_author_lane", "check_changed_paths", "commit_workspace", "count_rework_rounds", "create_commit", "evaluate_deadman_alerts", "extract_blocking_findings", "extract_payload_paths", "find_rework_candidates", "get_changed_paths", "main", "open_or_update_pr", "pick_next_stories", "prepare_workspace", "push_branch", "record_delivery", "run_author_job", "run_rework_cycle", "run_story_authoring", "select_next_story", "sync_merged_story", "update_pr_labels", "validate_agile_url", "write_prometheus_metrics"]
 
 MAX_REWORK_ROUNDS = 3
 ALLOWLISTED_REPOS = frozenset({"sov-agent", "sov-agile", "sov-console", "sov-qa"})
@@ -31,7 +31,8 @@ AUTO_LABEL = "sovworks-auto"
 _DEFAULT_OWNER = "sovereignworks"
 _CALL_ID_RE = re.compile(r"[0-9a-fA-F]{32}")
 _STORY8_RE = re.compile(r"[0-9a-z_-]{4,16}")
-_PROTECTED_PREFIXES = (".github/", ".sov-qa/", "governance_pack/", "review_pack/")
+_PROTECTED_COMPONENTS = frozenset({".github", ".sov-qa", "governance_pack", "review_pack", "rules"})
+_FORBIDDEN_GIT_BASENAMES = frozenset({".gitattributes", ".gitmodules"})
 _PROTECTED_FILES = frozenset({"sov_qa/review_job.py", "sov_qa/run_job.py", "sov_qa/author_job.py", "sov_qa/pr_picker.py"})
 _MAX_JSON = 4 * 1024 * 1024
 
@@ -408,6 +409,7 @@ def _run_cmd(cmd, *, cwd=None, runner=None, env=None, timeout_s=120.0, step="git
             hardening = (
                 "core.hooksPath=" + os.devnull,
                 "core.fsmonitor=false",
+                "core.attributesFile=" + os.devnull,
                 "filter.lfs.smudge=",
                 "filter.lfs.clean=",
                 "filter.lfs.process=",
@@ -614,6 +616,8 @@ def _safe_rel_path(workspace, rel):
     if os.path.isabs(rel):
         raise AuthorJobError("invalid_author_path", step="apply_author_changes")
     parts = rel.split("/")
+    if parts[-1].casefold() in _FORBIDDEN_GIT_BASENAMES:
+        raise AuthorJobError("invalid_author_path", step="apply_author_changes")
     if any(p.lower() in {"", ".", "..", ".git"} or "\x00" in p for p in parts):
         raise AuthorJobError("invalid_author_path", step="apply_author_changes")
     root = Path(workspace).resolve()
@@ -631,67 +635,81 @@ def _safe_rel_path(workspace, rel):
         raise AuthorJobError("invalid_author_path", step="apply_author_changes") from None
     return target
 
-def apply_author_changes(workspace, payload):
+def _payload_changes(payload):
     data = _unwrap_payload(payload)
-    if isinstance(data, str):
-        raise AuthorJobError("invalid_author_response", step="apply_author_changes")
     if not isinstance(data, dict):
         raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-    files = data.get("files") or {}
-    edits = data.get("edits") or {}
+    files = data.get("files", {})
+    edits = data.get("edits", {})
     if not isinstance(files, dict) or not isinstance(edits, dict):
         raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-    changed = []
+    return files, edits
+
+
+def extract_payload_paths(payload) -> list[str]:
+    files, edits = _payload_changes(payload)
+    return list(dict.fromkeys([*files, *edits]))
+
+
+def apply_author_changes(workspace, payload):
+    files, edits = _payload_changes(payload)
     root = Path(workspace)
     if not root.is_dir():
         raise AuthorJobError("invalid_author_response", step="apply_author_changes")
+    targets = {rel: _safe_rel_path(root, rel) for rel in dict.fromkeys([*files, *edits])}
+    pending = {}
     for rel, content in files.items():
         if not isinstance(content, str):
             raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-        target = _safe_rel_path(root, rel)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.parent.is_symlink() or not str(target.parent.resolve()).startswith(str(root.resolve())):
-            raise AuthorJobError("invalid_author_path", step="apply_author_changes")
-        target.write_text(content, encoding="utf-8")
-        changed.append(rel)
+        pending[rel] = content
     for rel, ops in edits.items():
         if not isinstance(ops, list):
             raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-        target = _safe_rel_path(root, rel)
-        if not target.is_file():
+        target = targets[rel]
+        if rel in pending:
+            text = pending[rel].replace("\r\n", "\n").replace("\r", "\n")
+        elif target.is_file():
+            text = target.read_text(encoding="utf-8")
+        else:
             raise AuthorJobError("invalid_author_response", step="apply_author_changes")
-        text = target.read_text(encoding="utf-8")
         for op in ops:
             if not isinstance(op, dict) or not isinstance(op.get("old"), str) or not isinstance(op.get("new"), str) or text.count(op["old"]) != 1:
                 raise AuthorJobError("invalid_author_response", step="apply_author_changes")
             text = text.replace(op["old"], op["new"], 1)
-        target.write_text(text, encoding="utf-8")
-        if rel not in changed:
-            changed.append(rel)
-    return changed
+        pending[rel] = text
+    for rel, content in pending.items():
+        target = targets[rel]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return list(pending)
 
 apply_author_response = apply_author_changes
 apply_structured_response = apply_author_changes
 
-def check_changed_paths(changed_paths, story=None, *, labels=None, story_labels=None):
+def check_changed_paths(changed_paths, story=None, *, labels=None, story_labels=None, repo=None):
     if changed_paths is None or (isinstance(changed_paths, (list, tuple)) and len(changed_paths) == 0):
         raise AuthorJobError("empty_author_diff", step="check_changed_paths")
     if not isinstance(changed_paths, (list, tuple)):
         raise AuthorJobError("invalid_changed_paths", step="check_changed_paths")
     labs = list(labels or story_labels or (_story_labels(story) if isinstance(story, dict) else []))
     needs_mark = "needs-mark-merge" in labs
+    repo_name = _repo_suffix(repo) if repo else None
+    gate_code_allowed = "gate-code" in labs and (repo_name == "sov-qa" or "repo:sov-qa" in labs)
     out = []
     for raw in changed_paths:
         if not isinstance(raw, str) or not raw:
             raise AuthorJobError("protected_path_requires_mark_merge", step="check_changed_paths")
         norm = raw.replace("\\", "/")
-        parts = norm.split("/")
+        parts = norm.casefold().split("/")
+        if parts[-1] in _FORBIDDEN_GIT_BASENAMES:
+            raise AuthorJobError("invalid_author_path", step="check_changed_paths")
+        if parts[:2] == [".github", "workflows"]:
+            raise AuthorJobError("workflow_path_forbidden", step="check_changed_paths")
         if norm.startswith("/") or any(p in {"", ".", ".."} for p in parts):
             raise AuthorJobError("protected_path_requires_mark_merge", step="check_changed_paths")
-        if norm == ".github/workflows" or norm.startswith(".github/workflows/"):
-            raise AuthorJobError("workflow_path_forbidden", step="check_changed_paths")
-        protected = norm in _PROTECTED_FILES or any(norm == p.rstrip("/") or norm.startswith(p) for p in _PROTECTED_PREFIXES)
-        if protected and not needs_mark:
+        protected_dir = not _PROTECTED_COMPONENTS.isdisjoint(parts)
+        gate_code = norm.startswith("sov_qa/") or norm in _PROTECTED_FILES
+        if not needs_mark and (protected_dir or (gate_code and not gate_code_allowed)):
             raise AuthorJobError("protected_path_requires_mark_merge", step="check_changed_paths")
         out.append(norm)
     if not out:
@@ -979,6 +997,20 @@ def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=
         return {"ok": True, "dry_run": True, "action": "would_author", "story_id": story_id, "repo": repo_name, "branch": branch, "pr": None}
     if mirror_root is None:
         raise AuthorJobError("workspace_failed", step="prepare_workspace")
+    if agile_client is not None and not story.get("body") and not story.get("description") and not story.get("acceptance_criteria"):
+        detail = agile_client.get_story(str(story_id))
+        merged_story = {**detail, **story}
+        if "labels" in detail and "labels" in story:
+            labels = []
+            for source in (detail, story):
+                source_labels = source.get("labels") or []
+                if isinstance(source_labels, str):
+                    source_labels = [source_labels]
+                for label in source_labels:
+                    if label not in labels:
+                        labels.append(label)
+            merged_story["labels"] = labels
+        story = merged_story
     ws = prepare_workspace(mirror_root, repo_name, str(story_id), workspace_root=workspace_root, runner=runner)
     prompt = build_author_prompt(story, repo=repo_name, workspace=ws)
     if author_call_fn is not None:
@@ -991,14 +1023,12 @@ def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=
         cid, fam, payload = _normalize_lane_result(res)
     if not isinstance(cid, str) or _CALL_ID_RE.fullmatch(cid.strip()) is None:
         raise AuthorJobError("invalid_author_call_id", step="call_author_lane")
-    applied = apply_author_changes(ws, payload)
-    check_changed_paths(applied, story=story)
-    check_changed_paths(get_changed_paths(ws, runner=runner), story=story)
+    check_changed_paths(extract_payload_paths(payload), story=story, repo=repo_name)
+    apply_author_changes(ws, payload)
+    check_changed_paths(get_changed_paths(ws, runner=runner), story=story, repo=repo_name)
     head_sha = create_commit(ws, author_call_id=cid, story_id=str(story_id), runner=runner)
     push_branch(ws, owner, repo_name, branch, author_token_cmd=author_token_cmd, runner=runner, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts)
-    labs = [AUTO_LABEL]
-    if "needs-mark-merge" in _story_labels(story):
-        labs.append("needs-mark-merge")
+    labs = ["needs-mark-merge"] if "needs-mark-merge" in _story_labels(story) else [AUTO_LABEL]
     title = _text(story.get("title")) or ("SovWorks " + str(story_id))
     body = title + "\n\nStory-Id: " + str(story_id) + "\nSov-Author-Call-Id: " + cid + "\nSov-Story-Id: " + str(story_id) + "\n"
     with author_token(repo_name, helper_cmd=author_token_cmd, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts) as pr_tok:
@@ -1108,9 +1138,9 @@ def run_rework_cycle(owner=_DEFAULT_OWNER, repo=None, pr=None, *, pr_data=None, 
         raise AuthorJobError("invalid_author_call_id", step="call_author_lane")
     if isinstance(orig_call, str) and cid.strip().lower() == orig_call.strip().lower():
         raise AuthorJobError("author_attestation_failed", step="rework")
-    applied = apply_author_changes(ws, payload)
-    check_changed_paths(applied, labels=labs)
-    check_changed_paths(get_changed_paths(ws, runner=runner), labels=labs)
+    check_changed_paths(extract_payload_paths(payload), labels=labs, repo=repo_name)
+    apply_author_changes(ws, payload)
+    check_changed_paths(get_changed_paths(ws, runner=runner), labels=labs, repo=repo_name)
     new_head = create_commit(ws, author_call_id=cid, story_id=str(sid), runner=runner)
     push_branch(ws, owner, repo_name, head_ref, author_token_cmd=author_token_cmd, runner=runner, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts)
     with author_token(repo_name, helper_cmd=author_token_cmd, opener=opener or github_opener, api_base=api_base, allowed_hosts=allowed_hosts) as tok:

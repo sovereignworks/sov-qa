@@ -11,7 +11,7 @@ import urllib.request
 __all__ = ['AutoMergeHandoffError', 'REVIEW_APP_ID', 'REVIEW_CHECK_NAME', 'verify_review_check_passed', 'enable_github_auto_merge', 'assert_allowed_target', 'assert_allowed_files', 'validate_sha40']
 
 _SHA40_RE = re.compile(r'[0-9a-f]{40}')
-_FORBIDDEN = frozenset({'gateway-checks', 'sov-qa'})
+_FORBIDDEN = frozenset({'gateway-checks'})
 _PROTECTED = frozenset({'.github', '.sov-qa', 'governance_pack', 'review_pack'})
 _DEFAULT_HOSTS = frozenset({'api.github.com'})
 REVIEW_APP_ID = 6029924

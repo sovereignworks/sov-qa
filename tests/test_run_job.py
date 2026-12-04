@@ -272,7 +272,7 @@ class AssertAllowedTargetTests(unittest.TestCase):
             read_secret_calls.append((args, kwargs))
             return PRIVATE_KEY
 
-        for repo in ("gateway-checks", "GATEWAY-CHECKS", "sov-qa", "SOV-QA", " Gateway-Checks ", "  sov-qa\t"):
+        for repo in ("gateway-checks", "GATEWAY-CHECKS", " Gateway-Checks "):
             with self.subTest(repo=repo):
                 token_calls.clear()
                 read_secret_calls.clear()
@@ -284,6 +284,8 @@ class AssertAllowedTargetTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), "forbidden_repo")
                 self.assertEqual(len(token_calls), 0)
                 self.assertEqual(len(read_secret_calls), 0)
+
+        run_job.assert_allowed_target("sov-qa")
 
     def test_forbidden_and_invalid_repo_orchestration_never_reads_token_or_secret(self):
         token_calls, read_secret_calls = [], []
@@ -299,8 +301,7 @@ class AssertAllowedTargetTests(unittest.TestCase):
         cases = [
             ("sovworks", "gateway-checks", 21),
             ("sovworks", "GATEWAY-CHECKS", 21),
-            ("sovworks", "sov-qa", 21),
-            ("sovworks", " SOV-QA ", 21),
+            ("sovworks", " GATEWAY-CHECKS ", 21),
             ("sovworks", "", 21),
             ("sovworks", "   ", 21),
             ("", "sov-agent", 21),
@@ -399,9 +400,6 @@ class ForbiddenTargetOrchestrationTests(unittest.TestCase):
             ("gateway-checks", "forbidden_repo"),
             ("GATEWAY-CHECKS", "forbidden_repo"),
             (" gateway-checks ", "forbidden_repo"),
-            ("sov-qa", "forbidden_repo"),
-            ("SoV-Qa", "forbidden_repo"),
-            ("\tsov-qa ", "forbidden_repo"),
             ("bad/repo", "invalid_repo"),
             ("bad_repo", "invalid_repo"),
             ("", "invalid_repo"),
@@ -1444,7 +1442,7 @@ class MainTests(unittest.TestCase):
 
     def test_cli_forbidden_repo_refusal_precedes_configured_secret(self):
         """Finding #1 (CLI half): zero _configured_secret / job calls."""
-        for repo in ("gateway-checks", "GATEWAY-CHECKS", " sov-qa "):
+        for repo in ("gateway-checks", "GATEWAY-CHECKS", " gateway-checks "):
             with self.subTest(repo=repo):
                 secret_calls, job_calls = [], []
 
