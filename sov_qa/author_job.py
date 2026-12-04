@@ -500,7 +500,7 @@ def build_author_prompt(story, *, repo=None, sov_program_toml=None, workspace=No
         ac_text = str(ac)
     findings = blocking_findings or rework_findings or ""
     prev = previous_check_summary or check_summary or ""
-    parts = ["You are the SovWorks code_author lane. Implement exactly this story.", "Story-Id: " + str(story.get("id", "")), "Title: " + str(story.get("title", "")), "Target-Repo: " + str(repo or _story_target_repo(story) or ""), "Body:", str(story.get("body") or story.get("description") or ""), "Acceptance criteria:", ac_text, "Repo sov-program.toml:", toml_text, "Test hygiene rules: tests first; assertions on exact error codes and exact errors; no sleeps; no fixed ports; no hardcoded /tmp paths; use temporary directories and ephemeral ports.", "Return structured JSON only: {\"files\": {rel: content}, \"edits\": {rel: [{\"old\": ..., \"new\": ...}]}, \"summary\": \"...\"}. Do not commit, push, or open a PR; the job does that."]
+    parts = ["You are the SovWorks code_author lane. Implement exactly this story.", "Story-Id: " + str(story.get("id", "")), "Title: " + str(story.get("title", "")), "Target-Repo: " + str(repo or _story_target_repo(story) or ""), "Body:", str(story.get("body") or story.get("description") or ""), "Acceptance criteria:", ac_text, "Repo sov-program.toml:", toml_text, "Test hygiene rules: tests first; assertions on exact error codes and exact errors; no sleeps; no fixed ports; no hardcoded /tmp paths; use temporary directories and ephemeral ports.", "Output ONLY the JSON object (no leading prose, no markdown fences): {\"files\": {rel: content}, \"edits\": {rel: [{\"old\": ..., \"new\": ...}]}, \"summary\": \"...\"}. Do not commit, push, or open a PR; the job does that."]
     if findings:
         parts += ["Blocking findings (rework, same author family, same branch):", str(findings)]
     if prev:
@@ -519,14 +519,24 @@ def _unwrap_payload(data):
         if isinstance(cur, str):
             try:
                 cur = json.loads(cur)
-                continue
-            except Exception:
-                return cur
+            except json.JSONDecodeError:
+                cleaned = "\n".join(line for line in cur.splitlines() if not line.lstrip().startswith("```"))
+                decoder = json.JSONDecoder()
+                payload = cur
+                for match in re.finditer(r"\{", cleaned):
+                    try:
+                        candidate, _ = decoder.raw_decode(cleaned, match.start())
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(candidate, dict) and ("files" in candidate or "edits" in candidate):
+                        payload = candidate
+                return payload
+            continue
         if isinstance(cur, dict):
             if "files" in cur or "edits" in cur:
                 return cur
             hit = None
-            for k in ("result", "output", "response", "author_result", "data", "payload"):
+            for k in ("answer", "result", "output", "response", "author_result", "data", "payload"):
                 if k in cur:
                     hit = cur[k]
                     break
@@ -982,7 +992,9 @@ def _normalize_lane_result(res, fallback_family=None):
     fam = res.get("author_family") or res.get("family") or fallback_family or (res.get("attestation", {}).get("family") if isinstance(res.get("attestation"), dict) else None)
     return cid, fam, payload
 
-def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=None, agent_url=None, sov_agent_token=None, agent_opener=None, mirror_root=None, workspace_root=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, github_opener=None, api_base="https://api.github.com", allowed_hosts=None, ledger_path=None, deadline_s=600.0, author_call_fn=None, runner=None, dry_run=False):
+def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=None, agent_url=None, sov_agent_token=None, agent_opener=None, mirror_root=None, workspace_root=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, github_opener=None, api_base="https://api.github.com", allowed_hosts=None, ledger_path=None, deadline_s=600.0, author_call_fn=None, runner=None, dry_run=False, rehearsal: bool = False):
+    if dry_run and rehearsal:
+        raise AuthorJobError("invalid_arguments", step="validate_args")
     if not isinstance(story, dict):
         raise AuthorJobError("invalid_story", step="author_story")
     story_id = story.get("id") or story.get("story_id")
@@ -1011,22 +1023,34 @@ def run_story_authoring(story, *, owner=_DEFAULT_OWNER, repo=None, agile_client=
                         labels.append(label)
             merged_story["labels"] = labels
         story = merged_story
-    ws = prepare_workspace(mirror_root, repo_name, str(story_id), workspace_root=workspace_root, runner=runner)
-    prompt = build_author_prompt(story, repo=repo_name, workspace=ws)
-    if author_call_fn is not None:
-        res = _call_author_fn(author_call_fn, {"prompt": prompt, "workspace": str(ws), "author_family": None, "branch": branch, "story_id": story_id, "repo": repo_name, "owner": owner})
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+
+    with ExitStack() as cleanup:
+        if rehearsal and workspace_root is None:
+            workspace_root = cleanup.enter_context(TemporaryDirectory(prefix="sov-author-workspace-"))
+        ws = prepare_workspace(mirror_root, repo_name, str(story_id), workspace_root=workspace_root, runner=runner)
+        prompt = build_author_prompt(story, repo=repo_name, workspace=ws)
+        if author_call_fn is not None:
+            res = _call_author_fn(author_call_fn, {"prompt": prompt, "workspace": str(ws), "author_family": None, "branch": branch, "story_id": story_id, "repo": repo_name, "owner": owner})
+        else:
+            if not agent_url or not sov_agent_token:
+                raise AuthorJobError("author_call_failed", step="call_author_lane")
+            res = call_author_lane(agent_url, sov_agent_token=sov_agent_token, owner=owner, repo=repo_name, branch=branch, story_id=str(story_id), prompt=prompt, deadline_s=deadline_s, opener=agent_opener)
         cid, fam, payload = _normalize_lane_result(res)
-    else:
-        if not agent_url or not sov_agent_token:
-            raise AuthorJobError("author_call_failed", step="call_author_lane")
-        res = call_author_lane(agent_url, sov_agent_token=sov_agent_token, owner=owner, repo=repo_name, branch=branch, story_id=str(story_id), prompt=prompt, deadline_s=deadline_s, opener=agent_opener)
-        cid, fam, payload = _normalize_lane_result(res)
-    if not isinstance(cid, str) or _CALL_ID_RE.fullmatch(cid.strip()) is None:
-        raise AuthorJobError("invalid_author_call_id", step="call_author_lane")
-    check_changed_paths(extract_payload_paths(payload), story=story, repo=repo_name)
-    apply_author_changes(ws, payload)
-    check_changed_paths(get_changed_paths(ws, runner=runner), story=story, repo=repo_name)
-    head_sha = create_commit(ws, author_call_id=cid, story_id=str(story_id), runner=runner)
+        if not isinstance(cid, str) or _CALL_ID_RE.fullmatch(cid.strip()) is None:
+            raise AuthorJobError("invalid_author_call_id", step="call_author_lane")
+        check_changed_paths(extract_payload_paths(payload), story=story, repo=repo_name)
+        apply_author_changes(ws, payload)
+        changed_paths = get_changed_paths(ws, runner=runner)
+        check_changed_paths(changed_paths, story=story, repo=repo_name)
+        head_sha = create_commit(ws, author_call_id=cid, story_id=str(story_id), runner=runner)
+        if rehearsal:
+            bare_dir = cleanup.enter_context(TemporaryDirectory(prefix="sov-author-bare-"))
+            git = ["git", "-c", "core.hooksPath=" + os.devnull]
+            _run_cmd([*git, "init", "--bare", bare_dir], runner=runner, step="push_branch")
+            _run_cmd([*git, "-C", str(ws), "push", bare_dir, "HEAD:refs/heads/" + branch], runner=runner, step="push_branch")
+            return {"ok": True, "rehearsal": True, "action": "rehearsed", "story_id": story_id, "repo": repo_name, "branch": branch, "pr": None, "head_sha": head_sha, "author_call_id": cid, "author_family": fam, "changed_paths": changed_paths}
     push_branch(ws, owner, repo_name, branch, author_token_cmd=author_token_cmd, runner=runner, opener=github_opener, api_base=api_base, allowed_hosts=allowed_hosts)
     labs = ["needs-mark-merge"] if "needs-mark-merge" in _story_labels(story) else [AUTO_LABEL]
     title = _text(story.get("title")) or ("SovWorks " + str(story_id))
@@ -1153,7 +1177,9 @@ def run_rework_cycle(owner=_DEFAULT_OWNER, repo=None, pr=None, *, pr_data=None, 
         append_ledger_row(ledger_path, {"action": "rework", "story_id": sid, "repo": repo_name, "branch": head_ref, "pr": pr_num, "head_sha": new_head, "author_call_id": cid, "author_family": fam, "rework_round": rounds + 1, "review_check_id": review_check_id, "verdict": "REWORK", "ok": True})
     return {"ok": True, "action": "reworked", "repo": repo_name, "pr": pr_num, "story_id": sid, "branch": head_ref, "head_sha": new_head, "author_call_id": cid, "author_family": fam, "rework_round": rounds + 1, "review_check_id": review_check_id}
 
-def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent_url=None, sov_agent_token=None, mirror_root=None, workspace_root=None, ledger_path=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, open_prs_by_repo=None, dry_run=False, **kw):
+def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent_url=None, sov_agent_token=None, mirror_root=None, workspace_root=None, ledger_path=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, open_prs_by_repo=None, dry_run=False, rehearsal: bool = False, **kw):
+    if dry_run and rehearsal:
+        raise AuthorJobError("invalid_arguments", step="validate_args")
     repo_list = list(repos) if repos else sorted(ALLOWLISTED_REPOS)
     if agile_client is None:
         raise AuthorJobError("agile_client_missing", step="author_job")
@@ -1161,6 +1187,8 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
     repo_list = list(dict.fromkeys(_repo_suffix(repo) for repo in repo_list))
     if any(repo not in ALLOWLISTED_REPOS for repo in repo_list) or not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9-]+", owner) is None:
         raise AuthorJobError("invalid_target_repo", step="author_job")
+    if open_prs_by_repo is None and rehearsal:
+        open_prs_by_repo = {}
     if open_prs_by_repo is None and not dry_run:
         open_prs_by_repo = {}
         base = _base(kw.get("api_base", "https://api.github.com"), kw.get("allowed_hosts"))
@@ -1175,7 +1203,7 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
     selected_all = pick_next_stories(stories, open_prs, allowed_repos=repo_list)
     results = []
     for story in selected_all:
-        results.append(run_story_authoring(story, owner=owner, repo=_story_target_repo(story), agile_client=agile_client, agent_url=agent_url, sov_agent_token=sov_agent_token, mirror_root=mirror_root, workspace_root=workspace_root, ledger_path=ledger_path, author_token_cmd=author_token_cmd, dry_run=dry_run, **{k: v for k, v in kw.items() if k in {"agent_opener", "github_opener", "api_base", "allowed_hosts", "deadline_s", "author_call_fn", "runner"}}))
+        results.append(run_story_authoring(story, owner=owner, repo=_story_target_repo(story), agile_client=agile_client, agent_url=agent_url, sov_agent_token=sov_agent_token, mirror_root=mirror_root, workspace_root=workspace_root, ledger_path=ledger_path, author_token_cmd=author_token_cmd, dry_run=dry_run, rehearsal=rehearsal, **{k: v for k, v in kw.items() if k in {"agent_opener", "github_opener", "api_base", "allowed_hosts", "deadline_s", "author_call_fn", "runner"}}))
     return {"ok": all(r.get("ok") for r in results), "selected": len(selected_all), "results": results, "error_code": None, "step": None}
 
 class _Parser(argparse.ArgumentParser):
@@ -1195,6 +1223,8 @@ def _parse_cmd_arg(value, default):
 def main(argv=None):
     parser = _Parser(description="SovWorks author + rework job")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--rehearsal", action="store_true")
+    parser.add_argument("--story-json", default=None)
     parser.add_argument("--owner", default=_DEFAULT_OWNER)
     parser.add_argument("--repos", default=",".join(sorted(ALLOWLISTED_REPOS)))
     parser.add_argument("--agile-url", default=None)
@@ -1210,12 +1240,25 @@ def main(argv=None):
     step = "validate_args"
     secrets = tuple(v for v in (os.environ.get("SOVWORKS_AGILE_TOKEN"), os.environ.get("SOVWORKS_AGENT_TOKEN"), os.environ.get("SOV_AGENT_TOKEN"), os.environ.get("AGILE_TOKEN")) if v)
     try:
+        if not args.rehearsal and args.story_json is not None or args.dry_run and args.rehearsal:
+            raise AuthorJobError("invalid_arguments", step=step)
         repos = [r.strip() for r in str(args.repos).split(",") if r.strip()] if isinstance(args.repos, str) else list(args.repos)
         if not repos or any(_repo_suffix(r) not in ALLOWLISTED_REPOS for r in repos):
             raise AuthorJobError("invalid_arguments", step=step)
         if type(args.max_rework_rounds) is not int or args.max_rework_rounds < 0 or args.max_rework_rounds > MAX_REWORK_ROUNDS:
             raise AuthorJobError("invalid_arguments", step=step)
         author_cmd = _parse_cmd_arg(args.author_token_cmd, DEFAULT_AUTHOR_TOKEN_CMD)
+        story = None
+        if args.story_json is not None:
+            try:
+                with open(args.story_json, encoding="utf-8") as story_file:
+                    story = json.load(story_file)
+            except (OSError, ValueError):
+                raise AuthorJobError("invalid_arguments", step=step) from None
+            if not isinstance(story, dict):
+                raise AuthorJobError("invalid_arguments", step=step)
+            if _story_target_repo(story) not in {_repo_suffix(repo) for repo in repos} or re.fullmatch(r"[A-Za-z0-9-]+", args.owner) is None:
+                raise AuthorJobError("invalid_arguments", step=step)
         if args.dry_run:
             summary = {"ok": True, "dry_run": True, "error_code": None, "step": None, "owner": args.owner, "repos": repos, "selected": 0, "authored": 0, "rework": 0, "parked": 0, "max_rework_rounds": args.max_rework_rounds}
             print(json.dumps(_scrub(summary, *secrets), allow_nan=False))
@@ -1225,21 +1268,33 @@ def main(argv=None):
         agent_url = args.agent_url or os.environ.get("SOV_QA_AGENT_URL") or os.environ.get("SOVWORKS_AGENT_URL")
         agile_token = os.environ.get("SOVWORKS_AGILE_TOKEN") or os.environ.get("AGILE_TOKEN")
         agent_token = os.environ.get("SOVWORKS_AGENT_TOKEN") or os.environ.get("SOV_AGENT_TOKEN")
-        if not agile_url or not agent_url or not agent_token:
+        if not agent_url or not agent_token or (story is None and not agile_url):
             raise AuthorJobError("invalid_arguments", step=step)
         step = "author_job"
-        client = AgileClient(agile_url, agile_token)
-        result = run_author_job(owner=args.owner, repos=repos, agile_client=client, agent_url=agent_url, sov_agent_token=agent_token, mirror_root=args.mirror_root, ledger_path=args.ledger_path, author_token_cmd=author_cmd, read_token_cmd=_parse_cmd_arg(args.read_token_cmd, DEFAULT_READ_TOKEN_CMD), dry_run=False)
+        if story is not None:
+            story_result = run_story_authoring(story, owner=args.owner, agent_url=agent_url, sov_agent_token=agent_token, mirror_root=args.mirror_root, rehearsal=True)
+            result = {"ok": story_result.get("ok"), "selected": 1, "results": [story_result]}
+        else:
+            client = AgileClient(agile_url, agile_token)
+            result = run_author_job(owner=args.owner, repos=repos, agile_client=client, agent_url=agent_url, sov_agent_token=agent_token, mirror_root=args.mirror_root, ledger_path=args.ledger_path, author_token_cmd=author_cmd, read_token_cmd=_parse_cmd_arg(args.read_token_cmd, DEFAULT_READ_TOKEN_CMD), dry_run=False, rehearsal=args.rehearsal)
         summary = {"ok": bool(result.get("ok")), "dry_run": False, "error_code": None if result.get("ok") else "author_job_failed", "step": None if result.get("ok") else step, "selected": result.get("selected", 0), "authored": len(result.get("results", [])), "results": result.get("results", [])}
-        if args.metrics_path:
+        if args.rehearsal:
+            summary["rehearsal"] = True
+        if args.metrics_path and not args.rehearsal:
             write_prometheus_metrics(args.metrics_path, {"author_selected": summary["selected"], "author_authored": summary["authored"], "last_run_ts": time.time()})
         print(json.dumps(_scrub(summary, *secrets), allow_nan=False))
         return 0 if summary["ok"] else 1
     except AuthorJobError as exc:
-        print(json.dumps({"ok": False, "error_code": exc.code, "error": exc.code, "step": exc.step or step}))
+        summary = {"ok": False, "error_code": exc.code, "error": exc.code, "step": exc.step or step}
+        if args.rehearsal:
+            summary["rehearsal"] = True
+        print(json.dumps(summary))
         return 1
     except Exception:
-        print(json.dumps({"ok": False, "error_code": "author_job_failed", "error": "author_job_failed", "step": step}))
+        summary = {"ok": False, "error_code": "author_job_failed", "error": "author_job_failed", "step": step}
+        if args.rehearsal:
+            summary["rehearsal"] = True
+        print(json.dumps(summary))
         return 1
 
 if __name__ == "__main__":
