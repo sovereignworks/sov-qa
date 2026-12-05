@@ -199,6 +199,21 @@ def verify_ci_green(
     head_sha: str,
     required_checks: list[str] | None = None,
 ) -> dict:
+    valid_required = (
+        isinstance(required_checks, list)
+        and len(required_checks) > 0
+        and _string_list(required_checks)
+    )
+    if not valid_required:
+        return {
+            "ok": False,
+            "reason": "missing_required_checks",
+            "checked": 0,
+            "failing": [],
+            "pending": [],
+            "missing_required": [],
+        }
+
     matching = [
         run
         for run in check_runs
@@ -226,8 +241,7 @@ def verify_ci_green(
         and isinstance(run.get("name"), str)
         and run["name"].strip()
     }
-    valid_required = required_checks is None or _string_list(required_checks)
-    missing = sorted(set(required_checks or []) - successful_names) if valid_required else []
+    missing = sorted(set(required_checks) - successful_names)
 
     if not matching:
         reason = "no_check_runs"
@@ -235,7 +249,7 @@ def verify_ci_green(
         reason = "checks_pending"
     elif failing:
         reason = "checks_failed"
-    elif not valid_required or missing:
+    elif missing:
         reason = "required_check_missing_or_not_success"
     elif any(
         not isinstance(run.get("name"), str) or not run["name"].strip()
@@ -299,6 +313,8 @@ def verify_two_family_approves(
         if not isinstance(attestation, dict):
             return result("invalid_attestation")
         family = attestation.get("family")
+        attested_head_sha = attestation.get("head_sha")
+        attested_call_id = attestation.get("call_id")
         if (
             attestation.get("ok") is not True
             or attestation.get("state") != "done"
@@ -306,15 +322,11 @@ def verify_two_family_approves(
             or attestation.get("target_repo") != target_repo
             or not isinstance(family, str)
             or not family.strip()
-            or ("head_sha" in attestation and attestation["head_sha"] != head_sha)
-            or ("verdict" in attestation and attestation["verdict"] != "APPROVE")
-            or (
-                "call_id" in attestation
-                and (
-                    not isinstance(attestation["call_id"], str)
-                    or attestation["call_id"].lower() != call_id.lower()
-                )
-            )
+            or attested_head_sha is None
+            or attested_head_sha != head_sha
+            or attestation.get("verdict") != "APPROVE"
+            or not isinstance(attested_call_id, str)
+            or attested_call_id.lower() != call_id.lower()
         ):
             return result("invalid_attestation")
         families.add(family.strip().lower())
@@ -559,12 +571,24 @@ def run_merge_job(
     ):
         return blocked("invalid_changed_files")
     files = [entry["filename"] for entry in file_entries]
-    if len(set(files)) != len(files):
+    seen_paths = set(files)
+    if len(seen_paths) != len(files):
         return blocked("invalid_changed_files")
     if "changed_files" in live_pr and (
         type(live_pr["changed_files"]) is not int or live_pr["changed_files"] != len(files)
     ):
         return blocked("incomplete_changed_files")
+
+    affected_paths = files.copy()
+    for entry in file_entries:
+        if "previous_filename" not in entry and entry.get("status") != "renamed":
+            continue
+        previous_filename = entry.get("previous_filename")
+        if not isinstance(previous_filename, str) or not previous_filename.strip():
+            return blocked("invalid_changed_files")
+        if previous_filename not in seen_paths:
+            seen_paths.add(previous_filename)
+            affected_paths.append(previous_filename)
 
     try:
         check_runs = _fetch_pages(
@@ -573,8 +597,13 @@ def run_merge_job(
     except Exception:
         return blocked("github_checks_fetch_failed")
 
+    effective_required_checks = (
+        required_checks
+        if required_checks is not None
+        else (policy.get("required_checks") if isinstance(policy, dict) else None)
+    )
     ci_res = verify_ci_green(
-        check_runs, head_sha=head_sha, required_checks=required_checks
+        check_runs, head_sha=head_sha, required_checks=effective_required_checks
     )
     if not ci_res["ok"]:
         return blocked(ci_res["reason"])
@@ -584,23 +613,10 @@ def run_merge_job(
     if not rev_res["ok"]:
         return blocked(rev_res["reason"])
     pol_res = evaluate_merge_policy(
-        full_repo, pr, head_sha, files, policy, human_approval=human_approval, now=now
+        full_repo, pr, head_sha, affected_paths, policy, human_approval=human_approval, now=now
     )
     if not pol_res["allowed"]:
         return blocked(pol_res["reason"])
-
-    for entry in file_entries:
-        if "previous_filename" not in entry and entry.get("status") != "renamed":
-            continue
-        previous_filename = entry.get("previous_filename")
-        if not isinstance(previous_filename, str) or not previous_filename.strip():
-            return blocked("invalid_changed_files")
-        if previous_filename not in files:
-            previous_path_policy = evaluate_merge_policy(
-                full_repo, pr, head_sha, [*files, previous_filename], policy
-            )
-            if not previous_path_policy["allowed"]:
-                return blocked(previous_path_policy["reason"])
 
     if merge_cmd_prefix is None and owner != SOVWORKS_MERGE_ORG:
         return blocked("unsupported_merge_owner")

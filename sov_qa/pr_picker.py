@@ -146,7 +146,6 @@ def _latest_green_ci_completed_at(
     *,
     required_ci_checks: Sequence[str] | None = None,
 ) -> datetime | None:
-    earliest = datetime.min.replace(tzinfo=timezone.utc)
     latest_by_name = {}
 
     for check in all_ci_checks:
@@ -154,17 +153,27 @@ def _latest_green_ci_completed_at(
         if not isinstance(name, str) or not name.strip():
             continue
 
-        completed_at = _parse_utc_timestamp(check.get("completed_at"))
         started_at = _parse_utc_timestamp(check.get("started_at"))
+        completed_at = _parse_utc_timestamp(check.get("completed_at"))
         check_id = check.get("id")
-        key = (
-            completed_at or started_at or earliest,
-            started_at or earliest,
-            check_id if type(check_id) is int else 0,
-        )
+        cid = check_id if type(check_id) is int else 0
+
         previous = latest_by_name.get(name)
-        if previous is None or key > previous[0]:
-            latest_by_name[name] = (key, check, completed_at)
+        if previous is None:
+            supersedes = True
+        else:
+            prev_started, prev_id, prev_check, _ = previous
+            if started_at is not None and prev_started is not None:
+                supersedes = (started_at, cid) > (prev_started, prev_id)
+            elif started_at is None and prev_started is None:
+                supersedes = cid > prev_id
+            elif started_at is None:
+                supersedes = check.get("status") != "completed" and cid > max(0, prev_id)
+            else:
+                supersedes = prev_check.get("status") == "completed" or cid > prev_id
+
+        if supersedes:
+            latest_by_name[name] = (started_at, cid, check, completed_at)
 
     names = latest_by_name if required_ci_checks is None else required_ci_checks
     latest_completed_at = None
@@ -172,7 +181,7 @@ def _latest_green_ci_completed_at(
         latest = latest_by_name.get(name)
         if latest is None:
             return None
-        _, check, completed_at = latest
+        _, _, check, completed_at = latest
         if (
             check.get("status") != "completed"
             or check.get("conclusion") != "success"
@@ -183,7 +192,6 @@ def _latest_green_ci_completed_at(
             latest_completed_at = completed_at
 
     return latest_completed_at
-
 
 
 def has_current_review_check(
