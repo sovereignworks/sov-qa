@@ -91,7 +91,9 @@ import sys
 import traceback
 import unittest
 
-methods, new_modules = json.loads(sys.argv[1])
+_MISSING_API_ERRORS = (TypeError, AttributeError, ImportError, ModuleNotFoundError, NameError)
+
+methods, new_modules, empty_new_modules, allow_missing_api = json.loads(sys.argv[1])
 _dumps = json.dumps
 _os_open = os.open
 _os_write = os.write
@@ -106,12 +108,24 @@ sys.path.insert(0, str(pathlib.Path.cwd()))
 def error(label, info):
     exc = info[1]
     missing = getattr(exc, 'name', None)
-    allowed = isinstance(exc, (ImportError, ModuleNotFoundError)) and bool(new_modules)
-    allowed = allowed and any(
-        missing == name or repr(name) in str(exc) or ('"' + name + '"') in str(exc)
-        for name in new_modules)
-    report['errors'].append({'test': label, 'is_new_module_import': bool(allowed),
-                             'tail': ''.join(traceback.format_exception(*info))[-12000:]})
+    is_new_module_import = (
+        isinstance(exc, (ImportError, ModuleNotFoundError)) and bool(new_modules)
+        and any(
+            missing == name or repr(name) in str(exc) or ('"' + name + '"') in str(exc)
+            for name in new_modules))
+    is_dummy_module_import = (
+        isinstance(exc, (ImportError, ModuleNotFoundError)) and bool(empty_new_modules)
+        and any(
+            missing == name or repr(name) in str(exc) or ('"' + name + '"') in str(exc)
+            for name in empty_new_modules))
+    is_missing_api_error = (
+        bool(allow_missing_api) and isinstance(exc, _MISSING_API_ERRORS)
+        and not is_dummy_module_import)
+    report['errors'].append({
+        'test': label,
+        'is_new_module_import': bool(is_new_module_import),
+        'is_missing_api_error': bool(is_missing_api_error),
+        'tail': ''.join(traceback.format_exception(*info))[-12000:]})
 
 for filename, qualname in methods:
     label = filename + '::' + qualname
@@ -132,7 +146,7 @@ for filename, qualname in methods:
             for key in ('passed', 'failures'):
                 report[key][:] = [item for item in report[key] if item != label]
             report['errors'].append({
-                'test': label, 'is_new_module_import': False,
+                'test': label, 'is_new_module_import': False, 'is_missing_api_error': False,
                 'tail': 'Test was skipped (not an assertion failure): ' + str(reason)})
         def addSubTest(self, test, subtest, info):
             super().addSubTest(test, subtest, info)
@@ -157,8 +171,9 @@ for filename, qualname in methods:
     except BaseException:
         error(label, sys.exc_info())
     if sum(map(len, report.values())) == start:
-        report['errors'].append({'test': label, 'is_new_module_import': False,
-                                'tail': 'Test did not produce an assertion failure (skipped or not executed).'})
+        report['errors'].append({
+            'test': label, 'is_new_module_import': False, 'is_missing_api_error': False,
+            'tail': 'Test did not produce an assertion failure (skipped or not executed).'})
 _payload = _dumps(report).encode('utf-8')
 _fd = _os_open(_sov_qa_inspect_out, _O_WRONLY | _O_TRUNC | _O_CREAT, 0o600)
 try:
@@ -222,7 +237,8 @@ def _run(command, tree, timeout_s, pass_env=(), *, extra_env=None):
         raise RuntimeError(f'Cannot execute test command: {exc}') from exc
 
 
-def _inspect(methods, new_modules, tree, timeout_s, pass_env):
+def _inspect(methods, new_modules, tree, timeout_s, pass_env, empty_new_modules=(),
+             *, allow_missing_api=True):
     # Remove the private channel from the environment before importing tests.
     script = ("import os\n"
               "_sov_qa_inspect_out = os.environ.pop('SOV_QA_INSPECT_OUT')\n"
@@ -230,7 +246,8 @@ def _inspect(methods, new_modules, tree, timeout_s, pass_env):
     with tempfile.TemporaryDirectory(prefix='sov-qa-inspect-') as directory:
         output = Path(directory) / 'verdict.json'
         inspection = _run(
-            [sys.executable, '-c', script, json.dumps([methods, new_modules])],
+            [sys.executable, '-c', script,
+             json.dumps([methods, new_modules, empty_new_modules, allow_missing_api])],
             tree, timeout_s, pass_env=pass_env,
             extra_env={'SOV_QA_INSPECT_OUT': str(output)})
         try:
@@ -246,6 +263,7 @@ def _inspect(methods, new_modules, tree, timeout_s, pass_env):
             or not all(isinstance(item, dict)
                        and isinstance(item.get('test'), str)
                        and isinstance(item.get('is_new_module_import'), bool)
+                       and isinstance(item.get('is_missing_api_error'), bool)
                        and isinstance(item.get('tail'), str) for item in errors)):
         raise ValueError('Invalid inspection entries.')
     labels = {f'{path}::{name}' for path, name in methods}
@@ -428,15 +446,33 @@ def run_red_green_gate(
                             crashed_mutants=details.get('crashed_mutants', 0),
                             head_exit_code=0)
             new_modules = []
+            empty_new_modules = []
             for path in head.rglob('*.py'):
                 name = path.relative_to(head).as_posix()
-                if (not _is_test(name) and not _safe_file(base, name).exists()
-                        and _has_executable_code(head / name)):
+                if not _is_test(name) and not _safe_file(base, name).exists():
                     parts = list(PurePosixPath(name).with_suffix('').parts)
                     if parts[-1] == '__init__':
                         parts.pop()
                     if parts:
-                        new_modules.append('.'.join(parts))
+                        module_name = '.'.join(parts)
+                        if _has_executable_code(head / name):
+                            new_modules.append(module_name)
+                        else:
+                            empty_new_modules.append(module_name)
+            has_executable_prod_change = bool(new_modules) or any(
+                not _is_test(name)
+                and (not name.endswith('.py') or _safe_file(base, name).exists()
+                     or _has_executable_code(head / name))
+                for name in changed)
+            ancestors = {
+                '.'.join(parts[:i])
+                for mod in new_modules
+                for parts in (mod.split('.'),)
+                for i in range(1, len(parts))
+            }
+            empty_new_modules = [
+                mod for mod in empty_new_modules if mod not in new_modules and mod not in ancestors
+            ]
             for name in selected:
                 _copy_file(snapshot, base, name)
             try:
@@ -455,15 +491,21 @@ def run_red_green_gate(
             if new_methods:
                 try:
                     passed, failures, errors = _inspect(
-                        new_methods, new_modules, base, timeout_s, pass_env)
+                        new_methods, [*new_modules, *sorted(ancestors)], base, timeout_s, pass_env,
+                        empty_new_modules=empty_new_modules,
+                        allow_missing_api=has_executable_prod_change)
                     labels = {f'{path}::{name}' for path, name in new_methods}
                 except (subprocess.TimeoutExpired, RuntimeError, ValueError,
                         IndexError, KeyError, TypeError) as exc:
                     return dict(ok=False, stage='base_setup_error_not_assertion', **details,
                                 errored_on_base=[dict(test='<inspection>', is_new_module_import=False,
-                                                     tail=str(exc))],
+                                                     is_missing_api_error=False, tail=str(exc))],
                                 reason='One or more new tests errored in setup rather than failing on a security assertion.')
-                rejected = [item for item in errors if not item.get('is_new_module_import', False)]
+                rejected = [
+                    item for item in errors
+                    if not (item.get('is_new_module_import', False)
+                            or item.get('is_missing_api_error', False))
+                ]
                 if rejected:
                     return dict(ok=False, stage='base_setup_error_not_assertion', **details,
                                 errored_on_base=rejected, passed_on_base=passed,
