@@ -237,7 +237,6 @@ def _extract_failing_tests_and_excerpts(
 def _fetch_ci_check_diagnostics(
     owner, repo, check_id, *, read_token, opener=None,
     api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0,
-    max_log_bytes=262_144,
 ) -> list[str]:
     if type(check_id) is not int or check_id <= 0:
         return []
@@ -270,32 +269,6 @@ def _fetch_ci_check_diagnostics(
     except Exception:
         pass
 
-    response = None
-    try:
-        if type(max_log_bytes) is int and max_log_bytes > 0:
-            request = urllib.request.Request(
-                f"{repo_url}/actions/jobs/{check_id}/logs",
-                headers={"Authorization": "token " + token, "Accept": "text/plain"},
-                method="GET",
-            )
-            # Injected openers follow the same no-redirect contract as _request.
-            transport = opener if opener is not None else urllib.request.build_opener(_NoRedirect())
-            try:
-                response = transport.open(request, timeout=timeout_s)
-            except urllib.error.HTTPError as exc:
-                response = exc
-            if response.getcode() == 200:
-                log = response.read(max_log_bytes).decode("utf-8", errors="replace").strip()
-                if log:
-                    chunks.append(log)
-    except Exception:
-        pass
-    finally:
-        if response is not None:
-            try:
-                response.close()
-            except Exception:
-                pass
     return _scrub(chunks, token)
 
 

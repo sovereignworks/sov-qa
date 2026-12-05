@@ -99,9 +99,15 @@ def _start_server(state):
                 runs = state["check_runs_by_head"].get(sha, [])
                 self._send(200, {"total_count": len(runs), "check_runs": runs})
             elif "/check-runs/" in path and path.endswith("/annotations"):
-                self._send(200, [])
-            elif "/actions/jobs/" in path and path.endswith("/logs"):
-                self._send(200, LOG_TEXT, "text/plain")
+                check_id_part = path.split("/check-runs/", 1)[1].split("/", 1)[0]
+                check_id = int(check_id_part) if check_id_part.isdigit() else check_id_part
+                annotations_by_check_id = state.get("annotations_by_check_id", {})
+                if check_id in annotations_by_check_id:
+                    self._send(200, annotations_by_check_id[check_id])
+                elif check_id_part in annotations_by_check_id:
+                    self._send(200, annotations_by_check_id[check_id_part])
+                else:
+                    self._send(200, state.get("annotations", []))
             elif "/commits/" in path and path.endswith("/check-suites"):
                 sha = path.split("/commits/")[1].split("/")[0]
                 self._send(200, {"check_suites": [{"head_sha": sha, "created_at": "2023-11-14T22:13:25Z"}]})
@@ -181,8 +187,8 @@ def _stop_server(server, thread):
     thread.join(timeout=5)
 
 
-def _check_run(run_id, name, status, conclusion, sha):
-    return {"id": run_id, "name": name, "status": status, "conclusion": conclusion, "head_sha": sha, "app": {"id": 15368}, "output": {}, "html_url": f"https://github.com/{OWNER}/{REPO}/actions/runs/47338473846/job/{run_id}"}
+def _check_run(run_id, name, status, conclusion, sha, output=None):
+    return {"id": run_id, "name": name, "status": status, "conclusion": conclusion, "head_sha": sha, "app": {"id": 15368}, "output": output if output is not None else {}, "html_url": f"https://github.com/{OWNER}/{REPO}/actions/runs/47338473846/job/{run_id}"}
 
 
 def _posts(requests_log, suffix):
@@ -202,7 +208,7 @@ class TestRedCiReworkAndMergeMain(unittest.TestCase):
             self.fail(f"unexpected ReviewJobError({exc.code!r}, step={exc.step!r})")
 
     def test_red_ci_posts_rework_check_with_test_ids_excerpt_and_zero_broker_calls(self):
-        state = {"head_sha": HEAD1, "check_runs_by_head": {HEAD1: [_check_run(777, "test-pg17", "completed", "failure", HEAD1)]}}
+        state = {"head_sha": HEAD1, "check_runs_by_head": {HEAD1: [_check_run(777, "test-pg17", "completed", "failure", HEAD1, output={"title": "test-pg17 failed", "summary": "1 failure", "text": LOG_TEXT})]}, "annotations_by_check_id": {777: [{"path": "tests/test_explicit_only.py", "start_line": 42, "title": "AssertionError", "message": "ANNOTATION_MARKER_401"}]}}
         server, thread, url, requests_log = _start_server(state)
         try:
             result = self._run_review(OWNER, REPO, PR, read_token="fake-read-tok", review_app_token="fake-review-tok", sov_agent_token="fake-agent-tok", agent_url=url, api_base="https://api.github.com", opener=_LocalOpener(url))
@@ -225,6 +231,28 @@ class TestRedCiReworkAndMergeMain(unittest.TestCase):
         self.assertIn("AssertionError: 200 != 401", summary)
         self.assertNotIn("TAIL_SENTINEL_MUST_BE_TRUNCATED", summary)
         self.assertLessEqual(len(summary), 6500)
+        self.assertIn("https://github.com/sovereignworks/sov-agent/actions/runs/47338473846/job/777", summary)
+        self.assertEqual([r for r in requests_log if "/actions/jobs" in r["path"]], [])
+
+    def test_red_ci_never_requests_actions_jobs_url(self):
+        state = {"head_sha": HEAD1, "check_runs_by_head": {HEAD1: [_check_run(777, "test-pg17", "completed", "failure", HEAD1, output={"title": "test-pg17 failed", "summary": "check output detail"})]}, "annotations_by_check_id": {777: [{"path": "tests/test_explicit_only.py", "start_line": 42, "title": "test failure", "message": "ANNOTATION_MARKER_401"}]}}
+        server, thread, url, requests_log = _start_server(state)
+        try:
+            result = self._run_review(OWNER, REPO, PR, read_token="fake-read-tok", review_app_token="fake-review-tok", sov_agent_token="fake-agent-tok", agent_url=url, api_base="https://api.github.com", opener=_LocalOpener(url))
+        finally:
+            _stop_server(server, thread)
+        self.assertEqual([r for r in requests_log if "/actions/jobs" in r["path"]], [])
+        self.assertTrue(any("/check-runs/777/annotations" in r["path"] for r in requests_log))
+        self.assertEqual(_posts(requests_log, "/v1/calls"), [])
+        posts = _posts(requests_log, "/check-runs")
+        self.assertEqual(len(posts), 1)
+        body = posts[0]["json"]
+        self.assertEqual(body["output"]["title"], "review/cross-family: REWORK")
+        summary = body["output"]["summary"]
+        self.assertIn("test-pg17", summary)
+        self.assertIn("https://github.com/sovereignworks/sov-agent/actions/runs/47338473846/job/777", summary)
+        self.assertIn("check output detail", summary)
+        self.assertIn("ANNOTATION_MARKER_401", summary)
 
     def test_pending_ci_posts_no_check_and_waits_with_zero_broker_calls(self):
         state = {"head_sha": HEAD1, "check_runs_by_head": {HEAD1: [_check_run(777, "test-pg17", "in_progress", None, HEAD1)]}}
