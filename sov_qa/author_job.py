@@ -1047,6 +1047,8 @@ def parse_pr_story_id(body):
     return _parse_body_field(body, ("Story-Id", "Sov-Story-Id"))
 
 def find_rework_candidates(owner, repo, prs, *, github_token=None, check_runs_by_sha=None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID):
+    from .pr_picker import _is_error_review_check
+
     out = []
     if not isinstance(prs, list):
         raise AuthorJobError("invalid_pr_response", step="find_rework")
@@ -1086,9 +1088,12 @@ def find_rework_candidates(owner, repo, prs, *, github_token=None, check_runs_by
                 latest, latest_key = c, key
         if latest is None or latest.get("status") != "completed" or latest.get("conclusion") != "failure":
             continue
+        if _is_error_review_check(latest, check_name=check_name):
+            continue
         body = pr.get("body") or ""
         out.append({"owner": owner, "repo": repo, "pr": pr.get("number"), "head_sha": head_sha, "branch": ref, "story_id": parse_pr_story_id(body), "author_call_id": _parse_body_field(body, ("Sov-Author-Call-Id",)), "blocking_findings": extract_blocking_findings(latest), "review_check_id": latest.get("id"), "check_run": latest, "pr_data": pr})
     return out
+
 
 def count_rework_rounds(ledger_path=None, *, repo=None, pr=None, story_id=None, commits=None, ledger_rows=None):
     if isinstance(commits, (list, tuple)):
@@ -1366,8 +1371,10 @@ def run_rework_cycle(owner=_DEFAULT_OWNER, repo=None, pr=None, *, pr_data=None, 
         append_ledger_row(ledger_path, {"action": "rework", "story_id": sid, "repo": repo_name, "branch": head_ref, "pr": pr_num, "head_sha": new_head, "author_call_id": cid, "author_family": fam, "rework_round": rounds + 1, "review_check_id": review_check_id, "verdict": "REWORK", "ok": True})
     return {"ok": True, "action": "reworked", "repo": repo_name, "pr": pr_num, "story_id": sid, "branch": head_ref, "head_sha": new_head, "author_call_id": cid, "author_family": fam, "rework_round": rounds + 1, "review_check_id": review_check_id}
 
-def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent_url=None, sov_agent_token=None, mirror_root=None, workspace_root=None, ledger_path=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, open_prs_by_repo=None, dry_run=False, rehearsal: bool = False, **kw):
+def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent_url=None, sov_agent_token=None, mirror_root=None, workspace_root=None, ledger_path=None, author_token_cmd=DEFAULT_AUTHOR_TOKEN_CMD, open_prs_by_repo=None, dry_run=False, rehearsal: bool = False, max_rework_rounds: int = MAX_REWORK_ROUNDS, **kw):
     if dry_run and rehearsal:
+        raise AuthorJobError("invalid_arguments", step="validate_args")
+    if type(max_rework_rounds) is not int or not 0 <= max_rework_rounds <= MAX_REWORK_ROUNDS:
         raise AuthorJobError("invalid_arguments", step="validate_args")
     repo_list = list(repos) if repos else sorted(ALLOWLISTED_REPOS)
     if agile_client is None:
@@ -1376,6 +1383,7 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
     repo_list = list(dict.fromkeys(_repo_suffix(repo) for repo in repo_list))
     if any(repo not in ALLOWLISTED_REPOS for repo in repo_list) or not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9-]+", owner) is None:
         raise AuthorJobError("invalid_target_repo", step="author_job")
+    rework_candidates = []
     if open_prs_by_repo is None and rehearsal:
         open_prs_by_repo = {}
     if open_prs_by_repo is None and not dry_run:
@@ -1388,12 +1396,56 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
                 if not isinstance(pulls, list) or len(pulls) >= 100 or any(not isinstance(pr, dict) for pr in pulls):
                     raise AuthorJobError("invalid_pr_response", step="author_job")
                 open_prs_by_repo[name] = pulls
+            for name in repo_list:
+                rework_candidates.extend(find_rework_candidates(
+                    owner, name, open_prs_by_repo.get(name, []),
+                    github_token=token, check_runs_by_sha=kw.get("check_runs_by_sha"),
+                    opener=opener, api_base=base, allowed_hosts=kw.get("allowed_hosts"),
+                ))
+    elif not rehearsal and open_prs_by_repo is not None:
+        read_token = kw.get("read_token") or kw.get("github_token")
+        check_runs_by_sha = kw.get("check_runs_by_sha")
+        if check_runs_by_sha is not None or read_token:
+            for name in repo_list:
+                rework_candidates.extend(find_rework_candidates(
+                    owner, name, open_prs_by_repo.get(name, []),
+                    github_token=read_token, check_runs_by_sha=check_runs_by_sha,
+                    opener=kw.get("github_opener") or kw.get("opener"),
+                    api_base=kw.get("api_base", "https://api.github.com"),
+                    allowed_hosts=kw.get("allowed_hosts"),
+                ))
+
+    results = []
+    rework_results = []
+    for cand in rework_candidates:
+        result = run_rework_cycle(
+            owner, cand["repo"], cand["pr"], pr_data=cand["pr_data"],
+            agile_client=agile_client, agent_url=agent_url, sov_agent_token=sov_agent_token,
+            mirror_root=mirror_root, workspace_root=workspace_root, ledger_path=ledger_path,
+            max_rework_rounds=max_rework_rounds, author_token_cmd=author_token_cmd,
+            dry_run=dry_run, check_runs=[cand["check_run"]], story_id=cand.get("story_id"),
+            **{k: v for k, v in kw.items() if k in {
+                "agent_opener", "github_opener", "opener", "api_base", "allowed_hosts",
+                "deadline_s", "author_call_fn", "runner", "author_family", "rework_rounds",
+            }},
+        )
+        rework_results.append(result)
+        results.append(result)
+
     open_prs = [dict(pr, repo=name) for name, pulls in (open_prs_by_repo or {}).items() for pr in pulls]
     selected_all = pick_next_stories(stories, open_prs, allowed_repos=repo_list)
-    results = []
     for story in selected_all:
         results.append(run_story_authoring(story, owner=owner, repo=_story_target_repo(story), agile_client=agile_client, agent_url=agent_url, sov_agent_token=sov_agent_token, mirror_root=mirror_root, workspace_root=workspace_root, ledger_path=ledger_path, author_token_cmd=author_token_cmd, dry_run=dry_run, rehearsal=rehearsal, **{k: v for k, v in kw.items() if k in {"agent_opener", "github_opener", "api_base", "allowed_hosts", "deadline_s", "author_call_fn", "runner"}}))
-    return {"ok": all(r.get("ok") for r in results), "selected": len(selected_all), "results": results, "error_code": None, "step": None}
+    return {
+        "ok": all(r.get("ok") for r in results),
+        "selected": len(selected_all),
+        "rework": sum(1 for r in rework_results if r.get("action") in {"reworked", "would_rework"}),
+        "parked": sum(1 for r in rework_results if r.get("action") == "parked_max_rework"),
+        "results": results,
+        "error_code": None,
+        "step": None,
+    }
+
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -1465,8 +1517,18 @@ def main(argv=None):
             result = {"ok": story_result.get("ok"), "selected": 1, "results": [story_result]}
         else:
             client = AgileClient(agile_url, agile_token)
-            result = run_author_job(owner=args.owner, repos=repos, agile_client=client, agent_url=agent_url, sov_agent_token=agent_token, mirror_root=args.mirror_root, ledger_path=args.ledger_path, author_token_cmd=author_cmd, read_token_cmd=_parse_cmd_arg(args.read_token_cmd, DEFAULT_READ_TOKEN_CMD), dry_run=False, rehearsal=args.rehearsal)
-        summary = {"ok": bool(result.get("ok")), "dry_run": False, "error_code": None if result.get("ok") else "author_job_failed", "step": None if result.get("ok") else step, "selected": result.get("selected", 0), "authored": len(result.get("results", [])), "results": result.get("results", [])}
+            result = run_author_job(owner=args.owner, repos=repos, agile_client=client, agent_url=agent_url, sov_agent_token=agent_token, mirror_root=args.mirror_root, ledger_path=args.ledger_path, author_token_cmd=author_cmd, read_token_cmd=_parse_cmd_arg(args.read_token_cmd, DEFAULT_READ_TOKEN_CMD), dry_run=False, rehearsal=args.rehearsal, max_rework_rounds=args.max_rework_rounds)
+        summary = {
+            "ok": bool(result.get("ok")),
+            "dry_run": False,
+            "error_code": None if result.get("ok") else "author_job_failed",
+            "step": None if result.get("ok") else step,
+            "selected": result.get("selected", 0),
+            "authored": len(result.get("results", [])),
+            "rework": result.get("rework", 0),
+            "parked": result.get("parked", 0),
+            "results": result.get("results", []),
+        }
         if args.rehearsal:
             summary["rehearsal"] = True
         if args.metrics_path and not args.rehearsal:

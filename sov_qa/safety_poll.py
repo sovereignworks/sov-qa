@@ -191,6 +191,13 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
             for repo in dict.fromkeys(repos):
                 summary["repos_checked"] += 1
                 saved_etag = state["etags"].get(repo)
+                if any(
+                    isinstance(entry, dict)
+                    and entry.get("repo") == repo
+                    and entry.get("redispatch_requested")
+                    for entry in state["dispatched"].values()
+                ):
+                    saved_etag = None
                 state["etags"].pop(repo, None)
                 step = "fetch_open_prs"
                 response = fetch_open_prs_with_etag(owner, repo, github_token=token,
