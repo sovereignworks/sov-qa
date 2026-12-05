@@ -3,6 +3,9 @@ import ast
 import io
 import json
 import operator
+import os
+import re
+import subprocess
 import tokenize
 from pathlib import Path
 
@@ -14,6 +17,7 @@ _UNKNOWN = object()
 _COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
             ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
             ast.Is: operator.is_, ast.IsNot: operator.is_not}
+_DIFF_HUNK = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
 
 
 def _name(node):
@@ -360,29 +364,130 @@ def scan_test_file(path: Path) -> list[dict]:
     return sorted(findings, key=lambda item: (item['line'], item['rule']))
 
 
-def scan_tests(target: Path) -> dict:
+def _input_error(path: Path, message: str) -> dict:
+    return dict(ok=False, files_scanned=0, findings=[dict(
+        file=str(path), line=1, rule='input_error', message=message)])
+
+
+def _git(directory: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ['git', '-C', str(directory), '--literal-pathspecs', *args],
+        capture_output=True, check=False,
+    )
+
+
+def scan_tests(target: Path, *, base_ref: str | None = None, repo: Path | None = None) -> dict:
     target = Path(target)
     if not target.exists():
-        return dict(ok=False, files_scanned=0, findings=[dict(
-            file=str(target), line=1, rule='input_error', message='Path does not exist.')])
+        return _input_error(target, 'Path does not exist.')
     files = [target] if target.is_file() else sorted(
         path for path in target.rglob('*.py')
         if (path.name.startswith('test') or path.name.endswith('_test.py')
             or path.name == 'conftest.py' or 'tests' in path.parts)
         and not {'.git', '__pycache__', '.venv'}.intersection(path.relative_to(target).parts))
-    findings = [finding for path in files for finding in scan_test_file(path)]
-    return dict(ok=not findings, files_scanned=len(files), findings=findings)
+    if not base_ref:
+        findings = [finding for path in files for finding in scan_test_file(path)]
+        return dict(ok=not findings, files_scanned=len(files), findings=findings)
+
+    try:
+        if repo is not None:
+            repo_root = Path(repo).resolve()
+        else:
+            start_dir = target.resolve().parent if target.is_file() else target.resolve()
+            result = _git(start_dir, 'rev-parse', '--show-toplevel')
+            root = result.stdout.removesuffix(b'\n')
+            if result.returncode or not root:
+                return _input_error(target, 'Could not resolve a Git repository root.')
+            repo_root = Path(os.fsdecode(root)).resolve()
+
+        result = _git(repo_root, 'merge-base', '--', base_ref, 'HEAD')
+        merge_base = os.fsdecode(result.stdout.strip())
+        if result.returncode or not merge_base:
+            return _input_error(target, f'Could not compute merge base for {base_ref!r} and HEAD.')
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _input_error(target, str(exc))
+
+    blocking, baseline = [], []
+    for path in files:
+        try:
+            resolved_path = path.resolve()
+            rel_posix = resolved_path.relative_to(repo_root).as_posix()
+        except ValueError:
+            return _input_error(path, f'Path is outside the Git repository root {repo_root}.')
+        except (OSError, RuntimeError) as exc:
+            return _input_error(path, str(exc))
+
+        try:
+            result = _git(repo_root, 'cat-file', '-e', '--', f'{merge_base}:{rel_posix}')
+            is_new = result.returncode != 0
+            added_lines = set()
+            if not is_new:
+                result = _git(repo_root, 'diff', '-U0', '--no-renames', '--no-color',
+                              '--no-ext-diff', '--no-textconv', merge_base, '--', rel_posix)
+                if result.returncode:
+                    detail = os.fsdecode(result.stderr).strip()
+                    return _input_error(path, detail or 'Could not compute Git diff.')
+                for match in _DIFF_HUNK.finditer(os.fsdecode(result.stdout)):
+                    start = int(match.group(1))
+                    count = 1 if match.group(2) is None else int(match.group(2))
+                    if count > 0:
+                        added_lines.update(range(start, start + count))
+        except (OSError, ValueError) as exc:
+            return _input_error(path, str(exc))
+
+        for item in scan_test_file(path):
+            if is_new or item['line'] in added_lines or item['rule'] == 'parse_error':
+                blocking.append(item)
+            else:
+                baseline.append(item)
+
+    return dict(
+        ok=not blocking,
+        files_scanned=len(files),
+        findings=blocking,
+        baseline_findings=baseline,
+        baseline_count=len(baseline),
+        base_ref=base_ref,
+        merge_base=merge_base,
+    )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Static test integrity gate')
     parser.add_argument('path', type=Path)
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--base', default=None,
+                        help='Git base ref for added-line diff scoping; defaults to BASE_SHA env var if set')
+    parser.add_argument('--repo', type=Path, default=None,
+                        help='Git repository root for --base diff scoping')
+    parser.add_argument('--all-lines', action='store_true',
+                        help='Scan all lines even when BASE_SHA is set in the environment')
     args = parser.parse_args(argv)
-    result = scan_tests(args.path)
-    print(json.dumps(result, indent=2) if args.json else '\n'.join(
-        f"{item['file']}:{item['line']}: {item['rule']}: {item['message']}"
-        for item in result['findings']) or 'OK')
+
+    if args.all_lines:
+        base_ref = None
+    elif args.base is not None:
+        base_ref = args.base.strip() or None
+    else:
+        base_ref = (os.environ.get('BASE_SHA') or '').strip() or None
+
+    result = scan_tests(args.path, base_ref=base_ref, repo=args.repo)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        lines = ['OK'] if result['ok'] else [
+            f"{item['file']}:{item['line']}: {item['rule']}: {item['message']}"
+            for item in result['findings']
+        ]
+        baseline = result.get('baseline_findings')
+        if baseline:
+            lines.append(
+                f'baseline_summary: {len(baseline)} pre-existing finding(s) outside added lines (non-blocking)')
+            lines.extend(
+                f"baseline (non-blocking): {item['file']}:{item['line']}: {item['rule']}: {item['message']}"
+                for item in baseline
+            )
+        print('\n'.join(lines))
     return 0 if result['ok'] else 1
 
 
