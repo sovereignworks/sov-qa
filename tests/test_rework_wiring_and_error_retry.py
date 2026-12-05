@@ -41,8 +41,11 @@ class _LocalOpener:
             body = request.data
             if data is not None:
                 body = data
-        if url.startswith("https://api.github.com"):
-            url = self._base_url + url[len("https://api.github.com"):]
+        local = urllib.parse.urlparse(self._base_url)
+        parsed = urllib.parse.urlparse(url)
+        url = urllib.parse.urlunparse(
+            (local.scheme, local.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
         real_request = urllib.request.Request(
             url, data=body, method=method
         )
