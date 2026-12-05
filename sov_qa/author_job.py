@@ -38,10 +38,11 @@ _PROTECTED_FILES = frozenset({"sov_qa/review_job.py", "sov_qa/run_job.py", "sov_
 _MAX_JSON = 4 * 1024 * 1024
 
 class AuthorJobError(RuntimeError):
-    def __init__(self, code, *, step=None):
+    def __init__(self, code, *, step=None, detail=None):
         self.code = code
         self.error_code = code
         self.step = step or "unknown"
+        self.detail = detail
         super().__init__(code)
 
 def _fail(code, step="unknown"):
@@ -174,12 +175,17 @@ def _http_json(method, url, *, token=None, payload=None, opener=None, timeout_s=
             return 200, response
         status = response.getcode() if hasattr(response, "getcode") else getattr(response, "status", None)
         if isinstance(status, int) and 300 <= status < 400:
-            raise ValueError
+            raise AuthorJobError("http_request_failed", step=step, detail=f"redirect_refused: http_{status}")
         if status not in accepted:
-            raise ValueError
+            excerpt = response.read(512) if hasattr(response, "read") else b""
+            if isinstance(excerpt, (bytes, bytearray)):
+                excerpt = excerpt.decode("utf-8", errors="replace")
+            excerpt = " ".join(excerpt.split()) if isinstance(excerpt, str) else ""
+            detail = f"http_{status}: {excerpt}" if excerpt else f"http_{status}"
+            raise AuthorJobError("http_request_failed", step=step, detail=_scrub(detail, token)[:300])
         body = response.read(_MAX_JSON + 1) if hasattr(response, "read") else b""
-        if isinstance(body, (bytes, bytearray)) and len(body) > _MAX_JSON:
-            raise ValueError
+        if isinstance(body, (bytes, bytearray, str)) and len(body) > _MAX_JSON:
+            raise AuthorJobError("http_request_failed", step=step, detail="response_too_large")
         if isinstance(body, (bytes, bytearray)):
             body = bytes(body).decode("utf-8")
         if body is None or body == "":
@@ -187,8 +193,11 @@ def _http_json(method, url, *, token=None, payload=None, opener=None, timeout_s=
         return status, json.loads(body) if isinstance(body, str) else body
     except AuthorJobError:
         raise
-    except Exception:
-        raise AuthorJobError("http_request_failed", step=step) from None
+    except json.JSONDecodeError:
+        raise AuthorJobError("http_request_failed", step=step, detail="invalid_json_response") from None
+    except Exception as exc:
+        detail = _scrub(f"transport_error: {type(exc).__name__}", token)[:300]
+        raise AuthorJobError("http_request_failed", step=step, detail=detail) from None
     finally:
         if response is not None and hasattr(response, "close"):
             try:
@@ -479,12 +488,12 @@ def prepare_workspace(mirror_root, repo, story_id, *, workspace_root=None, work_
 def _contains_privacy_filtered_literal(text):
     patterns = (
         r"-----(?:BEGIN|END) [^\r\n]+?-----",
-        r"[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@]+:[^\s/@]+@",
-        r"\b(?:gh[pous]_|github_pat_|sk-|xox[bpas]-)[A-Za-z0-9_-]+",
-        r"\bAKIA[A-Z0-9]{16}\b",
-        r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-        r"(?i:\b(?:Basic|Bearer)[ \t]+[A-Za-z0-9._~+/=-]{8,})",
-        r"(?i:\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.ts\.net\b)",
+        r"(?i:\b[a-z][a-z0-9+.-]*://[^\s/:@'\"]+:[^\s/@'\"]+@)",
+        r"(?i:\b(?:gh[pous]_|github_pat_|sk-|xox[bpas]-)[a-z0-9_-]+)",
+        r"(?i:\bAKIA[0-9A-Z]{16}(?![0-9A-Z]))",
+        r"(?i:\beyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+)",
+        r"(?i:\b(?:Basic|Bearer)\s+[A-Za-z0-9._~+/=-]{8,})",
+        r"(?i:(?<![\w-])(?:[a-z0-9-]+\.)+ts\.net\b)",
     )
     if any(re.search(pattern, text) for pattern in patterns):
         return True
@@ -662,8 +671,8 @@ def build_author_prompt(story, *, repo=None, sov_program_toml=None, workspace=No
 def _broker_json(method, url, token, *, payload=None, opener=None, timeout_s=30.0, accepted=(200, 201)):
     try:
         return _http_json(method, url, token=token, payload=payload, opener=opener, timeout_s=timeout_s, accepted=accepted, step="call_author_lane")
-    except AuthorJobError:
-        raise AuthorJobError("author_call_failed", step="call_author_lane") from None
+    except AuthorJobError as exc:
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail=_scrub(exc.detail, token)) from None
 
 def _unwrap_payload(data):
     cur = data
@@ -701,14 +710,26 @@ def _unwrap_payload(data):
 
 def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFAULT_OWNER, repo=None, target_repo=None, branch=None, story_id=None, prompt=None, author_family=None, family=None, deadline_s=600.0, timeout_s=30.0, opener=None, idempotency_key=None, poll_interval_s=2.0, max_polls=None):
     tok = sov_agent_token if sov_agent_token is not None else token
-    base = _validate_agent_url(agent_url)
+    try:
+        base = _validate_agent_url(agent_url)
+    except AuthorJobError as exc:
+        raise AuthorJobError(exc.code, step=exc.step, detail="invalid_agent_url") from None
     try:
         _token(tok)
     except Exception:
-        raise AuthorJobError("author_call_failed", step="call_author_lane") from None
-    trepo = target_repo or ((owner + "/" + _repo_suffix(repo)) if repo else None)
-    if not trepo or _repo_suffix(repo or trepo) is None or not branch or not story_id or not isinstance(prompt, str):
-        raise AuthorJobError("author_call_failed", step="call_author_lane")
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="invalid_broker_token") from None
+
+    repo_suffix = _repo_suffix(repo) if repo else None
+    trepo = target_repo or (owner + "/" + repo_suffix if repo_suffix else None)
+    if not trepo or _repo_suffix(repo or trepo) is None or _repo_suffix(trepo) is None:
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="invalid_target_repo")
+    if not branch:
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="missing_branch")
+    if not story_id:
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="missing_story_id")
+    if not isinstance(prompt, str):
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="invalid_prompt")
+
     fam = author_family or family
     select = {"review_tier": "top"}
     if fam:
@@ -728,47 +749,52 @@ def call_author_lane(agent_url, token=None, *, sov_agent_token=None, owner=_DEFA
     deadline = time.monotonic() + deadline_s
     _, created = _broker_json("POST", base + "/v1/calls", tok, payload=payload, opener=opener, timeout_s=timeout_s, accepted=(200, 201, 202))
     if not isinstance(created, dict):
-        raise AuthorJobError("author_call_failed", step="call_author_lane")
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="invalid_create_response")
     call_id = created.get("id") or created.get("call_id")
     if not isinstance(call_id, str) or not call_id.strip():
-        raise AuthorJobError("author_call_failed", step="call_author_lane")
+        raise AuthorJobError("author_call_failed", step="call_author_lane", detail="missing_call_id")
     call_id = call_id.strip()
     final = created
     state = final.get("state") or final.get("status")
     polls = 0
-    while state not in {"done", "completed", "success", "succeeded"}:
+    while state not in ("done", "completed", "success", "succeeded"):
         if isinstance(state, str) and state in {"failed", "error", "cancelled", "canceled", "in_doubt"}:
-            raise AuthorJobError("author_call_failed", step="call_author_lane")
+            detail = f"call_state_{state}"
+            error = final.get("error")
+            if error:
+                detail = f"{detail}: {_scrub(str(error).strip(), tok)}"
+            raise AuthorJobError("author_call_failed", step="call_author_lane", detail=detail[:300])
         remaining = deadline - time.monotonic()
         if remaining <= 0 or (max_polls is not None and polls >= max_polls):
-            raise AuthorJobError("author_call_failed", step="call_author_lane")
+            raise AuthorJobError("author_call_failed", step="call_author_lane", detail="poll_timeout")
         if poll_interval_s:
             time.sleep(min(float(poll_interval_s), remaining))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise AuthorJobError("author_call_failed", step="call_author_lane")
+                raise AuthorJobError("author_call_failed", step="call_author_lane", detail="poll_timeout")
         polls += 1
         _, final = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "?wait_s=0", tok, opener=opener, timeout_s=min(timeout_s, remaining), accepted=(200, 202))
         if not isinstance(final, dict):
-            raise AuthorJobError("author_call_failed", step="call_author_lane")
+            raise AuthorJobError("author_call_failed", step="call_author_lane", detail="invalid_poll_response")
         state = final.get("state") or final.get("status")
+
     _, att = _broker_json("GET", base + "/v1/calls/" + urllib.parse.quote(call_id, safe="") + "/attestation", tok, opener=opener, timeout_s=timeout_s, accepted=(200,))
     if not isinstance(att, dict):
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="invalid_attestation_response")
     att_id = att.get("id") or att.get("call_id")
     att_family = att.get("family") or att.get("author_family")
     if not isinstance(att_id, str) or _CALL_ID_RE.fullmatch(att_id.strip()) is None or not isinstance(att_family, str) or not att_family.strip():
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="invalid_attestation_identity")
     if att.get("state") != "done" or att.get("caller") != "sovworks-author" or (fam is not None and att_family.strip() != fam):
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="invalid_attestation_state_caller_or_family")
     if _CALL_ID_RE.fullmatch(call_id) is None or att_id.strip().lower() != call_id.lower():
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="attestation_call_id_mismatch")
     if att.get("target_repo") is not None and not _repos_match(trepo, att.get("target_repo")):
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="attestation_repo_mismatch")
     if att.get("target_repo") is None or att.get("target_branch") is None or att.get("story_id") is None:
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="missing_attestation_target_or_story")
     if att.get("target_branch") != branch or str(att.get("story_id")) != str(story_id):
-        raise AuthorJobError("author_attestation_failed", step="call_author_lane")
+        raise AuthorJobError("author_attestation_failed", step="call_author_lane", detail="attestation_branch_or_story_mismatch")
     result_payload = _unwrap_payload(final)
     return {"ok": True, "call_id": att_id.strip(), "id": att_id.strip(), "author_call_id": att_id.strip(), "family": att_family.strip(), "author_family": att_family.strip(), "attestation": att, "response": result_payload, "result": result_payload, "files": result_payload.get("files", {}) if isinstance(result_payload, dict) else {}, "edits": result_payload.get("edits", {}) if isinstance(result_payload, dict) else {}, "summary": result_payload.get("summary", "") if isinstance(result_payload, dict) else "", "state": "done"}
 
@@ -1537,9 +1563,11 @@ def main(argv=None):
         return 0 if summary["ok"] else 1
     except AuthorJobError as exc:
         summary = {"ok": False, "error_code": exc.code, "error": exc.code, "step": exc.step or step}
+        if isinstance(exc.detail, str) and exc.detail.strip():
+            summary["detail"] = _scrub(exc.detail.strip(), *secrets)
         if args.rehearsal:
             summary["rehearsal"] = True
-        print(json.dumps(summary))
+        print(json.dumps(_scrub(summary, *secrets), allow_nan=False))
         return 1
     except Exception:
         summary = {"ok": False, "error_code": "author_job_failed", "error": "author_job_failed", "step": step}

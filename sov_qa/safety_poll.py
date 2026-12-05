@@ -27,9 +27,33 @@ _MAX_EVENTS = 1000
 _MAX_STATE_BYTES = 16 * 1024 * 1024
 
 
-_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "missing_author_call_id", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed", "safety_poll_failed", "review_dispatch_failed", "invalid_poll_state", "poll_state_read_failed", "poll_state_write_failed", "invalid_delivery_id", "invalid_timestamp", "invalid_pr_updated_at", "invalid_poll_arguments", "dry_run_not_supported"})
-_SAFE_STEPS = frozenset({"validate_args", "load_tokens", "load_state", "fetch_open_prs", "pick_candidates", "review_dispatch", "save_state", "fetch_pr_snapshot", "check_allowed_files", "extract_author_call_id", "author_attestation", "run_review", "post_review_check", "unknown"})
-_ERROR_CODE_ALIASES = {"author_call_id_missing": "missing_author_call_id", "review_snapshot_failed": "pr_fetch_failed", "review_head_drift": "head_sha_mismatch", "author_attestation_missing": "author_attestation_failed", "protected_path_requires_human": "forbidden_protected_path", "review_failed_or_identity_invalid": "review_failed", "invalid_dry_run": "invalid_arguments"}
+_SAFE_ERROR_CODES = frozenset({
+    "author_attestation_failed", "missing_author_call_id", "invalid_author_call_id",
+    "ambiguous_author_call_id", "head_sha_mismatch", "opposite_family_required",
+    "review_configuration_missing", "invalid_review_result", "forbidden_repo",
+    "forbidden_protected_path", "review_check_post_failed", "read_token_failed",
+    "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target",
+    "pr_fetch_failed", "review_failed", "review_job_failed", "safety_poll_failed",
+    "review_dispatch_failed", "invalid_poll_state", "poll_state_read_failed",
+    "poll_state_write_failed", "invalid_delivery_id", "invalid_timestamp",
+    "invalid_pr_updated_at", "invalid_poll_arguments", "dry_run_not_supported",
+    "ci_not_green", "ci_pending",
+})
+_SAFE_STEPS = frozenset({
+    "validate_args", "load_tokens", "load_state", "fetch_open_prs",
+    "pick_candidates", "review_dispatch", "save_state", "fetch_pr_snapshot",
+    "check_allowed_files", "extract_author_call_id", "author_attestation",
+    "run_review", "post_review_check", "ci_check", "unknown",
+})
+_ERROR_CODE_ALIASES = {
+    "author_call_id_missing": "missing_author_call_id",
+    "review_snapshot_failed": "pr_fetch_failed",
+    "review_head_drift": "head_sha_mismatch",
+    "author_attestation_missing": "author_attestation_failed",
+    "protected_path_requires_human": "forbidden_protected_path",
+    "review_failed_or_identity_invalid": "review_failed",
+    "invalid_dry_run": "invalid_arguments",
+}
 
 
 def _safe_error_code(value, default="safety_poll_failed"):
@@ -264,16 +288,43 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                             result = review_dispatch_fn(dict(candidate), read_token=token, dry_run=True)
                         else:
                             result = review_dispatch_fn(dict(candidate), read_token=token)
-                        successful = result is not False and not (isinstance(result, dict) and result.get("ok") is False)
-                        if dry_run and (not isinstance(result, dict) or not isinstance(result.get("would_post_check_run"), dict) or result.get("ok") is False):
-                            successful = False
+                        is_ci_pending = (
+                            isinstance(result, dict)
+                            and result.get("ok") is True
+                            and (
+                                result.get("reason") == "ci_pending"
+                                or (result.get("action") == "wait" and result.get("verdict") == "PENDING")
+                            )
+                        )
+                        is_posted_ci_rework = (
+                            isinstance(result, dict)
+                            and result.get("verdict") == "REWORK"
+                            and (result.get("error_code") == "ci_not_green" or result.get("error") == "ci_not_green")
+                            and (
+                                (dry_run and isinstance(result.get("would_post_check_run"), dict))
+                                or (not dry_run and bool(result.get("check_runs") or result.get("check_run")))
+                            )
+                        )
                         outcome = {"repo": repo, "pr": candidate["pr"],
-                                   "head_sha": candidate["head_sha"], "dispatched_at": now,
-                                   "ok": successful, "redispatch_requested": not successful}
-                        if isinstance(result, dict) and result.get("ok") is False and (result.get("error_code") is not None or result.get("error") is not None or result.get("step") is not None):
-                            outcome["error"] = _safe_error_code(result.get("error_code") or result.get("error"), "review_dispatch_failed")
-                            outcome["error_code"] = outcome["error"]
-                            outcome["step"] = _safe_step(result.get("step"), "review_dispatch")
+                                   "head_sha": candidate["head_sha"], "dispatched_at": now}
+                        if is_ci_pending:
+                            successful = True
+                            retry = True
+                            outcome.update(ok=True, action="wait", reason="ci_pending",
+                                           code="ci_pending", verdict="PENDING", redispatch_requested=True)
+                        elif is_posted_ci_rework:
+                            successful = True
+                            outcome.update(ok=True, redispatch_requested=False, verdict="REWORK",
+                                           code="ci_not_green", error_code="ci_not_green", step="ci_check")
+                        else:
+                            successful = result is not False and not (isinstance(result, dict) and result.get("ok") is False)
+                            if dry_run and (not isinstance(result, dict) or not isinstance(result.get("would_post_check_run"), dict) or result.get("ok") is False):
+                                successful = False
+                            outcome.update(ok=successful, redispatch_requested=not successful)
+                            if isinstance(result, dict) and result.get("ok") is False and (result.get("error_code") is not None or result.get("error") is not None or result.get("step") is not None):
+                                outcome["error"] = _safe_error_code(result.get("error_code") or result.get("error"), "review_dispatch_failed")
+                                outcome["error_code"] = outcome["error"]
+                                outcome["step"] = _safe_step(result.get("step"), "review_dispatch")
                         if dry_run:
                             outcome["dry_run"] = True
                             if isinstance(result, dict):
@@ -287,7 +338,8 @@ def run_safety_poll_sweep(owner: str, repos: list[str], *, state_path: Path, rev
                                          "error": _dispatch_code, "error_code": _dispatch_code, "step": _dispatch_step, "dispatched_at": now})
                         state["dispatched"][key] = dispatch
                         raise SafetyPollError(_dispatch_code, step=_dispatch_step) from None
-                    for _k in ("error", "error_code", "step"): dispatch.pop(_k, None)
+                    for _k in ("error", "error_code", "step", "action", "reason", "code", "verdict"):
+                        dispatch.pop(_k, None)
                     dispatch.update(outcome)
                     state["dispatched"][key] = dispatch
                     summary["dispatched"].append(outcome)
