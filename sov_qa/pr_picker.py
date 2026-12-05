@@ -1,7 +1,9 @@
 """Read-only PR discovery and exact-head review evidence."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
+from typing import Sequence
 from urllib.parse import urlencode
 
 from .auto_merge_orchestrator import validate_sha40
@@ -97,53 +99,195 @@ def _is_error_review_check(check: dict, *, check_name: str = REVIEW_CHECK_NAME) 
     return False
 
 
-def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, require_success: bool = False, max_error_retries: int = DEFAULT_MAX_ERROR_RETRIES) -> bool:
+def _parse_utc_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        timestamp = datetime.fromisoformat(value)
+        if timestamp.utcoffset() is None:
+            return None
+        return timestamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _is_ci_not_green_review_check(
+    check: dict, *, check_name: str = REVIEW_CHECK_NAME
+) -> bool:
+    if (
+        check.get("name") != check_name
+        or check.get("status") != "completed"
+        or check.get("conclusion") == "success"
+    ):
+        return False
+
+    output = check.get("output")
+    summary = output.get("summary") if isinstance(output, dict) else None
+    if not isinstance(summary, str):
+        return False
+
+    for line in summary.splitlines():
+        if not line.strip():
+            break
+        field, separator, value = line.partition(":")
+        if (
+            separator
+            and field.strip().casefold() in {"reviewer_call_id", "code"}
+            and value.strip().casefold() == "ci_not_green"
+        ):
+            return True
+    return False
+
+
+def _latest_green_ci_completed_at(
+    all_ci_checks: Sequence[dict],
+    *,
+    required_ci_checks: Sequence[str] | None = None,
+) -> datetime | None:
+    earliest = datetime.min.replace(tzinfo=timezone.utc)
+    latest_by_name = {}
+
+    for check in all_ci_checks:
+        name = check.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+
+        completed_at = _parse_utc_timestamp(check.get("completed_at"))
+        started_at = _parse_utc_timestamp(check.get("started_at"))
+        check_id = check.get("id")
+        key = (
+            completed_at or started_at or earliest,
+            started_at or earliest,
+            check_id if type(check_id) is int else 0,
+        )
+        previous = latest_by_name.get(name)
+        if previous is None or key > previous[0]:
+            latest_by_name[name] = (key, check, completed_at)
+
+    names = latest_by_name if required_ci_checks is None else required_ci_checks
+    latest_completed_at = None
+    for name in names:
+        latest = latest_by_name.get(name)
+        if latest is None:
+            return None
+        _, check, completed_at = latest
+        if (
+            check.get("status") != "completed"
+            or check.get("conclusion") != "success"
+            or completed_at is None
+        ):
+            return None
+        if latest_completed_at is None or completed_at > latest_completed_at:
+            latest_completed_at = completed_at
+
+    return latest_completed_at
+
+
+
+def has_current_review_check(
+    owner: str,
+    repo: str,
+    head_sha: str,
+    *,
+    github_token: str,
+    check_name=REVIEW_CHECK_NAME,
+    review_app_id=REVIEW_APP_ID,
+    opener=None,
+    api_base="https://api.github.com",
+    allowed_hosts=None,
+    timeout_s=30.0,
+    require_success: bool = False,
+    max_error_retries: int = DEFAULT_MAX_ERROR_RETRIES,
+    required_ci_checks: Sequence[str] | None = None,
+) -> bool:
     _target(owner, repo)
     validate_sha40(head_sha)
     _token(github_token)
     base = _base(api_base, allowed_hosts)
-    if not isinstance(check_name, str) or not check_name.strip() or type(review_app_id) is not int or review_app_id <= 0:
+    if (
+        not isinstance(check_name, str)
+        or not check_name.strip()
+        or type(review_app_id) is not int
+        or review_app_id <= 0
+    ):
         raise ValueError("invalid_review_identity")
     if not isinstance(require_success, bool):
         raise ValueError("invalid_review_identity")
     if type(max_error_retries) is not int or max_error_retries < 0:
         raise ValueError("invalid_review_identity")
-    error_count = 0
-    latest = None
-    latest_key = None
+
+    all_checks = []
     for page in range(1, 101):
         url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100"
         if page > 1:
             url += f"&page={page}"
-        _, headers, data = _request("GET", url, github_token, opener=opener, timeout_s=timeout_s)
+        _, headers, data = _request(
+            "GET", url, github_token, opener=opener, timeout_s=timeout_s
+        )
         if not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
             raise ValueError("invalid_check_response")
-        for check in data["check_runs"]:
-            if not isinstance(check, dict):
+        all_checks.extend(data["check_runs"])
+        link_value = headers.get("Link") or headers.get("link") or ""
+        if not (isinstance(link_value, str) and 'rel="next"' in link_value.lower()):
+            break
+    else:
+        raise ValueError("check_list_truncated")
+
+    review_checks = []
+    all_ci_checks = []
+    for check in all_checks:
+        if not isinstance(check, dict) or check.get("head_sha") != head_sha:
+            continue
+        app = check.get("app")
+        from_review_app = isinstance(app, dict) and app.get("id") == review_app_id
+        if check.get("name") == check_name:
+            if from_review_app and type(app.get("id")) is int:
+                review_checks.append(check)
+        elif not require_success and not from_review_app:
+            all_ci_checks.append(check)
+
+    if require_success:
+        latest = None
+        latest_key = None
+        for check in review_checks:
+            if type(check.get("id")) is not int or check["id"] <= 0:
                 continue
-            app = check.get("app")
-            if not (check.get("name") == check_name and check.get("head_sha") == head_sha and isinstance(app, dict) and type(app.get("id")) is int and app["id"] == review_app_id):
+            started = check.get("started_at")
+            key = (check["id"], started if isinstance(started, str) else "")
+            if latest is None or key > latest_key:
+                latest = check
+                latest_key = key
+        return bool(
+            latest is not None
+            and latest.get("status") == "completed"
+            and latest.get("conclusion") == "success"
+        )
+
+    latest_ci_completed_at = _latest_green_ci_completed_at(
+        all_ci_checks, required_ci_checks=required_ci_checks
+    )
+    error_count = 0
+    for check in review_checks:
+        if check.get("status") != "completed":
+            continue
+        if _is_error_review_check(check, check_name=check_name):
+            error_count += 1
+            continue
+        if latest_ci_completed_at is not None and _is_ci_not_green_review_check(
+            check, check_name=check_name
+        ):
+            review_completed_at = _parse_utc_timestamp(check.get("completed_at"))
+            if (
+                review_completed_at is not None
+                and latest_ci_completed_at > review_completed_at
+            ):
                 continue
-            if not require_success:
-                if check.get("status") != "completed":
-                    continue
-                if not _is_error_review_check(check, check_name=check_name):
-                    return True
-                error_count += 1
-            else:
-                if type(check.get("id")) is not int or check["id"] <= 0:
-                    continue
-                started = check.get("started_at") if isinstance(check.get("started_at"), str) else ""
-                key = (check["id"], started or "")
-                if latest is None or key > latest_key:
-                    latest = check
-                    latest_key = key
-        _link_value = headers.get("Link") or headers.get("link") or ""
-        if not (isinstance(_link_value, str) and 'rel="next"' in _link_value.lower()):
-            if not require_success:
-                return error_count > 0 and error_count >= max_error_retries
-            return bool(latest is not None and latest.get("status") == "completed" and latest.get("conclusion") == "success")
-    raise ValueError("check_list_truncated")
+        return True
+
+    return error_count > 0 and error_count >= max_error_retries
+
 
 
 def _two_family_header(check, head_sha):
@@ -244,7 +388,7 @@ def has_two_family_review_checks(owner, repo, head_sha, *, github_token, check_n
     )
 
 
-def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, max_error_retries: int = DEFAULT_MAX_ERROR_RETRIES) -> list[dict]:
+def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, max_error_retries: int = DEFAULT_MAX_ERROR_RETRIES, required_ci_checks: Sequence[str] | None = None) -> list[dict]:
     _target(owner, repo)
     _token(github_token)
     _base(api_base, allowed_hosts)
@@ -271,7 +415,7 @@ def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_tok
                                     check_name=check_name, review_app_id=review_app_id,
                                     opener=opener, api_base=api_base,
                                     allowed_hosts=allowed_hosts, timeout_s=timeout_s,
-                                    require_success=False, max_error_retries=max_error_retries):
+                                    require_success=False, max_error_retries=max_error_retries, required_ci_checks=required_ci_checks):
             continue
         user = pr.get("user")
         candidates.append({"owner": owner, "repo": repo, "pr": number,
