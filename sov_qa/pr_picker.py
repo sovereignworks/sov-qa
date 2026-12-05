@@ -74,7 +74,30 @@ def fetch_open_prs_with_etag(owner: str, repo: str, *, github_token: str, etag: 
     return {"not_modified": False, "etag": response_etag, "prs": prs, "status": 200}
 
 
-def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, require_success: bool = False) -> bool:
+DEFAULT_MAX_ERROR_RETRIES = 3
+
+
+def _is_error_review_check(check: dict, *, check_name: str = REVIEW_CHECK_NAME) -> bool:
+    output = check.get("output")
+    if check.get("conclusion") == "success" or not isinstance(output, dict):
+        return False
+
+    title = output.get("title")
+    if isinstance(title, str) and title.strip().casefold() == f"{check_name}: error".casefold():
+        return True
+
+    summary = output.get("summary")
+    if isinstance(summary, str):
+        for line in summary.splitlines():
+            line = line.strip()
+            if not line:
+                break
+            if line.casefold() == "verdict: error":
+                return True
+    return False
+
+
+def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, require_success: bool = False, max_error_retries: int = DEFAULT_MAX_ERROR_RETRIES) -> bool:
     _target(owner, repo)
     validate_sha40(head_sha)
     _token(github_token)
@@ -83,6 +106,9 @@ def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_tok
         raise ValueError("invalid_review_identity")
     if not isinstance(require_success, bool):
         raise ValueError("invalid_review_identity")
+    if type(max_error_retries) is not int or max_error_retries < 0:
+        raise ValueError("invalid_review_identity")
+    error_count = 0
     latest = None
     latest_key = None
     for page in range(1, 101):
@@ -99,8 +125,11 @@ def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_tok
             if not (check.get("name") == check_name and check.get("head_sha") == head_sha and isinstance(app, dict) and type(app.get("id")) is int and app["id"] == review_app_id):
                 continue
             if not require_success:
-                if check.get("status") == "completed":
+                if check.get("status") != "completed":
+                    continue
+                if not _is_error_review_check(check, check_name=check_name):
                     return True
+                error_count += 1
             else:
                 if type(check.get("id")) is not int or check["id"] <= 0:
                     continue
@@ -112,7 +141,7 @@ def has_current_review_check(owner: str, repo: str, head_sha: str, *, github_tok
         _link_value = headers.get("Link") or headers.get("link") or ""
         if not (isinstance(_link_value, str) and 'rel="next"' in _link_value.lower()):
             if not require_success:
-                return False
+                return error_count > 0 and error_count >= max_error_retries
             return bool(latest is not None and latest.get("status") == "completed" and latest.get("conclusion") == "success")
     raise ValueError("check_list_truncated")
 
@@ -215,11 +244,13 @@ def has_two_family_review_checks(owner, repo, head_sha, *, github_token, check_n
     )
 
 
-def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> list[dict]:
+def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_token: str, check_name=REVIEW_CHECK_NAME, review_app_id=REVIEW_APP_ID, required_label: str | None = AUTO_LABEL, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0, max_error_retries: int = DEFAULT_MAX_ERROR_RETRIES) -> list[dict]:
     _target(owner, repo)
     _token(github_token)
     _base(api_base, allowed_hosts)
     _validate_required_label(required_label)
+    if type(max_error_retries) is not int or max_error_retries < 0:
+        raise ValueError("invalid_review_identity")
     if not isinstance(prs, list):
         raise ValueError("invalid_pr_response")
     candidates = []
@@ -239,7 +270,8 @@ def pick_review_candidates(owner: str, repo: str, prs: list[dict], *, github_tok
         if has_current_review_check(owner, repo, head_sha, github_token=github_token,
                                     check_name=check_name, review_app_id=review_app_id,
                                     opener=opener, api_base=api_base,
-                                    allowed_hosts=allowed_hosts, timeout_s=timeout_s, require_success=False):
+                                    allowed_hosts=allowed_hosts, timeout_s=timeout_s,
+                                    require_success=False, max_error_retries=max_error_retries):
             continue
         user = pr.get("user")
         candidates.append({"owner": owner, "repo": repo, "pr": number,
