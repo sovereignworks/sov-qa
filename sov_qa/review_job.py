@@ -21,14 +21,68 @@ from .pr_picker import REVIEW_CHECK_NAME, _positive_id, _target
 from .read_token import DEFAULT_MIRROR_ROOT, _base, _request, _scrub, _token, pinned_pack_dirs, scoped_read_token, scoped_review_token
 from .run_job import assert_allowed_target, is_two_family_pr, validate_pr_file_paths
 
-__all__ = ["ReviewJobError", "build_review_check_payload", "extract_author_call_id", "fetch_head_commit_message", "fetch_head_commit_timestamp", "fetch_pr_commit_message", "fetch_pr_head_commit", "pinned_pack_dirs", "post_review_check_run", "resolve_author_family_from_broker", "run_review_job", "run_review_job_for_pr", "main"]
+__all__ = [
+    "ReviewJobError",
+    "build_review_check_payload",
+    "extract_author_call_id",
+    "fetch_head_commit_message",
+    "fetch_head_commit_timestamp",
+    "fetch_pr_commit_message",
+    "fetch_pr_head_commit",
+    "pinned_pack_dirs",
+    "post_review_check_run",
+    "publish_attested_review_checks",
+    "resolve_author_family_from_broker",
+    "run_review_job",
+    "run_review_job_for_pr",
+    "main",
+]
 
 _MAX_AGENT_JSON = 4 * 1024 * 1024
 _AUTHOR_CALL_ID_RE = r"[A-Za-z0-9_.-]{4,128}"
 
 
-_SAFE_ERROR_CODES = frozenset({"author_attestation_failed", "author_call_id_missing", "invalid_author_call_id", "ambiguous_author_call_id", "head_sha_mismatch", "review_head_drift", "opposite_family_required", "review_configuration_missing", "invalid_review_result", "forbidden_repo", "forbidden_protected_path", "review_check_post_failed", "read_token_failed", "review_token_failed", "invalid_arguments", "invalid_token", "invalid_target", "pr_fetch_failed", "review_failed", "review_job_failed", "ci_not_green", "ci_pending"})
-_SAFE_STEPS = frozenset({"validate_args", "load_tokens", "fetch_pr_snapshot", "check_allowed_files", "extract_author_call_id", "author_attestation", "run_review", "post_review_check", "ci_check", "unknown"})
+_SAFE_ERROR_CODES = frozenset({
+    "author_attestation_failed",
+    "author_call_id_missing",
+    "invalid_author_call_id",
+    "ambiguous_author_call_id",
+    "head_sha_mismatch",
+    "review_head_drift",
+    "opposite_family_required",
+    "review_configuration_missing",
+    "invalid_review_result",
+    "forbidden_repo",
+    "forbidden_protected_path",
+    "review_check_post_failed",
+    "read_token_failed",
+    "review_token_failed",
+    "invalid_arguments",
+    "invalid_token",
+    "invalid_target",
+    "pr_fetch_failed",
+    "review_failed",
+    "review_job_failed",
+    "ci_not_green",
+    "ci_pending",
+    "invalid_review_attestation",
+    "insufficient_review_families",
+    "pr_not_open",
+    "duplicate_review_call_id",
+})
+_SAFE_STEPS = frozenset({
+    "validate_args",
+    "load_tokens",
+    "fetch_pr_snapshot",
+    "check_allowed_files",
+    "extract_author_call_id",
+    "author_attestation",
+    "review_attestation",
+    "run_review",
+    "post_review_check",
+    "ci_check",
+    "unknown",
+})
 _ERROR_CODE_ALIASES = {"missing_author_call_id": "author_call_id_missing", "review_snapshot_failed": "pr_fetch_failed", "review_head_drift": "review_head_drift", "author_attestation_missing": "author_attestation_failed", "protected_path_requires_human": "forbidden_protected_path", "review_failed_or_identity_invalid": "review_failed", "invalid_dry_run": "invalid_arguments"}
 
 
@@ -1012,6 +1066,9 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
     return _scrub(result, *secrets)
 
 
+from .review_attestation_publisher import publish_attested_review_checks
+
+
 def main(argv=None):
     parser = _Parser(description="Run a review-only PR job")
     parser.add_argument("--owner", required=True)
@@ -1028,12 +1085,21 @@ def main(argv=None):
     parser.add_argument("--require-author-binding", action="store_true")
     parser.add_argument("--author-ledger-path", type=Path)
     parser.add_argument("--seen-calls-path", type=Path)
+    parser.add_argument("--publish-call-id", action="append", default=None)
+    parser.add_argument("--head-sha", default=None)
+    parser.add_argument("--author-call-id", default=None)
+    parser.add_argument("--allow-single-family", action="store_true")
     args = parser.parse_args(argv)
     step = "validate_args"
     try:
         _target(args.owner, args.repo)
         _positive_id(args.pr)
         _base(args.api_base)
+        if args.publish_call_id is not None:
+            if not args.head_sha:
+                raise ReviewJobError("invalid_arguments", step="validate_args")
+            validate_sha40(args.head_sha)
+
         review_cmd = None
         if args.review_token_cmd != "default":
             review_cmd = json.loads(args.review_token_cmd)
@@ -1051,7 +1117,7 @@ def main(argv=None):
         step = "load_tokens"
         agent_token = _token(args.sov_agent_token_file.read_text(encoding="ascii").strip())
         seen_calls_path = args.seen_calls_path
-        if seen_calls_path is None:
+        if args.publish_call_id is None and seen_calls_path is None:
             configured_path = os.environ.get("SOVWORKS_SEEN_CALLS_PATH")
             if configured_path:
                 seen_calls_path = Path(configured_path)
@@ -1059,14 +1125,44 @@ def main(argv=None):
                 seen_calls_path = Path("/var/lib/sovworks-review/author-call-bindings.json")
 
         def _run(review_token):
-            options = dict(review_app_token=review_token, sov_agent_token=agent_token, api_base=args.api_base,
-                           mirror_root=args.mirror_root, dry_run=args.dry_run, agent_url=args.agent_url,
-                           require_author_binding=True, author_ledger_path=args.author_ledger_path,
-                           seen_calls_path=seen_calls_path)
+            def _run_with_read_token(read_token):
+                if args.publish_call_id is not None:
+                    return publish_attested_review_checks(
+                        args.owner,
+                        args.repo,
+                        args.pr,
+                        args.head_sha,
+                        args.publish_call_id,
+                        read_token=read_token,
+                        review_app_token=review_token,
+                        sov_agent_token=agent_token,
+                        agent_url=args.agent_url,
+                        author_call_id=args.author_call_id,
+                        api_base=args.api_base,
+                        require_two_families=not args.allow_single_family,
+                        dry_run=args.dry_run,
+                    )
+                return run_review_job_for_pr(
+                    args.owner,
+                    args.repo,
+                    args.pr,
+                    read_token=read_token,
+                    review_app_token=review_token,
+                    sov_agent_token=agent_token,
+                    api_base=args.api_base,
+                    mirror_root=args.mirror_root,
+                    dry_run=args.dry_run,
+                    agent_url=args.agent_url,
+                    require_author_binding=True,
+                    author_ledger_path=args.author_ledger_path,
+                    seen_calls_path=seen_calls_path,
+                )
+
             if use_review_for_reads:
-                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=review_token, **options)
+                return _run_with_read_token(review_token)
             with scoped_read_token(cmd=read_cmd, api_base=args.api_base) as token:
-                return run_review_job_for_pr(args.owner, args.repo, args.pr, read_token=token, **options)
+                return _run_with_read_token(token)
+
         if args.review_app_token_file is None:
             with scoped_review_token(cmd=review_cmd, api_base=args.api_base) as review_token:
                 result = _run(review_token)
@@ -1087,7 +1183,6 @@ def main(argv=None):
         safe_step = _safe_step(exc, step)
         print(json.dumps({"ok": False, "error": safe_code, "error_code": safe_code, "step": safe_step}))
         return 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
