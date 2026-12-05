@@ -179,22 +179,43 @@ def _bindings(nodes):
 
 
 def scan_test_file(path: Path) -> list[dict]:
-    path = Path(path)
+    return _scan_test_path(Path(path))
+
+
+def _scan_test_path(path: Path, *, include_span: bool = False) -> list[dict]:
+    try:
+        with tokenize.open(path) as stream:
+            source = stream.read()
+    except (SyntaxError, UnicodeError, OSError) as exc:
+        return [_parse_finding(path, exc, include_span=include_span)]
+    return _scan_test_source(source, path, include_span=include_span)
+
+
+def _parse_finding(path: Path, exc: Exception, *, include_span: bool) -> dict:
+    line = getattr(exc, 'lineno', None) or 1
+    item = dict(file=str(path), line=line, rule='parse_error', message=str(exc))
+    if include_span:
+        item['end_line'] = line
+    return item
+
+
+def _scan_test_source(source: str, path: Path, *, include_span: bool = False) -> list[dict]:
     findings, seen = [], set()
 
     def report(node, rule, message):
         line = getattr(node, 'lineno', 1)
         if (line, rule) not in seen:
             seen.add((line, rule))
-            findings.append(dict(file=str(path), line=line, rule=rule, message=message))
+            item = dict(file=str(path), line=line, rule=rule, message=message)
+            if include_span:
+                item['end_line'] = getattr(node, 'end_lineno', None) or line
+            findings.append(item)
 
     try:
-        with tokenize.open(path) as stream:
-            source = stream.read()
         tree = ast.parse(source, filename=str(path))
     except (SyntaxError, UnicodeError, OSError) as exc:
-        return [dict(file=str(path), line=getattr(exc, 'lineno', None) or 1,
-                     rule='parse_error', message=str(exc))]
+        return [_parse_finding(path, exc, include_span=include_span)]
+
     test_functions = {node for node in ast.walk(tree)
                       if isinstance(node, _FUNCTIONS) and node.name.startswith('test')}
     if path.name == 'conftest.py' or 'tests' in path.parts:
@@ -376,7 +397,22 @@ def _git(directory: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def _base_source(raw: bytes) -> str:
+    import io
+
+    try:
+        encoding = tokenize.detect_encoding(io.BytesIO(raw).readline)[0]
+    except (LookupError, SyntaxError):
+        encoding = 'utf-8'
+    try:
+        return raw.decode(encoding)
+    except LookupError:
+        return raw.decode('utf-8')
+
+
 def scan_tests(target: Path, *, base_ref: str | None = None, repo: Path | None = None) -> dict:
+    from collections import Counter
+
     target = Path(target)
     if not target.exists():
         return _input_error(target, 'Path does not exist.')
@@ -418,9 +454,11 @@ def scan_tests(target: Path, *, base_ref: str | None = None, repo: Path | None =
             return _input_error(path, str(exc))
 
         try:
-            result = _git(repo_root, 'cat-file', '-e', '--', f'{merge_base}:{rel_posix}')
+            base_path = f'{merge_base}:{rel_posix}'
+            result = _git(repo_root, 'cat-file', '-e', '--', base_path)
             is_new = result.returncode != 0
             added_lines = set()
+            base_counts = Counter()
             if not is_new:
                 result = _git(repo_root, 'diff', '-U0', '--no-renames', '--no-color',
                               '--no-ext-diff', '--no-textconv', merge_base, '--', rel_posix)
@@ -432,14 +470,30 @@ def scan_tests(target: Path, *, base_ref: str | None = None, repo: Path | None =
                     count = 1 if match.group(2) is None else int(match.group(2))
                     if count > 0:
                         added_lines.update(range(start, start + count))
+
+                result = _git(repo_root, 'show', base_path)
+                if result.returncode:
+                    detail = os.fsdecode(result.stderr).strip()
+                    return _input_error(path, detail or 'Could not read the Git base file.')
+                base_source = _base_source(result.stdout)
+                base_items = _scan_test_source(base_source, path, include_span=True)
+                base_counts.update((item['rule'], item['message']) for item in base_items)
         except (OSError, ValueError) as exc:
             return _input_error(path, str(exc))
 
-        for item in scan_test_file(path):
-            if is_new or item['line'] in added_lines or item['rule'] == 'parse_error':
-                blocking.append(item)
-            else:
+        for item in _scan_test_path(path, include_span=True):
+            end_line = item.pop('end_line')
+            key = (item['rule'], item['message'])
+            if (
+                not is_new
+                and item['rule'] != 'parse_error'
+                and base_counts[key] > 0
+                and not any(line in added_lines for line in range(item['line'], end_line + 1))
+            ):
+                base_counts[key] -= 1
                 baseline.append(item)
+            else:
+                blocking.append(item)
 
     return dict(
         ok=not blocking,
