@@ -849,15 +849,10 @@ def _review_with_skill_impl(
         if not is_top_tier_reviewer_model(served_model):
             raise ReviewSkillError("reviewer_model_below_top_tier")
     verdict = extract_json_object(answer)
-    if type(verdict.get("reviewer")) is not dict:
-        raise ReviewSkillError("invalid_reviewer")
-    verdict["reviewer"]["call_id"] = call_id
-    verdict["reviewer"]["family"] = family
+    broker_reviewer = {"call_id": call_id, "family": family, "author_family": author}
     if served_model is not None:
-        verdict["reviewer"]["model"] = served_model
-    else:
-        verdict["reviewer"].pop("model", None)
-    verdict["reviewer"]["author_family"] = author
+        broker_reviewer["model"] = served_model
+    verdict["reviewer"] = broker_reviewer
 
     evidence = verdict.get("evidence", {})
     if type(evidence) is dict:

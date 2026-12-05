@@ -921,8 +921,26 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 raise ReviewJobError("invalid_review_result")
             review = result.get("review", result)
             author = author_family or (_text(result.get("author_family")) if author_call_id is None else "")
-            family = _text(review.get("reviewer_family"))
-            call_id = _text(review.get("reviewer_call_id"))
+            broker_keys = ("broker_call", "broker_attestation", "attestation")
+            missing = object()
+            record = next(
+                (source[key] for source in (result, review) for key in broker_keys if key in source),
+                missing,
+            )
+            family, call_id = "", ""
+            if record is missing:
+                family = _text(review.get("reviewer_family"))
+                call_id = _text(review.get("reviewer_call_id"))
+            elif isinstance(record, dict):
+                family = _text(record.get("family")) or _text(record.get("reviewer_family"))
+                call_id = (
+                    _text(record.get("call_id"))
+                    or _text(record.get("id"))
+                    or _text(record.get("reviewer_call_id"))
+                )
+            if not family or not call_id:
+                family, call_id = "", ""
+
             excluded = {author.casefold(), "unavailable"}
             if second:
                 excluded.add(reviewer_family.casefold())

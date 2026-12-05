@@ -479,31 +479,39 @@ def _rm_verdict_obj(rm_res: Any) -> tuple[dict | None, bool]:
 
 
 def _reviewer_fields(verdict_obj: dict | None, rm_res: Any) -> tuple[str | None, str | None]:
-    call_id: str | None = None
-    family: str | None = None
-    sources: list[Any] = []
-    if isinstance(verdict_obj, dict):
-        sources.append(verdict_obj)
-        if isinstance(verdict_obj.get("reviewer"), dict):
-            sources.append(verdict_obj["reviewer"])
+    broker_keys = ("broker_call", "broker_attestation", "attestation")
+    call_id_keys = ("call_id", "reviewer_call_id")
+    family_keys = ("family", "reviewer_family")
+
+    def read_pair(source: Any, id_keys: tuple[str, ...]) -> tuple[str | None, str | None]:
+        if not isinstance(source, dict):
+            return None, None
+
+        def first_nonblank(keys: tuple[str, ...]) -> str | None:
+            for key in keys:
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return None
+
+        call_id = first_nonblank(id_keys)
+        family = first_nonblank(family_keys)
+        if call_id is None or family is None:
+            return None, None
+        return call_id, family
+
     if isinstance(rm_res, dict):
-        if isinstance(rm_res.get("reviewer"), dict):
-            sources.append(rm_res["reviewer"])
-        sources.append(rm_res)
-    for src in sources:
-        if not isinstance(src, dict):
-            continue
-        if call_id is None:
-            for key in ("call_id", "reviewer_call_id"):
-                if isinstance(src.get(key), str) and src[key]:
-                    call_id = src[key]
-                    break
-        if family is None:
-            for key in ("family", "reviewer_family"):
-                if isinstance(src.get(key), str) and src[key]:
-                    family = src[key]
-                    break
-    return call_id, family
+        for key in broker_keys:
+            if key in rm_res:
+                return read_pair(rm_res[key], (*call_id_keys, "id"))
+        if any(key in rm_res for key in (*call_id_keys, *family_keys)):
+            return read_pair(rm_res, call_id_keys)
+        if "reviewer" in rm_res:
+            return read_pair(rm_res["reviewer"], call_id_keys)
+
+    if isinstance(verdict_obj, dict):
+        return read_pair(verdict_obj.get("reviewer"), call_id_keys)
+    return None, None
 
 
 def _audit_comment_body(
