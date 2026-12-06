@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import inspect
 import json
 import math
-import os
 import re
 import subprocess
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from urllib.parse import quote, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import urlsplit
 
 from sov_qa.auto_merge_orchestrator import (
     _execute,
@@ -718,186 +714,3 @@ def run_merge_job(
         "reviews": rev_res,
         "policy": pol_res,
     }
-
-
-class _NoBrokerRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise MergeJobError("broker redirect rejected")
-
-
-def _merge_call_row_answer(attestation: dict, row: dict, call_id: str) -> dict:
-    """Fill missing review fields from a completed broker call's answer."""
-    if (
-        not isinstance(row, dict)
-        or row.get("state") != "done"
-        or bool(row.get("suspected_secret"))
-    ):
-        raise MergeJobError("invalid_attestation")
-    if "id" in row and (
-        not isinstance(row["id"], str) or row["id"].lower() != call_id.lower()
-    ):
-        raise MergeJobError("invalid_attestation")
-
-    answer = row.get("answer")
-    if not isinstance(answer, str):
-        raise MergeJobError("invalid_attestation")
-    try:
-        parsed = json.loads(answer)
-    except json.JSONDecodeError:
-        raise MergeJobError("invalid_attestation") from None
-    if not isinstance(parsed, dict):
-        raise MergeJobError("invalid_attestation")
-
-    merged = dict(attestation)
-    repo_key = "target_repo" if "target_repo" in parsed else "repo"
-    for field, answer_key in (
-        ("verdict", "verdict"),
-        ("head_sha", "head_sha"),
-        ("target_repo", repo_key),
-    ):
-        if answer_key not in parsed:
-            continue
-        value = parsed[answer_key]
-        if field in merged and merged[field] != value:
-            raise MergeJobError("invalid_attestation")
-        merged[field] = value
-    return merged
-
-
-def _broker_fetcher(base_url: str, caller_token: str):
-    """Fetch a broker review attestation and any accessible review answer."""
-    _https_host(base_url)
-    opener = build_opener(_NoBrokerRedirects())
-
-    def get_record(request: Request) -> dict:
-        with opener.open(request, timeout=30) as response:
-            if response.status != 200:
-                raise MergeJobError("broker GET failed")
-            body = response.read(1_048_577)
-        if len(body) > 1_048_576:
-            raise MergeJobError("broker response too large")
-        record = json.loads(body)
-        if not isinstance(record, dict):
-            raise MergeJobError("invalid_attestation")
-        return record
-
-    def fetch(call_id: str) -> dict:
-        if not isinstance(call_id, str) or _CALL_ID.fullmatch(call_id) is None:
-            raise MergeJobError("invalid_call_id")
-        base = base_url.rstrip("/")
-        if not base.endswith("/v1"):
-            base += "/v1"
-        quoted = quote(call_id, safe="")
-        request = Request(
-            f"{base}/calls/{quoted}/attestation",
-            headers={
-                "Accept": "application/json",
-                "Authorization": f"Bearer {caller_token}",
-            },
-            method="GET",
-        )
-        record = get_record(request)
-        if all(field in record for field in ("target_repo", "head_sha", "verdict")):
-            return record
-
-        headers = {
-            "Accept": "application/json",
-            "Authorization": request.get_header("Authorization"),
-        }
-        row_request = Request(f"{base}/calls/{quoted}", headers=headers, method="GET")
-        row = get_record(row_request)
-        return _merge_call_row_answer(record, row, call_id)
-
-    return fetch
-
-
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
-    obj = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError("duplicate JSON key")
-        obj[key] = value
-    return obj
-
-
-def _reject_json_constant(value: str):
-    raise ValueError("invalid JSON constant")
-
-
-def _load_json(path: Path):
-    with path.open(encoding="utf-8") as source:
-        return json.load(
-            source,
-            object_pairs_hook=_unique_json_object,
-            parse_constant=_reject_json_constant,
-        )
-
-
-class _JsonArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
-        raise MergeJobError("invalid_arguments")
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = _JsonArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--head-sha", required=True)
-    parser.add_argument("--policy", type=Path, required=True)
-    parser.add_argument("--approvals", type=Path, required=True)
-    parser.add_argument("--human-approval", type=Path)
-    parser.add_argument("--required-check", action="append")
-    parser.add_argument("--broker-url", default=os.environ.get("SOV_AGENT_V1_URL"))
-    parser.add_argument("--dry-run", action="store_true")
-
-    def fail(reason: str, dry_run: bool = False) -> int:
-        print(json.dumps({"merged": False, "dry_run": dry_run, "blocked_reason": reason}))
-        return 1
-
-    try:
-        args = parser.parse_args(argv)
-    except MergeJobError:
-        return fail("invalid_arguments")
-
-    parts = args.repo.split("/")
-    if len(parts) != 2 or not all(_valid_repo_part(part) for part in parts):
-        return fail("invalid_repo", args.dry_run)
-    github_token = os.environ.get("GITHUB_TOKEN", "")
-    caller_token = os.environ.get("SOV_AGENT_CALLER_TOKEN", "")
-    if not github_token.strip():
-        return fail("missing_github_token", args.dry_run)
-    if not caller_token.strip():
-        return fail("missing_broker_token", args.dry_run)
-    try:
-        broker_fetch_fn = _broker_fetcher(args.broker_url, caller_token)
-    except (MergeJobError, ValueError):
-        return fail("invalid_broker_url", args.dry_run)
-
-    try:
-        policy = _load_json(args.policy)
-        approvals = _load_json(args.approvals)
-        human_approval = _load_json(args.human_approval) if args.human_approval else None
-    except (OSError, ValueError, RecursionError):
-        return fail("invalid_json_input", args.dry_run)
-    if args.human_approval is not None and not isinstance(human_approval, dict):
-        return fail("invalid_human_approval", args.dry_run)
-
-    result = run_merge_job(
-        owner=parts[0],
-        repo=parts[1],
-        pr=args.pr,
-        head_sha=args.head_sha,
-        policy=policy,
-        approvals=approvals,
-        github_token=github_token,
-        broker_fetch_fn=broker_fetch_fn,
-        required_checks=args.required_check,
-        human_approval=human_approval,
-        dry_run=args.dry_run,
-    )
-    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
-    return 0 if result["merged"] or (args.dry_run and "blocked_reason" not in result) else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

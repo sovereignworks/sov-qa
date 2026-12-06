@@ -31,7 +31,6 @@ __all__ = [
     "fetch_pr_head_commit",
     "pinned_pack_dirs",
     "post_review_check_run",
-    "publish_attested_review_checks",
     "resolve_author_family_from_broker",
     "run_review_job",
     "run_review_job_for_pr",
@@ -1084,9 +1083,6 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
     return _scrub(result, *secrets)
 
 
-from .review_attestation_publisher import publish_attested_review_checks
-
-
 def main(argv=None):
     parser = _Parser(description="Run a review-only PR job")
     parser.add_argument("--owner", required=True)
@@ -1103,20 +1099,12 @@ def main(argv=None):
     parser.add_argument("--require-author-binding", action="store_true")
     parser.add_argument("--author-ledger-path", type=Path)
     parser.add_argument("--seen-calls-path", type=Path)
-    parser.add_argument("--publish-call-id", action="append", default=None)
-    parser.add_argument("--head-sha", default=None)
-    parser.add_argument("--author-call-id", default=None)
-    parser.add_argument("--allow-single-family", action="store_true")
     args = parser.parse_args(argv)
     step = "validate_args"
     try:
         _target(args.owner, args.repo)
         _positive_id(args.pr)
         _base(args.api_base)
-        if args.publish_call_id is not None:
-            if not args.head_sha:
-                raise ReviewJobError("invalid_arguments", step="validate_args")
-            validate_sha40(args.head_sha)
 
         review_cmd = None
         if args.review_token_cmd != "default":
@@ -1135,7 +1123,7 @@ def main(argv=None):
         step = "load_tokens"
         agent_token = _token(args.sov_agent_token_file.read_text(encoding="ascii").strip())
         seen_calls_path = args.seen_calls_path
-        if args.publish_call_id is None and seen_calls_path is None:
+        if seen_calls_path is None:
             configured_path = os.environ.get("SOVWORKS_SEEN_CALLS_PATH")
             if configured_path:
                 seen_calls_path = Path(configured_path)
@@ -1144,22 +1132,6 @@ def main(argv=None):
 
         def _run(review_token):
             def _run_with_read_token(read_token):
-                if args.publish_call_id is not None:
-                    return publish_attested_review_checks(
-                        args.owner,
-                        args.repo,
-                        args.pr,
-                        args.head_sha,
-                        args.publish_call_id,
-                        read_token=read_token,
-                        review_app_token=review_token,
-                        sov_agent_token=agent_token,
-                        agent_url=args.agent_url,
-                        author_call_id=args.author_call_id,
-                        api_base=args.api_base,
-                        require_two_families=not args.allow_single_family,
-                        dry_run=args.dry_run,
-                    )
                 return run_review_job_for_pr(
                     args.owner,
                     args.repo,
