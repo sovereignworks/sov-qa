@@ -15,6 +15,14 @@ REVIEW_CHECK_NAME = "review/cross-family"
 AUTO_LABEL = "sovworks-auto"
 
 
+class PRPickerError(ValueError):
+    pass
+
+
+def is_valid_etag(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r'(?:W/)?"[\x21\x23-\x7e\x80-\xff]*"', value) is not None
+
+
 def _target(owner, repo):
     assert_allowed_target(repo)
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9_.-]+", owner) is None or owner in {".", ".."}:
@@ -53,21 +61,36 @@ def _has_manual_merge_label(labels):
     return False
 
 
+def _weak_etag_equal(a: str, b: str) -> bool:
+    return a.removeprefix("W/") == b.removeprefix("W/")
+
+
 def fetch_open_prs_with_etag(owner: str, repo: str, *, github_token: str, etag: str | None = None, opener=None, api_base="https://api.github.com", allowed_hosts=None, timeout_s=30.0) -> dict:
     _target(owner, repo)
     _token(github_token)
     base = _base(api_base, allowed_hosts)
     headers = {}
     if etag is not None:
-        if not isinstance(etag, str) or any(ord(c) < 32 or ord(c) == 127 for c in etag):
-            raise ValueError("invalid_etag")
+        if not is_valid_etag(etag):
+            raise PRPickerError("invalid_etag")
         headers["If-None-Match"] = etag
     status, response_headers, prs = _request(
         "GET", f"{base}/repos/{owner}/{repo}/pulls?state=open&per_page=100",
-        github_token, opener=opener, timeout_s=timeout_s, headers=headers, accepted=(200, 304))
-    response_etag = response_headers.get("ETag")
+        github_token, opener=opener, timeout_s=timeout_s, headers=headers,
+        accepted=(200, 304) if etag is not None else (200,))
+    raw_etag = response_headers.get("ETag")
     if status == 304:
-        return {"not_modified": True, "etag": response_etag or etag, "prs": None, "status": 304}
+        if raw_etag is not None and (
+            not is_valid_etag(raw_etag) or etag is None or not _weak_etag_equal(etag, raw_etag)
+        ):
+            raise PRPickerError("etag_mismatch")
+        return {
+            "not_modified": True,
+            "etag": raw_etag if raw_etag is not None else etag,
+            "prs": None,
+            "status": 304,
+        }
+    response_etag = raw_etag if is_valid_etag(raw_etag) else None
     if not isinstance(prs, list) or any(not isinstance(pr, dict) for pr in prs):
         raise ValueError("invalid_pr_response")
     _link = response_headers.get("Link") or response_headers.get("link") or ""
@@ -228,7 +251,7 @@ def has_current_review_check(
 
     all_checks = []
     for page in range(1, 101):
-        url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?per_page=100"
+        url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs?filter=all&per_page=100"
         if page > 1:
             url += f"&page={page}"
         _, headers, data = _request(

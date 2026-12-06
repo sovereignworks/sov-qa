@@ -60,11 +60,12 @@ class FakeResponse:
 
 
 class FakeGitHubOpener:
-    def __init__(self, prs=None, details=None, files=None, check_runs=None, etag='"v1"'):
+    def __init__(self, prs=None, details=None, files=None, check_runs=None, etag='"v1"', commits=None):
         self.prs = list(prs or [])
         self.details = dict(details or {})
         self.files = dict(files or {})
         self.check_runs = dict(check_runs or {})
+        self.commits = dict(commits or {})
         self.etag = etag
         self.requests = []
 
@@ -88,10 +89,19 @@ class FakeGitHubOpener:
         match = re.fullmatch(r"/repos/[^/]+/[^/]+/pulls/(\d+)/files", path)
         if match:
             return FakeResponse(200, [{"filename": name} for name in self.files[int(match.group(1))]])
+        match = re.fullmatch(r"/repos/[^/]+/[^/]+/compare/.+", path)
+        if match:
+            compare_names = next(iter(self.files.values()), [])
+            return FakeResponse(200, {"files": [{"filename": name} for name in compare_names]})
         match = re.fullmatch(r"/repos/[^/]+/[^/]+/commits/([0-9a-fA-F]+)/check-runs", path)
         if match:
             runs = list(self.check_runs.get(match.group(1), []))
             return FakeResponse(200, {"total_count": len(runs), "check_runs": runs})
+        match = re.fullmatch(r"/repos/[^/]+/[^/]+/commits/([0-9a-fA-F]+)", path)
+        if match:
+            sha = match.group(1)
+            default_commit = {"sha": sha, "commit": {"message": "Commit msg\n\nSov-Author-Call-Id: " + "3" * 32, "committer": {"date": "2026-01-01T00:05:00Z"}}}
+            return FakeResponse(200, self.commits.get(sha, default_commit))
         if path.endswith("/status"):
             return FakeResponse(200, {"state": "success", "statuses": []})
         return FakeResponse(404, {"message": "not found"})
@@ -161,7 +171,7 @@ def make_pr(files_changed=2):
 
 
 def ci_run(name, check_id):
-    return {"id": check_id, "name": name, "app": {"id": 123}, "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success", "started_at": "2024-01-01T00:00:00Z", "output": {"summary": "", "text": ""}}
+    return {"id": check_id, "name": name, "app": {"id": 15368}, "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success", "started_at": "2024-01-01T00:00:00Z", "output": {"summary": "", "text": ""}}
 
 
 def approval_runs():
@@ -180,6 +190,13 @@ def broker_records():
     return records
 
 
+CALL_AUTHOR = "3" * 32
+
+
+def author_broker_records():
+    return {CALL_AUTHOR: {"ok": True, "id": CALL_AUTHOR, "call_id": CALL_AUTHOR, "state": "done", "caller": "sovworks-author", "target_repo": FULL_REPO, "target_branch": "feature", "head_sha": HEAD_SHA, "family": "anthropic", "finished_at": 1767225600.0}}
+
+
 def build_opener(files=None):
     pr = make_pr(files_changed=len(files or ["src/app.py"]))
     runs = approval_runs()
@@ -192,6 +209,7 @@ def call_reconcile(opener, state_path, **overrides):
         "policy": {"allowed_repos": [FULL_REPO], "protected_paths": [".github/", ".sov-qa/", "packs/"], "standing_rules": [], "required_checks": ["ci"]},
         "github_token": TOKEN,
         "broker_fetch_fn": FakeBrokerFetcher(broker_records()),
+        "author_broker_fetch_fn": FakeBrokerFetcher(author_broker_records()),
         "opener": opener,
         "now": NOW,
     }
@@ -385,26 +403,26 @@ class MergeWatcherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
             triage_calls = []
-            empty_opener = FakeGitHubOpener(prs=[], details={}, files={}, check_runs={}, etag="etag-cached")
+            empty_opener = FakeGitHubOpener(prs=[], details={}, files={}, check_runs={}, etag='"etag-cached"')
             first_empty = call_reconcile(empty_opener, state_path, triage_fn=lambda case: triage_calls.append(dict(case)))
             self.assertEqual(first_empty["not_modified"], 0)
-            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], "etag-cached")
+            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], '"etag-cached"')
             before_empty_requests = len(empty_opener.requests)
             second_empty = call_reconcile(empty_opener, state_path, triage_fn=lambda case: triage_calls.append(dict(case)))
             self.assertEqual(second_empty["not_modified"], 1)
             empty_pull_requests = [entry for entry in empty_opener.requests[before_empty_requests:] if re.search(r"/pulls(\?|$)", entry["url"])]
             self.assertEqual(len(empty_pull_requests), 1)
             self.assertEqual(empty_pull_requests[0]["method"], "GET")
-            self.assertEqual(empty_pull_requests[0]["headers"].get("if-none-match"), "etag-cached")
-            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], "etag-cached")
+            self.assertEqual(empty_pull_requests[0]["headers"].get("if-none-match"), '"etag-cached"')
+            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], '"etag-cached"')
             self.assertEqual(triage_calls, [])
             opener = build_opener()
-            opener.etag = "etag-blocked"
+            opener.etag = '"etag-blocked"'
 
             def stub_job(**kwargs):
                 return {"merged": False, "blocked_reason": "protected_path_requires_approval"}
 
-            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], "etag-cached")
+            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], '"etag-cached"')
             first_blocked = call_reconcile(opener, state_path, merge_job_fn=stub_job, triage_fn=lambda case: triage_calls.append(dict(case)), max_attempts_before_escalate=3)
             self.assertEqual(first_blocked["not_modified"], 0)
             self.assertEqual(len(triage_calls), 0)
@@ -412,8 +430,10 @@ class MergeWatcherTests(unittest.TestCase):
             self.assertFalse(first_blocked["blocked"][0]["escalated"])
             st = load_watcher_state(state_path)
             st["etags"][REPO] = opener.etag
+            st.setdefault("etag_verified_empty", {})[REPO] = opener.etag
             save_watcher_state(state_path, st)
-            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], "etag-blocked")
+            self.assertEqual(load_watcher_state(state_path)["etags"][REPO], '"etag-blocked"')
+            self.assertEqual(load_watcher_state(state_path)["etag_verified_empty"][REPO], opener.etag)
             self.assertEqual(load_watcher_state(state_path)["etags"][REPO], opener.etag)
             before_second = len(opener.requests)
             second_blocked = call_reconcile(opener, state_path, merge_job_fn=stub_job, triage_fn=lambda case: triage_calls.append(dict(case)), max_attempts_before_escalate=3)

@@ -136,21 +136,37 @@ def make_attestation(call_id, family, target_repo):
         "review_tier": "top",
         "target_repo": target_repo,
         "lane_key": "review/top",
+        "head_sha": HEAD_SHA,
+    }
+
+
+def make_author_attestation(call_id, family, target_repo):
+    return {
+        "id": call_id,
+        "ok": True,
+        "state": "done",
+        "family": family,
+        "target_repo": target_repo,
+        "lane_key": "author/openai",
+        "head_sha": HEAD_SHA,
+        "caller": "sovworks-author",
+        "target_branch": "feat/test",
+        "finished_at": 1767225600.0,
     }
 
 
 def make_broker(target_repo="sovereignworks/sov-qa"):
     specs = [
-        (AUTHOR_CALL_ID, "openai"),
-        (REVIEW_META, "meta"),
-        (REVIEW_META_2, "meta"),
-        (REVIEW_GOOGLE, "google"),
+        (AUTHOR_CALL_ID, "openai", make_author_attestation),
+        (REVIEW_META, "meta", make_attestation),
+        (REVIEW_META_2, "meta", make_attestation),
+        (REVIEW_GOOGLE, "google", make_attestation),
     ]
     attestations = {}
     calls = {}
-    for call_id, family in specs:
-        attestations[call_id] = make_attestation(call_id, family, target_repo)
-        calls[call_id] = {"id": call_id, "state": "done", "answer": APPROVE_ANSWER}
+    for call_id, family, factory in specs:
+        attestations[call_id] = factory(call_id, family, target_repo)
+        calls[call_id] = {"id": call_id, "state": "done", "answer": APPROVE_ANSWER, "head_sha": HEAD_SHA}
     return BrokerOpener(attestations, calls)
 
 
@@ -160,14 +176,15 @@ def make_github(pr_head=HEAD_SHA, state="open", draft=False, files=None):
         "state": state,
         "draft": draft,
         "body": "Pull request body",
-        "head": {"sha": pr_head},
+        "head": {"sha": pr_head, "ref": "feat/test"},
+        "base": {"sha": "fedcba9876543210fedcba9876543210fedcba98"},
     }
     if files is None:
         opener.files_payload = [{"filename": "sov_qa/x.py"}]
     else:
         opener.files_payload = [{"filename": name} for name in files]
     message = "msg\n\nSov-Author-Call-Id: " + AUTHOR_CALL_ID
-    opener.commit_payload = {"sha": HEAD_SHA, "commit": {"message": message}}
+    opener.commit_payload = {"sha": HEAD_SHA, "commit": {"message": message, "committer": {"date": "2026-01-01T00:05:00Z"}}}
     return opener
 
 
@@ -280,7 +297,7 @@ class PublishAttestedReviewChecksTests(unittest.TestCase):
         result = self.run_publish(author_call_id=AUTHOR_CALL_ID)
         self.assertEqual(result["author_call_id"], AUTHOR_CALL_ID)
         self.assertEqual(result["author_family"], "openai")
-        self.assertFalse(any("/commits/" in r["path"] for r in self.github.requests))
+        self.assertTrue(any("/commits/" in r["path"] for r in self.github.requests))
 
     def test_dry_run_posts_nothing(self):
         result = self.run_publish(dry_run=True)

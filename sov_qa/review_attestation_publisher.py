@@ -6,8 +6,10 @@ from __future__ import annotations
 import math
 import os
 import re
+import subprocess
 import urllib.parse
 from collections.abc import Sequence
+from datetime import datetime, timezone
 
 from .auto_merge_orchestrator import validate_sha40
 from .pr_picker import REVIEW_CHECK_NAME, _positive_id, _target
@@ -124,11 +126,54 @@ def _pr_file_paths(pr_url, pr, pr_data, read_token, *, opener, timeout_s):
     raise ReviewJobError("pr_fetch_failed", step="fetch_pr_snapshot")
 
 
+def _extract_commit_trailer_author_call_id(commit_message: str) -> str | None:
+    from .review_job import ReviewJobError, _AUTHOR_CALL_ID_RE
+
+    if "\x00" in commit_message:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+
+    clean_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    clean_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_DIR=os.devnull)
+    try:
+        proc = subprocess.run(
+            ["git", "interpret-trailers", "--parse", "--unfold"],
+            input=commit_message.encode('utf-8'),
+            capture_output=True,
+            check=False,
+            timeout=5,
+            env=clean_env,
+            cwd=os.path.sep,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation") from exc
+    if proc.returncode != 0:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+
+    try:
+        decoded = proc.stdout.decode('utf-8', errors='strict')
+    except UnicodeDecodeError as exc:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation") from exc
+
+    found: set[str] = set()
+    for line in decoded.split('\n'):
+        key, sep, val = line.partition(":")
+        if not sep or key.strip(' \t').casefold() != "sov-author-call-id":
+            continue
+        val = val.strip(' \t')
+        if re.fullmatch(_AUTHOR_CALL_ID_RE, val) is None:
+            raise ReviewJobError("invalid_author_call_id", step="extract_author_call_id")
+        found.add(val)
+    if len(found) > 1:
+        raise ReviewJobError("ambiguous_author_call_id", step="extract_author_call_id")
+    return next(iter(found), None)
+
+
 def _verify_review(
     call_id, *, agent_base, agent_token, agent_opener, timeout_s,
     expected_repo, head_sha, author_family,
 ):
-    from .review_job import ReviewJobError, _binding_repo_match, _broker_get
+    from .merge_job import extract_canonical_approve_verdict
+    from .review_job import ReviewJobError, _broker_get
 
     def invalid():
         return ReviewJobError("invalid_review_attestation", step="review_attestation")
@@ -140,30 +185,30 @@ def _verify_review(
             )
         except Exception:
             raise invalid() from None
-        if status != 200 or not isinstance(record, dict) or record.get("state") != "done":
+        if status != 200 or not isinstance(record, dict):
             raise invalid()
         return record
-
-    def validate_binding(record):
-        if "id" in record:
-            record_id = record["id"]
-            if not isinstance(record_id, str) or record_id.lower() != call_id.lower():
-                raise invalid()
-        if record.get("head_sha") is not None and record["head_sha"] != head_sha:
-            raise ReviewJobError("head_sha_mismatch", step="review_attestation")
 
     quoted = urllib.parse.quote(call_id, safe="")
     call_url = f"{agent_base}/v1/calls/{quoted}"
     att = get_record(f"{call_url}/attestation")
+    call_row = get_record(call_url)
     target_repo = att.get("target_repo")
     if (
         att.get("ok") is not True
         or att.get("review_tier") != "top"
         or not isinstance(target_repo, str)
-        or not _binding_repo_match(expected_repo, target_repo)
+        or target_repo != expected_repo
     ):
         raise invalid()
-    validate_binding(att)
+    if att.get("head_sha") != head_sha or call_row.get("head_sha") != head_sha:
+        raise ReviewJobError("head_sha_mismatch", step="review_attestation")
+    try:
+        extract_canonical_approve_verdict(att, call_row, call_id)
+    except ValueError as exc:
+        if str(exc) == "head_sha_mismatch":
+            raise ReviewJobError("head_sha_mismatch", step="review_attestation") from None
+        raise invalid() from None
 
     family = att.get("family")
     if not isinstance(family, str) or family.strip().casefold() in {"", "unavailable"}:
@@ -172,23 +217,6 @@ def _verify_review(
     if family.casefold() == author_family.strip().casefold():
         raise ReviewJobError("opposite_family_required", step="review_attestation")
 
-    call_row = get_record(call_url)
-    validate_binding(call_row)
-
-    structured = (att.get("verdict"), call_row.get("verdict"))
-    if any(verdict is not None and verdict != "APPROVE" for verdict in structured):
-        raise invalid()
-    answer = call_row.get("answer")
-    verdict_lines = (
-        re.findall(r"(?im)^\s*VERDICT\s*:\s*([A-Z_]+)\s*$", answer)
-        if isinstance(answer, str)
-        else []
-    )
-    if any(verdict.upper() != "APPROVE" for verdict in verdict_lines):
-        raise invalid()
-    if "APPROVE" not in structured and not verdict_lines:
-        raise invalid()
-
     lane_key = att.get("lane_key")
     if lane_key is not None and (
         not isinstance(lane_key, str) or lane_key.splitlines() != [lane_key]
@@ -196,6 +224,23 @@ def _verify_review(
         raise invalid()
 
     return {"reviewer_family": family, "call_id": call_id, "lane_key": lane_key}
+
+
+_STRICT_UTC_TS_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)"
+)
+
+
+def _parse_strict_utc_timestamp(value: object) -> float:
+    from datetime import datetime, timezone
+
+    if not isinstance(value, str) or _STRICT_UTC_TS_RE.fullmatch(value) is None:
+        raise ValueError("committer date must be strict RFC3339 UTC")
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    commit_time = datetime.fromisoformat(normalized)
+    if commit_time.utcoffset() != timezone.utc.utcoffset(None):
+        raise ValueError("committer date must be in UTC")
+    return commit_time.timestamp()
 
 
 def publish_attested_review_checks(
@@ -226,7 +271,6 @@ def publish_attested_review_checks(
         _validate_agent_url,
         build_review_check_payload,
         extract_author_call_id,
-        fetch_head_commit_message,
         post_review_check_run,
         resolve_author_family_from_broker,
     )
@@ -290,43 +334,140 @@ def publish_attested_review_checks(
         or pr_data.get("draft") is not False
     ):
         raise ReviewJobError("pr_not_open", step="fetch_pr_snapshot")
+    pr_body = pr_data.get("body")
+    if pr_body is not None and not isinstance(pr_body, str):
+        raise ReviewJobError("invalid_pr_body", step="fetch_pr_snapshot")
     head = pr_data.get("head")
     if not isinstance(head, dict) or head.get("sha") != head_sha:
         raise ReviewJobError("head_sha_mismatch", step="fetch_pr_snapshot")
+    expected_branch = head.get("ref")
+    if (
+        not isinstance(expected_branch, str)
+        or expected_branch.strip() != expected_branch
+        or not expected_branch
+    ):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+
+    commit_url = f"{base}/repos/{owner}/{repo}/commits/{head_sha}"
+    try:
+        _, _, commit_data = _request(
+            "GET", commit_url, read_token, opener=opener, timeout_s=timeout_s
+        )
+    except Exception:
+        raise ReviewJobError("pr_fetch_failed", step="fetch_pr_snapshot") from None
+    if not isinstance(commit_data, dict) or commit_data.get("sha") != head_sha:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+    commit_obj = commit_data.get("commit")
+    if not isinstance(commit_obj, dict):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+    commit_message = commit_obj.get("message")
+    if not isinstance(commit_message, str):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+    committer = commit_obj.get("committer")
+    committer_date = committer.get("date") if isinstance(committer, dict) else None
+    try:
+        head_commit_ts = _parse_strict_utc_timestamp(committer_date)
+    except (ValueError, OverflowError, OSError):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+
+    allow_single_family = not require_two_families
+    if allow_single_family:
+        initial_base = pr_data.get("base")
+        initial_base_sha = initial_base.get("sha") if isinstance(initial_base, dict) else None
+        expected_changed_files = pr_data.get("changed_files")
+        if not isinstance(initial_base_sha, str) or re.fullmatch(r"[0-9a-fA-F]{40}", initial_base_sha) is None:
+            raise ReviewJobError("pr_snapshot_changed", step="fetch_pr_snapshot")
 
     file_paths = _pr_file_paths(
         pr_url, pr, pr_data, read_token, opener=opener, timeout_s=timeout_s
     )
+    if allow_single_family:
+        try:
+            _, _, confirm_pr = _request(
+                "GET", pr_url, read_token, opener=opener, timeout_s=timeout_s
+            )
+        except Exception:
+            raise ReviewJobError("pr_fetch_failed", step="fetch_pr_snapshot") from None
+        if not isinstance(confirm_pr, dict):
+            raise ReviewJobError("pr_snapshot_changed", step="fetch_pr_snapshot")
+        confirm_head = confirm_pr.get("head")
+        confirm_base = confirm_pr.get("base")
+        confirmed_changed_files = confirm_pr.get("changed_files")
+        if (
+            not isinstance(confirm_head, dict)
+            or confirm_head.get("sha") != head_sha
+            or not isinstance(confirm_base, dict)
+            or confirm_base.get("sha") != initial_base_sha
+            or ("changed_files" in confirm_pr) != ("changed_files" in pr_data)
+            or type(confirmed_changed_files) is not type(expected_changed_files)
+            or confirmed_changed_files != expected_changed_files
+            or ("changed_files" in pr_data and type(expected_changed_files) is not int)
+        ):
+            raise ReviewJobError("pr_snapshot_changed", step="fetch_pr_snapshot")
     two_family_required = bool(require_two_families or is_two_family_pr(repo, file_paths))
 
+    commit_id = _extract_commit_trailer_author_call_id(commit_message)
+    if not commit_id:
+        raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")
     if author_call_id is not None:
         if (
             not isinstance(author_call_id, str)
             or re.fullmatch(_AUTHOR_CALL_ID_RE, author_call_id) is None
         ):
             raise ReviewJobError("invalid_author_call_id", step="extract_author_call_id")
-        resolved_author_call_id = author_call_id
-    else:
-        body_id = extract_author_call_id(pr_data.get("body") or "")
-        message = fetch_head_commit_message(
-            owner, repo, head_sha, github_token=read_token, opener=opener,
-            api_base=api_base, allowed_hosts=allowed_hosts, timeout_s=timeout_s,
-        )
-        commit_id = extract_author_call_id(message)
-        if body_id and commit_id and body_id != commit_id:
+        if author_call_id != commit_id:
             raise ReviewJobError("ambiguous_author_call_id", step="extract_author_call_id")
-        resolved_author_call_id = body_id or commit_id
-        if not resolved_author_call_id:
-            raise ReviewJobError("author_call_id_missing", step="extract_author_call_id")
+    body_id = extract_author_call_id(pr_body or "")
+    if body_id and body_id != commit_id:
+        raise ReviewJobError("ambiguous_author_call_id", step="extract_author_call_id")
+    resolved_author_call_id = commit_id
 
-    author_family = resolve_author_family_from_broker(
-        resolved_author_call_id,
-        agent_url=resolved_agent_url,
-        sov_agent_token=sov_agent_token,
-        opener=agent_opener,
-        timeout_s=timeout_s,
-        expected_repo=expected_repo,
-    )
+    from .review_job import _broker_get, _validate_author_binding
+
+    quoted_author_id = urllib.parse.quote(resolved_author_call_id, safe="")
+    author_url = f"{agent_base}/v1/calls/{quoted_author_id}/attestation"
+    try:
+        status, data = _broker_get(
+            author_url, sov_agent_token, opener=agent_opener, timeout_s=timeout_s
+        )
+    except Exception:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+    if (
+        status != 200
+        or not isinstance(data, dict)
+        or data.get("ok") is not True
+        or data.get("state") != "done"
+    ):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+
+    attested_id = data.get("call_id") or data.get("id")
+    lane_key = data.get("lane_key")
+    if (
+        not isinstance(attested_id, str)
+        or attested_id != resolved_author_call_id
+        or any(key in data and data[key] != resolved_author_call_id for key in ("call_id", "id"))
+        or not isinstance(data.get("head_sha"), str)
+        or data.get("head_sha") != head_sha
+        or data.get("target_repo") != expected_repo
+        or data.get("review_tier") is not None
+        or data.get("verdict") is not None
+        or (isinstance(lane_key, str) and lane_key.startswith("review"))
+    ):
+        raise ReviewJobError("author_attestation_failed", step="author_attestation")
+
+    try:
+        _validate_author_binding(
+            data,
+            expected_caller="sovworks-author",
+            expected_repo=expected_repo,
+            expected_branch=expected_branch,
+            head_commit_ts=head_commit_ts,
+            clock_skew_s=0.0,
+            require_binding=True,
+        )
+    except Exception:
+        raise ReviewJobError("author_attestation_failed", step="author_attestation") from None
+    author_family = data.get("family")
     if (
         not isinstance(author_family, str)
         or author_family.strip().casefold() in {"", "unavailable"}

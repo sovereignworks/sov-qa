@@ -23,6 +23,10 @@ MERGE_SHA = "9" * 40
 NOW = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
 FUTURE_EXPIRES_AT = "2099-01-01T00:00:00Z"
 PAST_EXPIRES_AT = "2000-01-01T00:00:00Z"
+CALL_AUTHOR = 'a' * 32
+AUTHOR_FINISHED_AT = 1767225600.0
+AUTHOR_COMMIT_DATE = '2026-01-02T00:00:00Z'
+AUTHOR_COMMIT_MESSAGE = f'Subject\n\nSov-Author-Call-Id: {CALL_AUTHOR}\n'
 STANDARD_FILES = ["sov_qa/x.py", "tests/test_x.py"]
 WORKFLOW_FILES = [
     ".github/workflows/ci.yml",
@@ -57,12 +61,46 @@ class FakeResponse:
         return False
 
 
+def make_author_attestation(owner=OWNER, call_id=CALL_AUTHOR, **overrides):
+    record = {
+        'ok': True,
+        'id': call_id,
+        'call_id': call_id,
+        'state': 'done',
+        'caller': 'sovworks-author',
+        'target_repo': f'{owner}/{REPO_NAME}',
+        'target_branch': 'feature',
+        'head_sha': HEAD_SHA,
+        'family': 'google',
+        'finished_at': AUTHOR_FINISHED_AT,
+    }
+    record.update(overrides)
+    return record
+
+
+class FakeAuthorBrokerFetcher:
+    def __init__(self, owner=OWNER, records=None):
+        if records is None:
+            records = {CALL_AUTHOR: make_author_attestation(owner=owner)}
+        self.records = dict(records)
+        self.calls = []
+
+    def __call__(self, call_id):
+        self.calls.append(call_id)
+        record = self.records.get(call_id)
+        if record is None:
+            return {'ok': False, 'error': 'unknown_call_id'}
+        return dict(record)
+
+
 class FakeGitHubOpener:
     def __init__(self, live_head_sha, files, check_runs):
         self.live_head_sha = live_head_sha
         self.files = list(files)
         self.check_runs = list(check_runs)
         self.calls = []
+        self.commit_message = AUTHOR_COMMIT_MESSAGE
+        self.commit_date = AUTHOR_COMMIT_DATE
 
     def open(self, request, timeout=None):
         method = self._method_of(request)
@@ -75,20 +113,35 @@ class FakeGitHubOpener:
         if method == "GET" and path.endswith("/files"):
             payload = [{"filename": name} for name in self.files]
             return FakeResponse(payload)
+        if method == "GET" and "/compare/" in path:
+            payload = {"files": [{"filename": name} for name in self.files]}
+            return FakeResponse(payload)
         if method == "GET" and "/check-runs" in path:
             payload = {
                 "total_count": len(self.check_runs),
                 "check_runs": self.check_runs,
             }
             return FakeResponse(payload)
+        if method == 'GET' and '/commits/' in path:
+            parts = [part for part in path.split('/') if part]
+            if len(parts) >= 2 and parts[-2] == 'commits':
+                payload = {
+                    'sha': parts[-1],
+                    'commit': {
+                        'message': self.commit_message,
+                        'committer': {'date': self.commit_date},
+                    },
+                }
+                return FakeResponse(payload)
         if method == "GET" and "/pulls/" in path:
             payload = {
                 "state": "open",
                 "draft": False,
                 "mergeable": True,
                 "title": "Standard change",
-                "head": {"sha": self.live_head_sha},
-                "base": {"sha": OTHER_SHA},
+                "changed_files": len(self.files),
+                "head": {"sha": self.live_head_sha, "ref": "feature"},
+                "base": {"ref": "main", "sha": OTHER_SHA},
             }
             return FakeResponse(payload)
         return FakeResponse({})
@@ -155,6 +208,7 @@ class FakeBrokerFetcher:
         payload = dict(self._by_call_id[call_id])
         payload.setdefault("ok", True)
         payload.setdefault("state", "done")
+        payload.setdefault("author_family", "google")
         payload["attested"] = True
         payload["verified"] = True
         payload["broker_verified"] = True
@@ -184,7 +238,7 @@ class FakeBrokerFetcher:
 
 def make_check_run(name="ci", head_sha=HEAD_SHA, status="completed", conclusion="success"):
     return {
-        "name": name,
+        "name": name, "app": {"id": 15368},
         "check_name": name,
         "head_sha": head_sha,
         "status": status,
@@ -195,6 +249,7 @@ def make_check_run(name="ci", head_sha=HEAD_SHA, status="completed", conclusion=
 def make_approval(family, call_id, **overrides):
     approval = {
         "family": family,
+        "author_family": "google",
         "model_family": family,
         "provider": family,
         "reviewer_family": family,
@@ -293,7 +348,10 @@ class TestMergeJob(unittest.TestCase):
         runner_stdout=None,
         runner_stderr="",
         runner_exc=None,
+        author_broker_fetch_fn=None,
     ):
+        if author_broker_fetch_fn is None:
+            author_broker_fetch_fn = FakeAuthorBrokerFetcher(owner=owner)
         if check_runs is None:
             check_runs = [make_check_run()]
         if approvals is None:
@@ -329,6 +387,7 @@ class TestMergeJob(unittest.TestCase):
             now=NOW,
             merge_runner=runner,
             merge_cmd_prefix=merge_cmd_prefix,
+            author_broker_fetch_fn=author_broker_fetch_fn,
         )
         return result, opener, broker, runner
 

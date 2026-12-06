@@ -17,7 +17,21 @@ _UNKNOWN = object()
 _COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
             ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge,
             ast.Is: operator.is_, ast.IsNot: operator.is_not}
-_DIFF_HUNK = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
+_DIFF_HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', re.MULTILINE)
+
+
+def _map_head_to_base(head_line: int, hunks: list[tuple[int, int, int, int]]) -> int | None:
+    delta = 0
+    for _, old_count, new_start, new_count in hunks:
+        if new_count > 0:
+            if head_line < new_start:
+                break
+            if head_line < new_start + new_count:
+                return None
+        elif head_line <= new_start:
+            break
+        delta += old_count - new_count
+    return head_line + delta
 
 
 def _name(node):
@@ -457,40 +471,54 @@ def scan_tests(target: Path, *, base_ref: str | None = None, repo: Path | None =
             base_path = f'{merge_base}:{rel_posix}'
             result = _git(repo_root, 'cat-file', '-e', '--', base_path)
             is_new = result.returncode != 0
+            hunks = []
             added_lines = set()
-            base_counts = Counter()
+            deleted_after_lines = set()
+            base_loc_counts = Counter()
             if not is_new:
                 result = _git(repo_root, 'diff', '-U0', '--no-renames', '--no-color',
-                              '--no-ext-diff', '--no-textconv', merge_base, '--', rel_posix)
+                              '--no-ext-diff', '--no-textconv', '--text', merge_base, '--', rel_posix)
                 if result.returncode:
                     detail = os.fsdecode(result.stderr).strip()
                     return _input_error(path, detail or 'Could not compute Git diff.')
                 for match in _DIFF_HUNK.finditer(os.fsdecode(result.stdout)):
-                    start = int(match.group(1))
-                    count = 1 if match.group(2) is None else int(match.group(2))
-                    if count > 0:
-                        added_lines.update(range(start, start + count))
+                    old_start, old_count, new_start, new_count = (
+                        int(value) if value is not None else 1 for value in match.groups())
+                    hunks.append((old_start, old_count, new_start, new_count))
+                    if new_count > 0:
+                        added_lines.update(range(new_start, new_start + new_count))
+                    elif old_count > 0:
+                        deleted_after_lines.add(new_start)
 
                 result = _git(repo_root, 'show', base_path)
                 if result.returncode:
                     detail = os.fsdecode(result.stderr).strip()
                     return _input_error(path, detail or 'Could not read the Git base file.')
-                base_source = _base_source(result.stdout)
-                base_items = _scan_test_source(base_source, path, include_span=True)
-                base_counts.update((item['rule'], item['message']) for item in base_items)
+                base_bytes = result.stdout
+                if not hunks and resolved_path.read_bytes() != base_bytes:
+                    is_new = True
+                if not is_new:
+                    base_source = _base_source(base_bytes)
+                    base_items = _scan_test_source(base_source, path, include_span=True)
+                    base_loc_counts.update(
+                        (item['line'], item['rule'], item['message']) for item in base_items)
         except (OSError, ValueError) as exc:
             return _input_error(path, str(exc))
 
         for item in _scan_test_path(path, include_span=True):
             end_line = item.pop('end_line')
-            key = (item['rule'], item['message'])
+            start_line = item['line']
+            base_line = _map_head_to_base(start_line, hunks)
+            key = (base_line, item['rule'], item['message'])
             if (
                 not is_new
                 and item['rule'] != 'parse_error'
-                and base_counts[key] > 0
-                and not any(line in added_lines for line in range(item['line'], end_line + 1))
+                and base_line is not None
+                and base_loc_counts[key] > 0
+                and not any(line in added_lines for line in range(start_line, end_line + 1))
+                and not any(start_line <= deletion < end_line for deletion in deleted_after_lines)
             ):
-                base_counts[key] -= 1
+                base_loc_counts[key] -= 1
                 baseline.append(item)
             else:
                 blocking.append(item)

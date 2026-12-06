@@ -61,8 +61,8 @@ def make_human_approval(approved_paths):
 
 def make_approvals():
     return [
-        {"call_id": "1" * 32, "verdict": "APPROVE", "head_sha": HEAD_SHA},
-        {"call_id": "2" * 32, "verdict": "APPROVE", "head_sha": HEAD_SHA},
+        {"call_id": "1" * 32, "verdict": "APPROVE", "head_sha": HEAD_SHA, "family": "openai", "author_family": "google"},
+        {"call_id": "2" * 32, "verdict": "APPROVE", "head_sha": HEAD_SHA, "family": "meta", "author_family": "google"},
     ]
 
 
@@ -116,10 +116,40 @@ class BrokerStub:
             "head_sha": HEAD_SHA,
             "verdict": "APPROVE",
             "call_id": call_id,
+            "author_family": "google",
         }
         if self.omit is not None:
             attestation.pop(self.omit, None)
         return attestation
+
+
+AUTHOR_CALL_ID = '3' * 32
+AUTHOR_FINISHED_AT = 1767225600.0
+AUTHOR_COMMIT_DATE = '2026-01-02T00:00:00Z'
+
+
+class AuthorBrokerStub:
+    def __init__(self, family='google', target_branch='feature'):
+        self.family = family
+        self.target_branch = target_branch
+        self.calls = []
+
+    def __call__(self, call_id):
+        self.calls.append(call_id)
+        if call_id != AUTHOR_CALL_ID:
+            return {'ok': False, 'error': 'unknown_call_id'}
+        return {
+            'ok': True,
+            'id': call_id,
+            'call_id': call_id,
+            'state': 'done',
+            'caller': 'sovworks-author',
+            'target_repo': f'{OWNER}/{REPO}',
+            'target_branch': self.target_branch,
+            'head_sha': HEAD_SHA,
+            'family': self.family,
+            'finished_at': AUTHOR_FINISHED_AT,
+        }
 
 
 class FakeMergeRunner:
@@ -141,6 +171,7 @@ class FakeGitHubOpener:
                     "status": "completed",
                     "conclusion": "success",
                     "head_sha": HEAD_SHA,
+                    "app": {"id": 15368},
                 }
             ]
         self.checks = checks
@@ -150,12 +181,26 @@ class FakeGitHubOpener:
         url = getattr(request, "full_url", request)
         self.urls.append(url)
         path = urlparse(url).path
+        if "/compare/" in path:
+            return FakeResponse({"files": self.file_entries})
         if path.endswith("/files"):
             return FakeResponse(self.file_entries)
         if path.endswith("/check-runs"):
             return FakeResponse(
                 {"total_count": len(self.checks), "check_runs": self.checks}
             )
+        if '/commits/' in path:
+            parts = [part for part in path.split('/') if part]
+            if len(parts) >= 2 and parts[-2] == 'commits':
+                return FakeResponse(
+                    {
+                        'sha': parts[-1],
+                        'commit': {
+                            'message': f'Subject\n\nSov-Author-Call-Id: {AUTHOR_CALL_ID}\n',
+                            'committer': {'date': AUTHOR_COMMIT_DATE},
+                        },
+                    }
+                )
         if "/pulls/" in path:
             return FakeResponse(
                 {
@@ -164,8 +209,8 @@ class FakeGitHubOpener:
                     "draft": False,
                     "mergeable": True,
                     "changed_files": len(self.file_entries),
-                    "head": {"sha": HEAD_SHA},
-                    "base": {"sha": BASE_SHA},
+                    "head": {"sha": HEAD_SHA, "ref": "feature"},
+                    "base": {"ref": "main", "sha": BASE_SHA},
                 }
             )
         return FakeResponse({})
@@ -180,6 +225,8 @@ class FakeCheckRunsOpener:
         url = getattr(request, "full_url", request)
         self.urls.append(url)
         path = urlparse(url).path
+        if "/compare/" in path:
+            return FakeResponse({"files": [{"filename": "src/app.py", "status": "modified"}]})
         if path.endswith("/check-runs"):
             return FakeResponse(
                 {
@@ -194,8 +241,8 @@ class FakeCheckRunsOpener:
                     "draft": False,
                     "mergeable": True,
                     "changed_files": 1,
-                    "head": {"sha": HEAD_SHA},
-                    "base": {"sha": BASE_SHA},
+                    "head": {"sha": HEAD_SHA, "ref": "feature"},
+                    "base": {"ref": "main", "sha": BASE_SHA},
                 }
             )
         return FakeResponse(
@@ -386,6 +433,7 @@ class TestMergeProtectedRename(unittest.TestCase):
             approvals=make_approvals(),
             github_token="token",
             broker_fetch_fn=BrokerStub(),
+            author_broker_fetch_fn=AuthorBrokerStub(),
             opener=opener,
             required_checks=None,
             human_approval=human_approval,
@@ -465,7 +513,7 @@ class TestPrPickerOrdering(unittest.TestCase):
             "state": "open",
             "draft": False,
             "labels": [{"name": AUTO_LABEL}],
-            "head": {"sha": HEAD_SHA},
+            "head": {"sha": HEAD_SHA, "ref": "feature"},
             "base": {"sha": BASE_SHA},
             "updated_at": "2026-12-05T16:45:00Z",
             "user": {"login": "sovworks-author[bot]"},
@@ -651,6 +699,7 @@ class TestMandatoryRequiredChecks(unittest.TestCase):
             approvals=make_approvals(),
             github_token="token",
             broker_fetch_fn=BrokerStub(),
+            author_broker_fetch_fn=AuthorBrokerStub(),
             opener=opener,
             required_checks=None,
             human_approval=None,
@@ -679,6 +728,7 @@ class TestMandatoryRequiredChecks(unittest.TestCase):
                 approvals=make_approvals(),
                 github_token="token",
                 broker_fetch_fn=BrokerStub(),
+                author_broker_fetch_fn=AuthorBrokerStub(),
                 opener=opener,
                 required_checks=None,
                 human_approval=None,
@@ -708,6 +758,7 @@ class TestMandatoryRequiredChecks(unittest.TestCase):
                 approvals=make_approvals(),
                 github_token="token",
                 broker_fetch_fn=BrokerStub(),
+                author_broker_fetch_fn=AuthorBrokerStub(),
                 opener=opener,
                 required_checks=None,
                 human_approval=None,

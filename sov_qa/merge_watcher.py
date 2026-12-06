@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import tempfile
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -16,7 +17,13 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from .auto_merge_orchestrator import validate_sha40
-from .merge_job import _broker_fetcher, _load_json, run_merge_job
+from .merge_job import (
+    _broker_fetcher,
+    _load_json,
+    fetch_broker_attestation,
+    fetch_broker_author_attestation,
+    run_merge_job,
+)
 from .pr_picker import (
     AUTO_LABEL,
     REVIEW_APP_ID,
@@ -24,10 +31,11 @@ from .pr_picker import (
     _positive_id,
     _target,
     fetch_open_prs_with_etag,
+    is_valid_etag,
     pick_merge_candidates,
 )
 from .read_token import _base, _request, _scrub, _token, scoped_read_token
-from .review_job import _broker_get, _validate_agent_url
+from .review_job import _validate_agent_url
 from .run_job import assert_allowed_target
 
 __all__ = [
@@ -44,11 +52,14 @@ __all__ = [
 DEFAULT_HOLD_PATH = Path("/etc/sovworks-pipeline/HOLD")
 KNOWN_BLOCKED_REASONS = frozenset({
     "ci_not_green", "ci_pending", "ci_failed", "no_check_runs",
+    "checks_pending", "checks_failed", "required_check_missing_or_not_success",
     "missing_required_check", "head_sha_mismatch", "pr_not_open",
     "pr_draft_or_unknown", "pr_mergeability_unconfirmed",
     "protected_path_requires_approval", "repo_not_allowed",
     "insufficient_approvals", "insufficient_distinct_families",
     "merge_helper_refused", "no_changed_files",
+    "required_label_missing", "conflicting_check_run_id",
+    "pipeline_held", "check_suites_truncated",
 })
 _STATE_LIMIT = 16 * 1024 * 1024
 _REVIEW_FIELDS = {"verdict", "reviewer_family", "reviewer_call_id", "author_family"}
@@ -144,6 +155,14 @@ def _empty_state():
 def _validate_state(state):
     if not isinstance(state, dict):
         raise ValueError("invalid watcher state")
+    if "etag_verified_empty" in state:
+        verified_empty = state["etag_verified_empty"]
+        if not isinstance(verified_empty, dict) or any(
+            not isinstance(key, str) for key in verified_empty
+        ):
+            raise ValueError("invalid etag_verified_empty")
+        if any(not is_valid_etag(entry) for entry in verified_empty.values()):
+            raise ValueError("invalid ETag")
     for section in _empty_state():
         entries = state.get(section)
         if not isinstance(entries, dict):
@@ -152,7 +171,7 @@ def _validate_state(state):
             if not isinstance(key, str):
                 raise ValueError("invalid watcher state key")
             if section == "etags":
-                if not isinstance(entry, str):
+                if not is_valid_etag(entry):
                     raise ValueError("invalid ETag")
                 continue
             if not isinstance(entry, dict):
@@ -177,6 +196,16 @@ def load_watcher_state(state_path: Path) -> dict:
         if len(data) > _STATE_LIMIT:
             raise ValueError("watcher state exceeds size limit")
         state = json.loads(data, parse_constant=_reject_json_constant)
+        if isinstance(state, dict) and isinstance(state.get("etags"), dict):
+            verified_empty = state.get("etag_verified_empty")
+            for repo, entry in list(state["etags"].items()):
+                if (
+                    isinstance(repo, str)
+                    and isinstance(entry, str)
+                    and not is_valid_etag(entry)
+                    and not (isinstance(verified_empty, dict) and repo in verified_empty)
+                ):
+                    state["etags"].pop(repo, None)
         _validate_state(state)
         return state
     except FileNotFoundError:
@@ -249,7 +278,7 @@ def _check_runs(owner, repo, head_sha, *, base, token, opener, timeout_s):
     validate_sha40(head_sha)
     endpoint = f"{base}/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
     origin = urlsplit(endpoint)
-    url = f"{endpoint}?per_page=100"
+    url = f"{endpoint}?filter=all&per_page=100"
     checks, seen = [], set()
     for _ in range(30):
         if url in seen:
@@ -370,7 +399,8 @@ def _has_blocked(state, repo):
 
 def reconcile_merge_queue(
     owner: str, repos: Sequence[str], *, state_path: Path, policy: dict,
-    github_token: str, broker_fetch_fn, approval_lookup_fn=None, triage_fn=None,
+    github_token: str, broker_fetch_fn, author_broker_fetch_fn=None,
+    approval_lookup_fn=None, triage_fn=None,
     merge_job_fn=None, merge_runner=None, merge_cmd_prefix: Sequence[str] | None = None,
     required_label: str | None = AUTO_LABEL, required_checks: list[str] | None = None,
     hold_path: Path | None = None, max_attempts_before_escalate: int = 3, opener=None,
@@ -417,8 +447,11 @@ def reconcile_merge_queue(
         allowed_hosts=allowed_hosts, timeout_s=timeout_s,
     )
     job_args = dict(
-        **http, policy=policy, broker_fetch_fn=broker_fetch_fn, required_checks=required_checks,
+        **http, policy=policy, broker_fetch_fn=broker_fetch_fn,
+        author_broker_fetch_fn=author_broker_fetch_fn, required_checks=required_checks,
+        required_labels=(required_label,) if isinstance(required_label, str) and required_label.strip() else None,
         dry_run=dry_run, now=now, merge_runner=merge_runner, merge_cmd_prefix=merge_cmd_prefix,
+        hold_path=hold_path,
     )
     job_fn = run_merge_job if merge_job_fn is None else merge_job_fn
     now_iso = (now if now is not None else datetime.now(timezone.utc)).isoformat()
@@ -429,9 +462,20 @@ def reconcile_merge_queue(
         state = load_watcher_state(state_path)
         for repo in repos:
             summary["repos_checked"] += 1
-            etag = None if _has_blocked(state, repo) else state["etags"].get(repo)
+            etag = None
+            cached_etag = state["etags"].get(repo)
+            verified_empty = state.get("etag_verified_empty")
+            if (
+                is_valid_etag(cached_etag)
+                and not _has_blocked(state, repo)
+                and isinstance(verified_empty, dict)
+                and verified_empty.get(repo) == cached_etag
+            ):
+                etag = cached_etag
             response = fetch_open_prs_with_etag(owner, repo, etag=etag, **http)
             if response["not_modified"]:
+                if not etag:
+                    raise MergeWatcherError("unexpected_not_modified", step="fetch_open_prs")
                 summary["not_modified"] += 1
                 continue
             candidates = pick_merge_candidates(
@@ -446,6 +490,9 @@ def reconcile_merge_queue(
                 if prev.get("status") == "merged" or prev.get("blocked_reason") == "merge_revoke_failed":
                     continue
                 fields = {"pr": pr, "head_sha": head_sha}
+                held = _held(hold_path, summary)
+                if held is not None:
+                    return held
                 result = _candidate_result(
                     fields, owner=owner, repo=repo, base=base, job_args=job_args,
                     lookup=approval_lookup_fn, job_fn=job_fn,
@@ -463,8 +510,18 @@ def reconcile_merge_queue(
                     summary["escalated"][-1]["repo"] = f"{owner}/{repo}"
                 if not dry_run:
                     save_watcher_state(state_path, _scrub(state, github_token))
-            if not dry_run and response["etag"] is not None and not _has_blocked(state, repo):
-                state["etags"][repo] = response["etag"]
+            if not dry_run:
+                if (
+                    is_valid_etag(response["etag"])
+                    and not response["prs"]
+                    and not _has_blocked(state, repo)
+                ):
+                    state["etags"][repo] = response["etag"]
+                    state.setdefault("etag_verified_empty", {})[repo] = response["etag"]
+                else:
+                    state["etags"].pop(repo, None)
+                    if isinstance(state.get("etag_verified_empty"), dict):
+                        state["etag_verified_empty"].pop(repo, None)
         if not dry_run:
             save_watcher_state(state_path, _scrub(state, github_token))
     return _scrub(summary, github_token)
@@ -503,14 +560,45 @@ def main(argv=None) -> int:
                 _validate_agent_url(args.broker_url)
 
                 def broker_fetch(call_id):
-                    url = f"{args.broker_url.rstrip('/')}/v1/calls/{call_id}"
-                    return _broker_get(url, agent_token, opener=None, timeout_s=30.0)
+                    try:
+                        return fetch_broker_attestation(
+                            args.broker_url, call_id, agent_token, opener=None, timeout_s=30.0
+                        )
+                    except Exception:
+                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch") from None
+
+                def author_fetch(call_id):
+                    try:
+                        return fetch_broker_author_attestation(
+                            args.broker_url, call_id, agent_token, opener=None, timeout_s=30.0
+                        )
+                    except Exception:
+                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch") from None
             else:
+                from .merge_job import _broker_author_fetcher
+
                 broker_fetch = _broker_fetcher(args.broker_url, agent_token)
-            with scoped_read_token(args.read_token_cmd) as github_token:
+                raw_author_fetch = _broker_author_fetcher(args.broker_url, agent_token)
+
+                def author_fetch(call_id):
+                    try:
+                        return raw_author_fetch(call_id)
+                    except Exception:
+                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch") from None
+
+            read_cmd = None
+            if args.read_token_cmd not in (None, "default"):
+                try:
+                    read_cmd = shlex.split(args.read_token_cmd)
+                except ValueError:
+                    raise MergeWatcherError("invalid_arguments", step="read_token") from None
+                if not read_cmd:
+                    raise MergeWatcherError("invalid_arguments", step="read_token")
+            with scoped_read_token(cmd=read_cmd) as github_token:
                 result = reconcile_merge_queue(
                     args.owner, args.repo, policy=policy, github_token=github_token,
-                    broker_fetch_fn=broker_fetch, **options,
+                    broker_fetch_fn=broker_fetch, author_broker_fetch_fn=author_fetch,
+                    **options,
                 )
                 result = _scrub(_scrub(result, github_token), agent_token)
     except MergeWatcherError as exc:
