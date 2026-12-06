@@ -272,6 +272,7 @@ def verify_two_family_approves(
     target_repo: str,
     head_sha: str,
     broker_fetch_fn,
+    author_family: str | None = None,
 ) -> dict:
     families: set[str] = set()
     valid_call_ids: list[str] = []
@@ -283,6 +284,14 @@ def verify_two_family_approves(
             "families": sorted(families),
             "call_ids": valid_call_ids,
         }
+
+    caller_author_family = None
+    if author_family is not None:
+        if not isinstance(author_family, str):
+            return result("invalid_attestation")
+        caller_author_family = author_family.strip().lower()
+        if caller_author_family in ("", "unavailable"):
+            return result("invalid_attestation")
 
     if not isinstance(approvals, list) or len(approvals) < 2:
         return result("insufficient_approvals")
@@ -303,6 +312,7 @@ def verify_two_family_approves(
         if entry.get("head_sha") != head_sha:
             return result("approval_head_sha_mismatch")
 
+    expected_author_family = caller_author_family
     for entry in approvals:
         call_id = entry["call_id"]
         try:
@@ -322,20 +332,32 @@ def verify_two_family_approves(
         ):
             return result("invalid_attestation")
 
+        att_author = attestation.get("author_family")
+        if not isinstance(att_author, str):
+            return result("invalid_attestation")
+        norm_att_author = att_author.strip().lower()
+        if norm_att_author in ("", "unavailable") or (
+            expected_author_family is not None and norm_att_author != expected_author_family
+        ):
+            return result("invalid_attestation")
+        expected_author_family = norm_att_author
+
         norm_family = family.strip().lower()
         reviewer_family = entry.get("family")
-        author_family = entry.get("author_family")
+        entry_author_family = entry.get("author_family")
         if (
-            norm_family == "unavailable"
+            norm_family in ("unavailable", norm_att_author)
             or (
                 isinstance(reviewer_family, str)
                 and reviewer_family.strip()
                 and norm_family != reviewer_family.strip().lower()
             )
             or (
-                isinstance(author_family, str)
-                and author_family.strip()
-                and norm_family == author_family.strip().lower()
+                entry_author_family is not None
+                and (
+                    not isinstance(entry_author_family, str)
+                    or entry_author_family.strip().lower() != norm_att_author
+                )
             )
         ):
             return result("invalid_attestation")
@@ -495,11 +517,7 @@ def _valid_repo_part(part: object) -> bool:
 
 
 def _repo_matches(attested_repo: object, expected_repo: str) -> bool:
-    if not isinstance(attested_repo, str) or not attested_repo:
-        return False
-    if "/" in attested_repo:
-        return attested_repo == expected_repo
-    return _valid_repo_part(attested_repo) and attested_repo == expected_repo.split("/", 1)[-1]
+    return isinstance(attested_repo, str) and "/" in attested_repo and attested_repo == expected_repo
 
 
 def _run_merge_helper(
@@ -530,6 +548,7 @@ def run_merge_job(
     merge_runner=None,
     merge_cmd_prefix: Sequence[str] | None = None,
     merge_timeout_s: float = 120.0,
+    author_family: str | None = None,
 ) -> dict:
     full_repo = f"{owner}/{repo}"
     context = {"dry_run": dry_run, "pr": pr, "repo": full_repo, "head_sha": head_sha}
@@ -649,6 +668,7 @@ def run_merge_job(
         target_repo=full_repo,
         head_sha=head_sha,
         broker_fetch_fn=broker_fetch_fn,
+        author_family=author_family,
     )
     if not rev_res["ok"]:
         return blocked(rev_res["reason"])

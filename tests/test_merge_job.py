@@ -198,6 +198,7 @@ def make_approval(family, call_id, **overrides):
         "model_family": family,
         "provider": family,
         "reviewer_family": family,
+        "author_family": "google",
         "call_id": call_id,
         "broker_call_id": call_id,
         "target_repo": FULL_REPO,
@@ -451,6 +452,38 @@ class TestMergeJob(unittest.TestCase):
         self.assertEqual(opener.merge_calls(), [])
         self.assertEqual(runner.calls, [])
 
+    def test_missing_broker_author_family_blocks_merge(self):
+        approvals = make_two_family_approvals()
+        records = [dict(approval) for approval in approvals]
+        del records[0]["author_family"]
+        review = verify_two_family_approves(
+            approvals, target_repo=FULL_REPO, head_sha=HEAD_SHA,
+            broker_fetch_fn=FakeBrokerFetcher(records),
+        )
+        self.assertEqual(review["reason"], "invalid_attestation")
+        result, _, _, runner = self.run_job(STANDARD_FILES, approvals=approvals, broker_records=records)
+        self.assertIs(result["merged"], False)
+        self.assertEqual(result["blocked_reason"], "invalid_attestation")
+        self.assertEqual(runner.calls, [])
+
+    def test_broker_author_family_and_full_repo_binding(self):
+        for changes in (
+            ({"author_family": "openai"}, {"author_family": "openai"}),
+            ({}, {"author_family": "anthropic"}),
+            ({"target_repo": "sov-qa"}, {}),
+        ):
+            with self.subTest(changes=changes):
+                records = make_two_family_approvals()
+                approvals = [{key: value for key, value in record.items() if key != "author_family"}
+                             for record in records]
+                for record, overrides in zip(records, changes):
+                    record.update(overrides)
+                review = verify_two_family_approves(
+                    approvals, target_repo=FULL_REPO, head_sha=HEAD_SHA,
+                    broker_fetch_fn=FakeBrokerFetcher(records),
+                )
+                self.assertEqual(review["reason"], "invalid_attestation")
+
     def test_evaluate_merge_policy_direct(self):
         allowed = evaluate_merge_policy(
             FULL_REPO,
@@ -460,10 +493,8 @@ class TestMergeJob(unittest.TestCase):
             make_policy(),
             now=NOW,
         )
-        self.assertNotEqual(allowed.get("blocked_reason"), "repo_not_allowed")
-        self.assertNotEqual(
-            allowed.get("blocked_reason"), "protected_path_requires_approval"
-        )
+        self.assertIs(allowed.get("allowed"), True)
+        self.assertEqual(allowed.get("reason"), "standard_pr_allowed")
         blocked = evaluate_merge_policy(
             FULL_REPO,
             PR_NUMBER,

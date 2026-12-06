@@ -46,6 +46,12 @@ _PROTECTED = frozenset({".github", ".sov-qa", "governance_pack", "review_pack"})
 _HOSTS = frozenset({"api.github.com"})
 _MAX_JSON = 4 * 1024 * 1024
 _DEFAULT_DEPLOY = "/usr/local/sbin/sovworks-test-deploy"
+_DEPLOY_BIN_RE = re.compile(r"\A/usr/local/sbin/sovworks-[a-z0-9-]+-deploy\Z")
+_DEFAULT_DEPLOY_TARGETS = {
+    "sov-agent": "/usr/local/sbin/sovworks-test-deploy",
+    "sov-canary": "/usr/local/sbin/sovworks-canary-deploy",
+}
+_SMOKE_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _DEFAULT_REPORT_DIR = "/var/lib/sovworks-test-deploy/reports"
 
 
@@ -466,6 +472,40 @@ def _deploy_bin(value: str) -> str:
     return value
 
 
+def _allowed_deploy_bin(value: str, *, allowed_bins=None) -> str:
+    value = _deploy_bin(value)
+    allowed = frozenset(_DEFAULT_DEPLOY_TARGETS.values() if allowed_bins is None else allowed_bins)
+    if _DEPLOY_BIN_RE.fullmatch(value) is None or value not in allowed or os.path.islink(value):
+        raise RunJobError("invalid_deploy_bin")
+    return value
+
+
+def _validate_smoke_url(value: Any) -> str:
+    if not isinstance(value, str):
+        raise RunJobError("invalid_deploy_manifest")
+    url = value.strip()
+    if (
+        not url
+        or "\\" in url
+        or any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in url)
+    ):
+        raise RunJobError("invalid_deploy_manifest")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+        if (
+            parsed.scheme in ("http", "https")
+            and parsed.hostname in _SMOKE_ALLOWED_HOSTS
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.fragment
+        ):
+            return url
+    except ValueError:
+        pass
+    raise RunJobError("invalid_deploy_manifest")
+
+
 def _read_report(filename: str, report_dir: str) -> tuple[dict, str]:
     fd = None
     try:
@@ -523,10 +563,15 @@ def trigger_test_deploy(
     bundle_bytes: bytes | None = None,
 ) -> dict:
     merged_sha = _sha(merged_sha)
-    deploy_bin = _deploy_bin(deploy_bin)
     timeout_s = _finite_nonnegative(timeout_s)
     if timeout_s == 0 or not isinstance(use_sudo, bool):
         raise RunJobError("invalid_deploy_options")
+    if use_sudo:
+        if repo not in _DEFAULT_DEPLOY_TARGETS:
+            raise RunJobError("invalid_deploy_bin")
+        deploy_bin = _allowed_deploy_bin(deploy_bin, allowed_bins=(_DEFAULT_DEPLOY_TARGETS[repo],))
+    else:
+        deploy_bin = _deploy_bin(deploy_bin)
     # Validate verifier compatibility before causing a deployment.
     fields = [
         (("report", "smoke_report"), {}, True),
@@ -708,6 +753,11 @@ def run_autonomous_pr_job(
         snap = fetch_pr_snapshot(**snapshot_args)
         if not isinstance(snap, dict):
             raise RunJobError("invalid_pr_snapshot")
+        if story_id is None:
+            from .author_job import parse_pr_story_id
+
+            raw_body = snap.get("body")
+            story_id = parse_pr_story_id(raw_body if isinstance(raw_body, str) else "")
         assert_allowed_files(snap.get("files"))
         head_sha = _sha(snap.get("head_sha"))
 
@@ -943,7 +993,12 @@ def _parse_merge_stdout(stdout: str) -> str:
 _REVOKE_WARNING = "WARNING: sovworks-merge exited 5 (token revoke failed); merge landed, continuing to deploy\n"
 
 
-def resolve_deploy_contract(repo_root: Path | None, repo: str, *, default_deploy_bin: str = _DEFAULT_DEPLOY) -> dict:
+def resolve_deploy_contract(
+    repo_root: Path | None, repo: str, *, default_deploy_bin: str = _DEFAULT_DEPLOY,
+    deploy_targets: dict[str, str] | None = None,
+) -> dict:
+    targets = dict(_DEFAULT_DEPLOY_TARGETS if deploy_targets is None else deploy_targets)
+    allowed_bins = frozenset(targets.values())
     library = dict(deploy=False, kind="library", deploy_bin=None, smoke_url=None, version_field=None)
     if repo_root is not None:
         try:
@@ -966,18 +1021,23 @@ def resolve_deploy_contract(repo_root: Path | None, repo: str, *, default_deploy
                 return library
             if kind != "service":
                 raise RunJobError("invalid_deploy_manifest")
-            bin_path = data.get("deploy_bin", default_deploy_bin)
-            if not isinstance(bin_path, str) or not bin_path.strip():
+            if repo not in targets:
                 raise RunJobError("invalid_deploy_manifest")
-            bin_path = _deploy_bin(bin_path.strip() if "deploy_bin" in data else bin_path)
-            smoke_url = None
-            if "smoke_url" in data:
-                smoke_url = data["smoke_url"]
-                if not isinstance(smoke_url, str):
-                    raise RunJobError("invalid_deploy_manifest")
-                smoke_url = smoke_url.strip()
-                if not smoke_url.startswith(("http://", "https://")) or len(smoke_url) <= 8:
-                    raise RunJobError("invalid_deploy_manifest")
+            target = data.get("deploy_target")
+            if "deploy_target" in data and (not isinstance(target, str) or target != repo):
+                raise RunJobError("invalid_deploy_manifest")
+            try:
+                bin_path = _allowed_deploy_bin(targets[repo], allowed_bins=allowed_bins)
+                if "deploy_bin" in data:
+                    raw_bin = data["deploy_bin"]
+                    if not isinstance(raw_bin, str):
+                        raise RunJobError("invalid_deploy_bin")
+                    explicit_bin = _allowed_deploy_bin(raw_bin.strip(), allowed_bins=allowed_bins)
+                    if explicit_bin != bin_path:
+                        raise RunJobError("invalid_deploy_bin")
+            except RunJobError:
+                raise RunJobError("invalid_deploy_manifest") from None
+            smoke_url = _validate_smoke_url(data["smoke_url"]) if "smoke_url" in data else None
             version_field = data.get("version_field", "sha")
             if not isinstance(version_field, str) or not version_field.strip():
                 raise RunJobError("invalid_deploy_manifest")
@@ -985,13 +1045,7 @@ def resolve_deploy_contract(repo_root: Path | None, repo: str, *, default_deploy
                         smoke_url=smoke_url, version_field=version_field.strip())
         script = root / ".sov" / "deploy.sh"
         if script.exists() or script.is_symlink():
-            if script.is_symlink() or not script.is_file():
-                raise RunJobError("invalid_deploy_manifest")
-            resolved_script = script.resolve()
-            if not resolved_script.is_relative_to(root):
-                raise RunJobError("invalid_deploy_manifest")
-            return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(str(resolved_script)),
-                        smoke_url=None, version_field="sha")
+            raise RunJobError("invalid_deploy_manifest")
     if repo == "sov-agent":
         return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(default_deploy_bin),
                     smoke_url=None, version_field="sha")
@@ -1004,9 +1058,12 @@ def _deploy_settings(repo_root, repo, deploy_bin, smoke_options, explicit_deploy
         if explicit_deploy is None or contract["deploy"]:
             deploy_bin = contract["deploy_bin"]
         if contract["smoke_url"] is not None:
+            # The bundled verifier checks the deploy report and has no URL parameters.
+            parameters = inspect.signature(verify_post_merge_smoke).parameters
             smoke_options = dict(smoke_options or {})
-            smoke_options.setdefault("smoke_url", contract["smoke_url"])
-            smoke_options.setdefault("version_field", contract["version_field"])
+            for name in ("smoke_url", "version_field"):
+                if name in parameters:
+                    smoke_options.setdefault(name, contract[name])
     deploy_after_merge = contract["deploy"] if explicit_deploy is None else explicit_deploy
     return deploy_after_merge, deploy_bin, smoke_options, contract["kind"] == "library"
 
@@ -1066,6 +1123,11 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
     snap = fetch_pr_snapshot(owner, repo, pr, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
     if not isinstance(snap, dict):
         raise RunJobError("invalid_pr_snapshot")
+    if story_id is None:
+        from .author_job import parse_pr_story_id
+
+        raw_body = snap.get("body")
+        story_id = parse_pr_story_id(raw_body if isinstance(raw_body, str) else "")
     validate_pr_file_paths(snap.get("files"))
     head_sha = _sha(snap.get("head_sha"))
     if expected_head_sha is not None and head_sha != expected_head_sha:
@@ -1192,12 +1254,29 @@ def main(argv=None) -> int:
     parser.add_argument("--timeout", type=float, default=900.0)
     parser.add_argument("--no-sudo", action="store_true")
     parser.add_argument("--no-deploy", action="store_true")
+    parser.add_argument("--repo-root", default=None)
+    parser.add_argument("--story-id", default=None)
+    parser.add_argument("--agile-url", default=None)
+    parser.add_argument("--agile-token-file", default=None)
     args = parser.parse_args(argv)
 
     try:
         # Reject protected targets before even reading an explicitly named key.
         assert_allowed_target(args.repo)
         github_token = _configured_secret("GITHUB_TOKEN", args.github_token_file)
+        agile_url = args.agile_url or os.environ.get("SOVWORKS_AGILE_URL")
+        agile_client = None
+        if agile_url:
+            from .author_job import AgileClient
+
+            agile_token = _configured_secret("SOVWORKS_AGILE_TOKEN", args.agile_token_file, required=False)
+            agile_client = AgileClient(agile_url=agile_url, agile_token=agile_token)
+        repo_root = Path(args.repo_root) if args.repo_root else None
+        effective_deploy = False if args.no_deploy else (None if repo_root is not None else True)
+        delivery_options = dict(
+            repo_root=repo_root, story_id=args.story_id, agile_client=agile_client,
+            deploy_after_merge=effective_deploy,
+        )
         private_key = None
         key_file = None
         if github_token is None:
@@ -1261,15 +1340,15 @@ def main(argv=None) -> int:
                     return 0
                 _first = _candidates[0]
                 _selected_pr = _first.get("pr") or _first.get("number")
-                result = run_merge_handoff_for_pr(args.owner, args.repo, int(_selected_pr), github_token=github_token, expected_head_sha=_first.get("head_sha"), required_label=args.required_label, api_base=args.api_base, dry_run=args.dry_run, deploy_after_merge=not args.no_deploy, deploy_bin=args.deploy_bin, use_sudo=not args.no_sudo, timeout_s=args.timeout, report_dir=args.report_dir)
+                result = run_merge_handoff_for_pr(args.owner, args.repo, int(_selected_pr), github_token=github_token, expected_head_sha=_first.get("head_sha"), required_label=args.required_label, api_base=args.api_base, dry_run=args.dry_run, deploy_bin=args.deploy_bin, use_sudo=not args.no_sudo, timeout_s=args.timeout, report_dir=args.report_dir, **delivery_options)
                 print(json.dumps(_scrub(result), sort_keys=True, allow_nan=False, default=str))
                 return 0 if result.get("ok") is True else 1
             if args.merge_only:
-                result = run_merge_handoff_for_pr(args.owner, args.repo, args.pr, github_token=github_token, required_label=args.required_label, api_base=args.api_base, dry_run=args.dry_run, deploy_after_merge=not args.no_deploy, deploy_bin=args.deploy_bin, use_sudo=not args.no_sudo, timeout_s=args.timeout, report_dir=args.report_dir)
+                result = run_merge_handoff_for_pr(args.owner, args.repo, args.pr, github_token=github_token, required_label=args.required_label, api_base=args.api_base, dry_run=args.dry_run, deploy_bin=args.deploy_bin, use_sudo=not args.no_sudo, timeout_s=args.timeout, report_dir=args.report_dir, **delivery_options)
                 print(json.dumps(_scrub(result), sort_keys=True, allow_nan=False, default=str))
                 return 0 if result.get("ok") is True else 1
             agent_token = _configured_secret("SOV_AGENT_TOKEN", args.sov_agent_token_file, required=True)
-            result = run_autonomous_pr_job(args.owner, args.repo, args.pr, sov_agent_token=agent_token, github_token=github_token, app_id=args.app_id, installation_id=args.installation_id, private_key_pem=private_key, private_key_file=key_file, dry_run=args.dry_run, deploy_after_merge=not args.no_deploy, deploy_bin=args.deploy_bin, report_dir=args.report_dir, timeout_s=args.timeout, use_sudo=not args.no_sudo)
+            result = run_autonomous_pr_job(args.owner, args.repo, args.pr, sov_agent_token=agent_token, github_token=github_token, app_id=args.app_id, installation_id=args.installation_id, private_key_pem=private_key, private_key_file=key_file, dry_run=args.dry_run, deploy_bin=args.deploy_bin, report_dir=args.report_dir, timeout_s=args.timeout, use_sudo=not args.no_sudo, **delivery_options)
             print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0 if result.get("ok") is True else 1
     except RunJobError as exc:
