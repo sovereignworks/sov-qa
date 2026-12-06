@@ -149,7 +149,8 @@ def _verify_review(
             record_id = record["id"]
             if not isinstance(record_id, str) or record_id.lower() != call_id.lower():
                 raise invalid()
-        if record.get("head_sha") is not None and record["head_sha"] != head_sha:
+        record_head = record.get("head_sha")
+        if not isinstance(record_head, str) or record_head != head_sha:
             raise ReviewJobError("head_sha_mismatch", step="review_attestation")
 
     quoted = urllib.parse.quote(call_id, safe="")

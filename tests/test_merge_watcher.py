@@ -609,5 +609,181 @@ class MergeWatcherTests(unittest.TestCase):
             self.assertNotIn("broker-token", out2.getvalue())
 
 
+class MergeWatcherHttpTests(unittest.TestCase):
+    def _make_server(self, mode):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        requests = []
+        families = {CALL_META: "meta", CALL_GOOGLE: "google"}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                prefix = "/v1/calls/"
+                call_id = self.path[len(prefix):]
+                if not self.path.startswith(prefix) or call_id not in families:
+                    self.send_error(404)
+                    return
+                if mode == "500":
+                    self.send_error(500)
+                    return
+
+                payload = [] if mode == "list" else {
+                    "ok": True,
+                    "state": "done",
+                    "review_tier": "top",
+                    "target_repo": FULL_REPO,
+                    "head_sha": HEAD_SHA,
+                    "verdict": "APPROVE",
+                    "family": families[call_id],
+                    "call_id": call_id,
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", requests
+
+    def _write_policy(self, directory):
+        import json
+        from pathlib import Path
+
+        policy_path = Path(directory) / "policy.json"
+        policy_path.write_text(json.dumps({
+            "allowed_repos": [FULL_REPO],
+            "protected_paths": [".github/", ".sov-qa/", "packs/"],
+            "standing_rules": [],
+            "required_checks": ["ci"],
+        }), encoding="utf-8")
+        return policy_path
+
+    def _run_cli(self, policy_path, state_path, broker_url, opener, runner):
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        from sov_qa import merge_watcher as watcher_module
+
+        token_path = state_path.parent / "agent-token"
+        token_path.write_text("test-agent-token\n", encoding="utf-8")
+        hold_path = state_path.parent / "NO_HOLD"
+
+        orig_reconcile = watcher_module.reconcile_merge_queue
+        results = []
+
+        def reconcile(*args, **kwargs):
+            kwargs.update(opener=opener, merge_runner=runner, now=NOW)
+            result = orig_reconcile(*args, **kwargs)
+            results.append(result)
+            return result
+
+        def scoped_read_token(cmd=None):
+            self.assertIsNone(cmd)
+            return contextlib.nullcontext("test-github-token")
+
+        with patch.object(watcher_module, "reconcile_merge_queue", side_effect=reconcile), \
+                patch.object(watcher_module, "scoped_read_token", side_effect=scoped_read_token):
+            with contextlib.redirect_stdout(io.StringIO()):
+                watcher_module.main([
+                    "--owner", OWNER,
+                    "--repo", REPO,
+                    "--state-path", str(state_path),
+                    "--policy", str(policy_path),
+                    "--sov-agent-token-file", str(token_path),
+                    "--hold-path", str(hold_path),
+                    "--broker-url", broker_url,
+                ])
+        self.assertEqual(len(results), 1)
+        return results[0]
+
+    def test_cli_default_http_broker_fetch_merges_and_fails_closed_on_500(self):
+        import tempfile
+        from pathlib import Path
+
+        for mode, expected_merges in (("ok", 1), ("500", 0), ("list", 0)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                broker_url, requests = self._make_server(mode)
+                policy_path = self._write_policy(directory)
+                state_path = Path(directory) / "state.json"
+                opener = build_opener()
+                runner = FakeMergeRunner()
+
+                self._run_cli(policy_path, state_path, broker_url, opener, runner)
+
+                self.assertEqual(len(runner.calls), expected_merges)
+                expected_paths = {f"/v1/calls/{CALL_META}", f"/v1/calls/{CALL_GOOGLE}"}
+                if expected_merges:
+                    self.assertEqual(set(requests), expected_paths)
+                else:
+                    self.assertTrue(requests)
+                    self.assertLessEqual(set(requests), expected_paths)
+
+    def test_etag_not_cached_while_open_pr_uneligible_then_merges_when_ready(self):
+        import tempfile
+        from pathlib import Path
+
+        class RecordingOpener:
+            def __init__(self, opener):
+                self.opener = opener
+                self.pull_headers = []
+
+            def open(self, request, *args, **kwargs):
+                from urllib.parse import urlsplit
+
+                path = urlsplit(request.full_url).path
+                if path == f"/repos/{OWNER}/{REPO}/pulls":
+                    headers = {name.lower(): value for name, value in request.header_items()}
+                    self.pull_headers.append(headers.get("if-none-match"))
+                return self.opener.open(request, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            broker_url, _ = self._make_server("ok")
+            policy_path = self._write_policy(directory)
+            state_path = Path(directory) / "state.json"
+            runner = FakeMergeRunner()
+            open_etag = '"open-v1"'
+            empty_etag = '"empty-v2"'
+
+            pending_base = build_opener()
+            pending_base.check_runs[HEAD_SHA] = []
+            pending_base.etag = open_etag
+            pending = RecordingOpener(pending_base)
+            self._run_cli(policy_path, state_path, broker_url, pending, runner)
+            self.assertEqual(pending.pull_headers, [None])
+            self.assertEqual(len(runner.calls), 0)
+
+            ready_base = build_opener()
+            ready_base.etag = open_etag
+            ready = RecordingOpener(ready_base)
+            self._run_cli(policy_path, state_path, broker_url, ready, runner)
+            self.assertEqual(ready.pull_headers, [None])
+            self.assertEqual(len(runner.calls), 1)
+
+            empty_base = FakeGitHubOpener(prs=[], details={}, files={}, check_runs={}, etag=empty_etag)
+            empty = RecordingOpener(empty_base)
+            self._run_cli(policy_path, state_path, broker_url, empty, runner)
+
+            unchanged_base = FakeGitHubOpener(prs=[], details={}, files={}, check_runs={}, etag=empty_etag)
+            unchanged = RecordingOpener(unchanged_base)
+            result = self._run_cli(policy_path, state_path, broker_url, unchanged, runner)
+            self.assertEqual(unchanged.pull_headers, [empty_etag])
+            self.assertEqual(result["not_modified"], 1)
+            self.assertEqual(len(runner.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
