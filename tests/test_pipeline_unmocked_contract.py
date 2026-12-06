@@ -231,7 +231,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if "/pulls/" in path and path.rstrip("/").endswith("/files"):
             self._send_json([
-                {"filename": name, "path": name, "status": "modified"}
+                {"filename": name, "path": name, "status": "modified", "patch": "+change\n"}
                 for name in self.server.scenario_files
             ])
             return

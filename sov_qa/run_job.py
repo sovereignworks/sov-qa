@@ -31,12 +31,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .read_token import pinned_pack_dirs
 from .auto_merge_orchestrator import (
     build_github_opener,
     fetch_ci_evidence,
     validate_sha40,
     verify_post_merge_smoke,
 )
+from .governance_runner import GovernanceError, classify_tier
 from .pr_autopilot import fetch_pr_snapshot, run_pr_autopilot
 
 
@@ -121,14 +123,50 @@ def validate_pr_file_paths(files: list[str]) -> None:
             raise RunJobError("forbidden_protected_path")
 
 
+def _two_family_tier_rules():
+    try:
+        pack_dirs = pinned_pack_dirs()
+    except Exception:
+        raise GovernanceError("invalid_tier_rules") from None
+
+    try:
+        if isinstance(pack_dirs, dict):
+            gov_dir = pack_dirs.get("governance_pack_dir")
+        elif isinstance(pack_dirs, (tuple, list)):
+            gov_dir = pack_dirs[1]
+        else:
+            gov_dir = getattr(pack_dirs, "governance_pack_dir", None)
+        if gov_dir is None:
+            raise GovernanceError("invalid_tier_rules")
+        with (Path(gov_dir) / "tier_rules.json").open(encoding="utf-8") as stream:
+            rules = json.load(stream)
+    except Exception:
+        raise GovernanceError("invalid_tier_rules") from None
+    if not isinstance(rules, dict) or not isinstance(rules.get("tier1_auto"), dict):
+        raise GovernanceError("invalid_tier_rules")
+    return rules
+
+
 def is_two_family_pr(repo: str, files: list[str] | None = None) -> bool:
     if isinstance(repo, str) and repo.strip().lower() in TWO_FAMILY_REPOS:
         return True
-    return any(
+    if files is not None and (
+        not isinstance(files, list) or any(not isinstance(name, str) for name in files)
+    ):
+        return True
+    if any(
         part.strip().casefold() in _PROTECTED
-        for name in files or () if isinstance(name, str)
+        for name in files or ()
         for part in name.replace("\\", "/").split("/")
-    )
+    ):
+        return True
+    if files:
+        try:
+            tier, _ = classify_tier(files, _two_family_tier_rules())
+        except GovernanceError:
+            return True
+        return tier != "tier1_auto"
+    return False
 
 
 def _sha(value: Any) -> str:
@@ -467,6 +505,11 @@ def _deploy_bin(value: str) -> str:
         or not os.path.isabs(value)
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
         or ".." in Path(value).parts
+        or os.path.islink(value)
+        or (
+            value.startswith("/usr/local/sbin/")
+            and any(parent.is_symlink() for parent in Path(value).parents)
+        )
     ):
         raise RunJobError("invalid_deploy_bin")
     return value
@@ -475,7 +518,7 @@ def _deploy_bin(value: str) -> str:
 def _allowed_deploy_bin(value: str, *, allowed_bins=None) -> str:
     value = _deploy_bin(value)
     allowed = frozenset(_DEFAULT_DEPLOY_TARGETS.values() if allowed_bins is None else allowed_bins)
-    if _DEPLOY_BIN_RE.fullmatch(value) is None or value not in allowed or os.path.islink(value):
+    if _DEPLOY_BIN_RE.fullmatch(value) is None or value not in allowed:
         raise RunJobError("invalid_deploy_bin")
     return value
 
@@ -711,7 +754,7 @@ def run_autonomous_pr_job(
     if not isinstance(dry_run, bool) or (deploy_after_merge is not None and not isinstance(deploy_after_merge, bool)):
         raise RunJobError("invalid_job_options")
     deploy_after_merge, deploy_bin, smoke_options, is_library = _deploy_settings(
-        repo_root, repo, deploy_bin, smoke_options, deploy_after_merge,
+        repo_root, repo, deploy_bin, smoke_options, deploy_after_merge, use_sudo=use_sudo,
     )
 
     gh = github_token or ""
@@ -875,7 +918,10 @@ def run_autonomous_pr_job(
             "action": outcome.get("action"),
             "dry_run": dry_run,
             "merge_attempted": merge_attempted,
-            "ok": outcome.get("ok") is True or (
+            "ok": (
+                outcome.get("ok") is True
+                and outcome.get("action") != "tier2_approved_manual_merge"
+            ) or (
                 outcome.get("done") is True and outcome.get("action") == "merged"
             ),
             "done": False,
@@ -995,7 +1041,7 @@ _REVOKE_WARNING = "WARNING: sovworks-merge exited 5 (token revoke failed); merge
 
 def resolve_deploy_contract(
     repo_root: Path | None, repo: str, *, default_deploy_bin: str = _DEFAULT_DEPLOY,
-    deploy_targets: dict[str, str] | None = None,
+    deploy_targets: dict[str, str] | None = None, allow_non_sudo_default: bool = False,
 ) -> dict:
     targets = dict(_DEFAULT_DEPLOY_TARGETS if deploy_targets is None else deploy_targets)
     allowed_bins = frozenset(targets.values())
@@ -1049,14 +1095,22 @@ def resolve_deploy_contract(
         if script.exists() or script.is_symlink():
             raise RunJobError("invalid_deploy_manifest")
     if repo in targets:
-        deploy_bin = default_deploy_bin if repo == "sov-agent" else targets[repo]
-        return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(deploy_bin),
+        bin_path = default_deploy_bin if repo == "sov-agent" else targets[repo]
+        if allow_non_sudo_default:
+            bin_path = _deploy_bin(bin_path)
+        else:
+            bin_path = _allowed_deploy_bin(bin_path, allowed_bins=allowed_bins)
+        return dict(deploy=True, kind="service", deploy_bin=bin_path,
                     smoke_url=None, version_field="sha")
     return library
 
 
-def _deploy_settings(repo_root, repo, deploy_bin, smoke_options, explicit_deploy):
-    contract = resolve_deploy_contract(repo_root, repo, default_deploy_bin=deploy_bin)
+def _deploy_settings(repo_root, repo, deploy_bin, smoke_options, explicit_deploy, *, use_sudo: bool = True):
+    if not isinstance(use_sudo, bool):
+        raise RunJobError("invalid_deploy_options")
+    contract = resolve_deploy_contract(
+        repo_root, repo, default_deploy_bin=deploy_bin, allow_non_sudo_default=not use_sudo,
+    )
     if explicit_deploy is None or (explicit_deploy and repo_root is not None):
         if explicit_deploy is None or contract["deploy"]:
             deploy_bin = contract["deploy_bin"]
@@ -1121,7 +1175,7 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
     if not isinstance(dry_run, bool) or (deploy_after_merge is not None and not isinstance(deploy_after_merge, bool)):
         raise RunJobError("invalid_merge_options")
     deploy_after_merge, deploy_bin, smoke_options, is_library = _deploy_settings(
-        repo_root, repo, deploy_bin, smoke_options, deploy_after_merge,
+        repo_root, repo, deploy_bin, smoke_options, deploy_after_merge, use_sudo=use_sudo,
     )
     snap = fetch_pr_snapshot(owner, repo, pr, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
     if not isinstance(snap, dict):
