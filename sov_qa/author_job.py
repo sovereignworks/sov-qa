@@ -1263,11 +1263,7 @@ def sync_merged_story(story_id, merge_sha=None, *, agile_client=None, deploy_rep
     if agile_client is None:
         raise AuthorJobError("agile_client_missing", step="sync_merged")
     agile_client.set_story_status(story_id, "review", by="sovworks-author", reason=reason)
-    try:
-        delivery = agile_client.record_delivery(story_id, merge_sha, deploy_report_id=deploy_report_id)
-    except TypeError:
-        delivery = agile_client.record_delivery(story_id, merge_sha)
-    return {"ok": True, "action": "synced_merged_story", "story_id": story_id, "merge_sha": merge_sha, "deploy_report_id": deploy_report_id, "delivery": delivery}
+    return {"ok": True, "action": "synced_merged_story", "story_id": story_id, "merge_sha": merge_sha, "deploy_report_id": None, "delivered": False, "delivery": None}
 
 def _merge_main_if_behind(ws, *, base_ref="origin/main", runner=None, timeout_s=120.0):
     git = ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(ws)]

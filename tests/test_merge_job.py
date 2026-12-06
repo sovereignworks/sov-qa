@@ -799,8 +799,8 @@ class TestMergeJob(unittest.TestCase):
             runner_returncode=5,
             runner_stdout=MERGE_SHA + "\n",
         )
-        self.assertIs(result.get("merged"), False)
-        self.assertEqual(result.get("blocked_reason"), "merge_revoke_failed")
+        self.assertIs(result.get("merged"), True)
+        self.assertIs(result.get("revoke_failed"), True)
         self.assertEqual(result.get("merge_sha"), MERGE_SHA)
         self.assertEqual(opener.merge_calls(), [])
         self.assertEqual(len(runner.calls), 1)

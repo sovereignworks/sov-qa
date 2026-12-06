@@ -229,9 +229,9 @@ class ContractCase(unittest.TestCase):
         self.assertEqual(result['merge_sha'], SHA)
         self.assertEqual(self.requests('PUT', BACKLOG + STORY + '/status')[0][2],
                          {'status': 'review', 'by': 'sovworks-author', 'reason': 'merged'})
-        delivery = self.requests('POST', BACKLOG + STORY + '/delivery')[0]
-        self.assertEqual(delivery[2], {'sha': SHA, 'deploy_report_id': 'deploy-7'})
-        self.assertRegex(delivery[3]['Idempotency-Key'], '^[a-f0-9]{64}$')
+        self.assertIs(result['delivered'], False)
+        self.assertIsNone(result['delivery'])
+        self.assertEqual(self.requests('POST', BACKLOG + STORY + '/delivery'), [])
         self.assertFalse(any(r[1].endswith('/acceptance') for r in self.server.requests))
 
     def init_git(self):

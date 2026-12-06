@@ -10,6 +10,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -655,25 +656,18 @@ def run_merge_job(
 
         if returncode == 3:
             return blocked("merge_helper_refused")
-        if returncode == 5:
-            return {
-                "merged": False,
-                **context,
-                "blocked_reason": "merge_revoke_failed",
-                "merge_sha": merge_sha,
-                "ci": ci_res,
-                "reviews": rev_res,
-                "policy": pol_res,
-            }
-        if returncode != 0:
+        if returncode not in (0, 5):
             return blocked("merge_helper_failed")
         if merge_sha is None:
             return blocked("invalid_merge_sha")
+        if returncode == 5:
+            sys.stderr.write("WARNING: sovworks-merge exited 5 (token revoke failed); merge landed, continuing\n")
 
     return {
         "merged": not dry_run,
         **context,
         "merge_sha": merge_sha,
+        "revoke_failed": not dry_run and returncode == 5,
         "merge_command": cmd,
         "families": rev_res["families"],
         "matched_rule": pol_res["matched_rule"],

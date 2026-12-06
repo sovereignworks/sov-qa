@@ -1,0 +1,176 @@
+import io
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from sov_qa import author_job, pr_picker, run_job
+
+
+HEAD_SHA = "a" * 40
+MERGE_SHA = "b" * 40
+STORY = "3f8a42a3"
+REPORT_ID = "deploy-7"
+
+
+class TailBlockerTests(unittest.TestCase):
+    def run_handoff(
+        self, returncode, *, smoke_ok, repo="sov-agent", repo_root=None,
+        deploy_after_merge=None, expect_deploy=True, merge_sha=MERGE_SHA, delivery_error=None,
+    ):
+        agile = Mock()
+        agile.record_delivery.return_value = {"ok": True}
+        agile.record_delivery.side_effect = delivery_error
+        merge_runner = Mock(return_value=subprocess.CompletedProcess(
+            args=[], returncode=returncode, stdout=merge_sha + "\n", stderr="",
+        ))
+        smoke_calls = [{"ok": smoke_ok}]
+
+        def deploy(sha, **kwargs):
+            self.assertEqual(sha, MERGE_SHA)
+            self.assertEqual(kwargs["repo"], repo)
+            agile.record_delivery.assert_not_called()
+            return dict(ok=smoke_ok, done=smoke_ok, report_id=REPORT_ID, smoke_calls=smoke_calls)
+
+        stderr = io.StringIO()
+        with (
+            patch.object(run_job, "fetch_pr_snapshot", return_value={"head_sha": HEAD_SHA, "files": [], "labels": []}),
+            patch.object(run_job, "validate_pr_file_paths"),
+            patch.object(run_job, "is_two_family_pr", return_value=False),
+            patch.object(pr_picker, "has_current_review_check", return_value=True),
+            patch.object(run_job, "fetch_ci_evidence", return_value={
+                "conclusion": "success", "run_head_sha": HEAD_SHA,
+                "run_url": "https://github.com/sovereignworks/sov-agent/actions/runs/1",
+            }),
+            patch.object(run_job, "trigger_test_deploy", side_effect=deploy) as deploy_mock,
+            redirect_stderr(stderr),
+        ):
+            audit = run_job.run_merge_handoff_for_pr(
+                "sovereignworks", repo, 1, github_token="ghp_" + "x" * 36,
+                dry_run=False, merge_runner=merge_runner, story_id=STORY, agile_client=agile,
+                repo_root=repo_root, deploy_after_merge=deploy_after_merge,
+            )
+        merge_runner.assert_called_once()
+        if expect_deploy:
+            deploy_mock.assert_called_once()
+            self.assertEqual(audit["smoke_calls"], smoke_calls)
+        else:
+            deploy_mock.assert_not_called()
+        return audit, agile, stderr.getvalue()
+
+    def test_exit5_revoke_failure_still_deploys_and_records_delivery(self):
+        audit, agile, stderr = self.run_handoff(5, smoke_ok=True)
+        self.assertIs(audit["revoke_failed"], True)
+        self.assertIs(audit["ok"], True)
+        self.assertIs(audit["done"], True)
+        self.assertIs(audit["delivered"], True)
+        self.assertEqual(audit["deploy_report_id"], REPORT_ID)
+        self.assertEqual(stderr, "WARNING: sovworks-merge exited 5 (token revoke failed); merge landed, continuing to deploy\n")
+        agile.record_delivery.assert_called_once_with(STORY, MERGE_SHA, deploy_report_id=REPORT_ID)
+
+    def test_failed_smoke_never_records_delivery(self):
+        audit, agile, stderr = self.run_handoff(0, smoke_ok=False)
+        self.assertIs(audit["revoke_failed"], False)
+        self.assertIs(audit["ok"], False)
+        self.assertIs(audit["delivered"], False)
+        self.assertIsNone(audit["delivery"])
+        self.assertIsNone(audit["deploy_report_id"])
+        self.assertEqual(stderr, "")
+        agile.record_delivery.assert_not_called()
+
+    def test_resolve_deploy_contract_manifest_script_and_library(self):
+        resolve = run_job.resolve_deploy_contract
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / ".sovworks" / "deploy.toml"
+            manifest.parent.mkdir()
+            manifest.write_text(
+                'kind = "service"\ndeploy_bin = "/usr/local/sbin/canary-deploy"\n'
+                'smoke_url = "https://canary.example/version"\nversion_field = "commit"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(resolve(root, "sov-canary"), dict(
+                deploy=True, kind="service", deploy_bin="/usr/local/sbin/canary-deploy",
+                smoke_url="https://canary.example/version", version_field="commit",
+            ))
+            script = root / ".sov" / "deploy.sh"
+            script.parent.mkdir()
+            script.write_text("#!/bin/sh\n", encoding="utf-8")
+            script.chmod(0o755)
+            manifest.write_text('kind = "library"\n', encoding="utf-8")
+            library = dict(deploy=False, kind="library", deploy_bin=None, smoke_url=None, version_field=None)
+            self.assertEqual(resolve(root, "sov-canary"), library)
+            manifest.unlink()
+            self.assertEqual(resolve(root, "sov-canary"), dict(
+                deploy=True, kind="service", deploy_bin=str(script.resolve()),
+                smoke_url=None, version_field="sha",
+            ))
+            script.unlink()
+            fallback = "/usr/local/sbin/agent-deploy"
+            self.assertEqual(resolve(root, "sov-agent", default_deploy_bin=fallback), dict(
+                deploy=True, kind="service", deploy_bin=fallback, smoke_url=None, version_field="sha",
+            ))
+            self.assertEqual(resolve(root, "unknown-repo"), library)
+
+    def test_author_sync_merged_story_never_calls_record_delivery(self):
+        agile = Mock()
+        result = author_job.sync_merged_story(STORY, MERGE_SHA, agile_client=agile, deploy_report_id=REPORT_ID)
+        agile.set_story_status.assert_called_once_with(STORY, "review", by="sovworks-author", reason="merged")
+        agile.record_delivery.assert_not_called()
+        self.assertIs(result["delivered"], False)
+        self.assertIsNone(result["delivery"])
+        self.assertIsNone(result["deploy_report_id"])
+
+    def test_service_repo_deploy_disabled_never_records_library_delivery(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        audit, agile, _ = self.run_handoff(0, smoke_ok=True, deploy_after_merge=False, expect_deploy=False)
+        self.assertIs(audit["ok"], True)
+        self.assertIs(audit["delivered"], False)
+        agile.record_delivery.assert_not_called()
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / ".sovworks" / "deploy.toml"
+            manifest.parent.mkdir()
+            manifest.write_text('kind = "library"\n', encoding="utf-8")
+            audit, agile, _ = self.run_handoff(0, smoke_ok=True, repo_root=root, expect_deploy=False)
+        self.assertIs(audit["delivered"], True)
+        self.assertEqual(audit["deploy_report_id"], "library-ci-green")
+        agile.record_delivery.assert_called_once_with(STORY, MERGE_SHA, deploy_report_id="library-ci-green")
+
+    def test_invalid_deploy_manifests_fail_closed(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as directory:
+            parent = Path(directory)
+            root = parent / "repo"
+            manifest = root / ".sovworks" / "deploy.toml"
+            manifest.parent.mkdir(parents=True)
+            for contents in ("", 'kind = "service"\ndeploy_bin = ""\n', 'kind = "service"\nsmoke_url = 123\n'):
+                with self.subTest(contents=contents):
+                    manifest.write_text(contents, encoding="utf-8")
+                    with self.assertRaisesRegex(run_job.RunJobError, "invalid_deploy_manifest"):
+                        run_job.resolve_deploy_contract(root, "sov-agent")
+            manifest.unlink()
+            outside = parent / "deploy.toml"
+            outside.write_text('kind = "library"\n', encoding="utf-8")
+            manifest.symlink_to(outside)
+            with self.assertRaisesRegex(run_job.RunJobError, "invalid_deploy_manifest"):
+                run_job.resolve_deploy_contract(root, "sov-agent")
+
+        with self.assertRaises(run_job.RunJobError):
+            self.run_handoff(5, smoke_ok=True, merge_sha="", expect_deploy=False)
+
+    def test_delivery_api_error_preserves_verified_deploy_result(self):
+        audit, agile, _ = self.run_handoff(0, smoke_ok=True, delivery_error=RuntimeError("agile down"))
+        self.assertIs(audit["ok"], True)
+        self.assertEqual(audit["merged_sha"], MERGE_SHA)
+        self.assertIs(audit["deploy_result"]["done"], True)
+        self.assertIs(audit["delivered"], False)
+        self.assertEqual(audit["delivery_error"], "delivery_record_failed")
+        agile.record_delivery.assert_called_once_with(STORY, MERGE_SHA, deploy_report_id=REPORT_ID)
