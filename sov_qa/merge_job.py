@@ -14,7 +14,8 @@ import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.error import HTTPError
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from sov_qa.auto_merge_orchestrator import (
@@ -275,6 +276,7 @@ def verify_two_family_approves(
     target_repo: str,
     head_sha: str,
     broker_fetch_fn,
+    attested_by_review_app: bool = False,
 ) -> dict:
     families: set[str] = set()
     valid_call_ids: list[str] = []
@@ -314,23 +316,53 @@ def verify_two_family_approves(
         if not isinstance(attestation, dict):
             return result("invalid_attestation")
         family = attestation.get("family")
-        attested_head_sha = attestation.get("head_sha")
-        attested_call_id = attestation.get("call_id")
         if (
             attestation.get("ok") is not True
             or attestation.get("state") != "done"
             or attestation.get("review_tier") != "top"
-            or attestation.get("target_repo") != target_repo
+            or attestation.get("suspected_secret") is True
             or not isinstance(family, str)
             or not family.strip()
-            or attested_head_sha is None
-            or attested_head_sha != head_sha
-            or attestation.get("verdict") != "APPROVE"
-            or not isinstance(attested_call_id, str)
-            or attested_call_id.lower() != call_id.lower()
         ):
             return result("invalid_attestation")
-        families.add(family.strip().lower())
+
+        norm_family = family.strip().lower()
+        reviewer_family = entry.get("family")
+        author_family = entry.get("author_family")
+        if (
+            norm_family == "unavailable"
+            or (
+                isinstance(reviewer_family, str)
+                and reviewer_family.strip()
+                and norm_family != reviewer_family.strip().lower()
+            )
+            or (
+                isinstance(author_family, str)
+                and author_family.strip()
+                and norm_family == author_family.strip().lower()
+            )
+        ):
+            return result("invalid_attestation")
+
+        attested_ids = [attestation[key] for key in ("id", "call_id") if key in attestation]
+        if not attested_ids or any(
+            not isinstance(attested_id, str) or attested_id.lower() != call_id.lower()
+            for attested_id in attested_ids
+        ):
+            return result("invalid_attestation")
+
+        for field, expected in (
+            ("target_repo", target_repo),
+            ("head_sha", head_sha),
+            ("verdict", "APPROVE"),
+        ):
+            if field in attestation:
+                if attestation[field] != expected:
+                    return result("invalid_attestation")
+            elif not attested_by_review_app:
+                return result("invalid_attestation")
+
+        families.add(norm_family)
         valid_call_ids.append(call_id)
 
     if len(families) < 2:
@@ -494,6 +526,7 @@ def run_merge_job(
     merge_runner=None,
     merge_cmd_prefix: Sequence[str] | None = None,
     merge_timeout_s: float = 120.0,
+    attested_by_review_app: bool = False,
 ) -> dict:
     full_repo = f"{owner}/{repo}"
     context = {"dry_run": dry_run, "pr": pr, "repo": full_repo, "head_sha": head_sha}
@@ -609,7 +642,11 @@ def run_merge_job(
     if not ci_res["ok"]:
         return blocked(ci_res["reason"])
     rev_res = verify_two_family_approves(
-        approvals, target_repo=full_repo, head_sha=head_sha, broker_fetch_fn=broker_fetch_fn
+        approvals,
+        target_repo=full_repo,
+        head_sha=head_sha,
+        broker_fetch_fn=broker_fetch_fn,
+        attested_by_review_app=attested_by_review_app,
     )
     if not rev_res["ok"]:
         return blocked(rev_res["reason"])
@@ -682,27 +719,82 @@ class _NoBrokerRedirects(HTTPRedirectHandler):
         raise MergeJobError("broker redirect rejected")
 
 
+def _merge_call_row_answer(attestation: dict, row: dict, call_id: str) -> dict:
+    """Fill missing review fields from a completed broker call's answer."""
+    if (
+        not isinstance(row, dict)
+        or row.get("state") != "done"
+        or row.get("suspected_secret") is True
+    ):
+        raise MergeJobError("invalid_attestation")
+    if "id" in row and (
+        not isinstance(row["id"], str) or row["id"].lower() != call_id.lower()
+    ):
+        raise MergeJobError("invalid_attestation")
+
+    merged = dict(attestation)
+    answer = row.get("answer")
+    if isinstance(answer, str):
+        try:
+            parsed = json.loads(answer)
+        except json.JSONDecodeError:
+            return merged
+        if isinstance(parsed, dict):
+            for key in ("verdict", "head_sha"):
+                if key in parsed and key not in merged:
+                    merged[key] = parsed[key]
+    return merged
+
+
 def _broker_fetcher(base_url: str, caller_token: str):
-    """Use the configured v1 base and its GET /calls/{call_id} route."""
+    """Fetch a broker review attestation and any accessible review answer."""
     _https_host(base_url)
     opener = build_opener(_NoBrokerRedirects())
 
-    def fetch(call_id: str) -> dict:
-        request = Request(
-            f"{base_url.rstrip('/')}/calls/{call_id}",
-            headers={
-                "Accept": "application/json",
-                "Authorization": f"Bearer {caller_token}",
-            },
-            method="GET",
-        )
+    def get_record(request: Request) -> dict:
         with opener.open(request, timeout=30) as response:
             if response.status != 200:
                 raise MergeJobError("broker GET failed")
             body = response.read(1_048_577)
         if len(body) > 1_048_576:
             raise MergeJobError("broker response too large")
-        return json.loads(body)
+        record = json.loads(body)
+        if not isinstance(record, dict):
+            raise MergeJobError("invalid_attestation")
+        return record
+
+    def fetch(call_id: str) -> dict:
+        if not isinstance(call_id, str) or _CALL_ID.fullmatch(call_id) is None:
+            raise MergeJobError("invalid_call_id")
+        base = base_url.rstrip("/")
+        if not base.endswith("/v1"):
+            base += "/v1"
+        quoted = quote(call_id, safe="")
+        request = Request(
+            f"{base}/calls/{quoted}/attestation",
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {caller_token}",
+            },
+            method="GET",
+        )
+        record = get_record(request)
+        if "verdict" in record and "head_sha" in record:
+            return record
+
+        row_request = Request(
+            f"{base}/calls/{quoted}",
+            headers=dict(request.header_items()),
+            method="GET",
+        )
+        try:
+            row = get_record(row_request)
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            exc.close()
+            return record
+        return _merge_call_row_answer(record, row, call_id)
 
     return fetch
 
