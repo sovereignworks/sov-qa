@@ -627,11 +627,71 @@ class GovernanceSecurityTests(unittest.TestCase):
                         "invalid_governance_pack",
                     )
 
+    def test_pack_validation_enforces_tier3_floor_and_default_tier_floor(self):
+        for field, required in (
+            ("patterns", ".github/actions/**"),
+            ("patterns", ".github/workflows/**"),
+            ("patterns", None),
+            ("basenames", "CODEOWNERS"),
+            ("contains", "ruleset"),
+            ("contains", "branch-protection"),
+            ("contains", "branch_protection"),
+            ("default_tier", "tier1_auto"),
+            ("default_tier", "unknown_tier"),
+        ):
+            with self.subTest(field=field, value=required):
+                pack = copy.deepcopy(self.pack)
+                rules = pack["tier_rules"]
+                if field == "default_tier":
+                    rules[field] = required
+                elif required is None:
+                    rules["tier3_mark"][field] = []
+                else:
+                    rules["tier3_mark"][field].remove(required)
+                self.assertTrue(runner.validate_governance_pack(pack))
+                with patch.object(runner, "load_governance_pack", return_value=pack):
+                    self.assert_error(lambda: self.evaluate(), "invalid_governance_pack")
+
+        pack = copy.deepcopy(self.pack)
+        pack["tier_rules"]["default_tier"] = "tier3_mark"
+        self.assertFalse(runner.validate_governance_pack(pack))
+
+    def test_classify_tier_python_floor_holds_against_stripped_rules(self):
+        stripped = {
+            "default_tier": "tier1_auto",
+            "tier3_mark": {"patterns": [], "basenames": [], "contains": []},
+        }
+        for path in (
+            ".github/workflows/ci.yml",
+            ".github/actions/deploy/action.yml",
+            "CODEOWNERS",
+            ".github/CODEOWNERS",
+            "docs/CODEOWNERS",
+            "docs/ruleset.json",
+            "docs/branch-protection.md",
+            "docs/branch_protection.md",
+        ):
+            with self.subTest(path=path):
+                tier, _ = runner.classify_tier([path], stripped)
+                self.assertEqual(tier, "tier3_mark")
+
+        tier, _ = runner.classify_tier(["unlisted.file"], stripped)
+        self.assertEqual(tier, "tier2_governance")
+        tier, reasons = runner.classify_tier(
+            ["unlisted.file"], {"default_tier": "tier3_mark"}
+        )
+        self.assertEqual(tier, "tier3_mark")
+        self.assertIn("default_deny", reasons)
+
     def test_repo_relative_allowlist_and_protected_precedence(self):
         expected = {
             "docs/readme.md": "tier1_auto",
             "src/app.py": "tier1_auto",
             ".github/workflows/ci.yml": "tier3_mark",
+            ".github/actions/deploy/action.yml": "tier3_mark",
+            "CODEOWNERS": "tier3_mark",
+            ".github/CODEOWNERS": "tier3_mark",
+            "docs/CODEOWNERS": "tier3_mark",
             "docs/branch_protection.md": "tier3_mark",
             "docs/ruleset.json": "tier3_mark",
             "sov_qa/branch-protection.json": "tier3_mark",
@@ -666,6 +726,8 @@ class GovernanceSecurityTests(unittest.TestCase):
         for path, tier, decision in (
             ("docs/readme.md", "tier1_auto", "APPROVE"),
             (".github/workflows/ci.yml", "tier3_mark", "ESCALATE_TO_MARK"),
+            (".github/actions/deploy/action.yml", "tier3_mark", "ESCALATE_TO_MARK"),
+            (".github/CODEOWNERS", "tier3_mark", "ESCALATE_TO_MARK"),
             ("docs/ruleset.json", "tier3_mark", "ESCALATE_TO_MARK"),
         ):
             with self.subTest(path=path):

@@ -52,8 +52,12 @@ _SCHEMA_VERSION = "1.0"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _ALLOWED_INPUT_TIERS = frozenset({"local_only", "external_redacted", "external_ok"})
 _MAX_EVIDENCE_CHARS = 8000
-_REQUIRED_TIER3_PATTERNS = (".github/workflows/**",)
-_PROTECTED_PREFIXES = (".github/workflows/",)
+_REQUIRED_TIER3_PATTERNS = (".github/workflows/**", ".github/actions/**")
+_REQUIRED_TIER3_BASENAMES = ("codeowners",)
+_REQUIRED_TIER3_CONTAINS = ("ruleset", "branch-protection", "branch_protection")
+_PROTECTED_PREFIXES = (".github/workflows/", ".github/actions/")
+_PROTECTED_BASENAMES = frozenset({"codeowners"})
+_MIN_DEFAULT_TIER = "tier2_governance"
 _TIER2_PREFIXES = (
     "sov_qa/",
     "rules/",
@@ -399,15 +403,37 @@ def _validate_pack_patterns(pack: Any) -> list[str]:
     if tier_rules is None:
         errors.append("invalid_governance_pack")
     else:
-        tier3_patterns = _section_patterns(_tier_section(tier_rules, "tier3_mark"))
+        tier3_section = _tier_section(tier_rules, "tier3_mark")
+        tier3_patterns = _section_patterns(tier3_section)
         for pattern in tier3_patterns:
             if not isinstance(pattern, str) or pattern == "" or pattern != pattern.strip():
                 errors.append("invalid_governance_pack")
-        for needed in _REQUIRED_TIER3_PATTERNS:
-            if tier3_patterns and needed not in tier3_patterns:
+        if any(needed not in tier3_patterns for needed in _REQUIRED_TIER3_PATTERNS):
+            errors.append("invalid_governance_pack")
+        if not isinstance(tier3_section, dict):
+            errors.append("invalid_governance_pack")
+        else:
+            for field, required in (
+                ("basenames", _REQUIRED_TIER3_BASENAMES),
+                ("contains", _REQUIRED_TIER3_CONTAINS),
+            ):
+                values = tier3_section.get(field)
+                if not isinstance(values, list) or any(
+                    not isinstance(value, str) or not value or value != value.strip()
+                    for value in values
+                ):
+                    errors.append("invalid_governance_pack")
+                elif not set(required).issubset(value.casefold() for value in values):
+                    errors.append("invalid_governance_pack")
+        if isinstance(tier_rules, dict) and "default_tier" in tier_rules:
+            default_tier = tier_rules["default_tier"]
+            if (
+                not isinstance(default_tier, str)
+                or default_tier not in _TIER_RANK
+                or _TIER_RANK[default_tier] < _TIER_RANK[_MIN_DEFAULT_TIER]
+            ):
                 errors.append("invalid_governance_pack")
-                break
-        for tier_name in ("tier1_auto", "tier2_governance", "tier3_mark"):
+        for tier_name in ("tier1_auto", "tier2_governance"):
             for pattern in _section_patterns(_tier_section(tier_rules, tier_name)):
                 if not isinstance(pattern, str) or pattern == "" or pattern != pattern.strip():
                     errors.append("invalid_governance_pack")
@@ -477,6 +503,10 @@ def _is_gate_or_test_path(path: str) -> bool:
 def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
     if any(path == p.rstrip("/") or path.startswith(p) for p in _PROTECTED_PREFIXES):
         return "tier3_mark", "tier3_protected_path"
+    if path.rsplit("/", 1)[-1].casefold() in _PROTECTED_BASENAMES:
+        return "tier3_mark", "tier3_protected_path"
+    if any(tok in path.casefold() for tok in _REQUIRED_TIER3_CONTAINS):
+        return "tier3_mark", "tier3_protected_path"
     if _matches_section(path, _tier_section(tier_rules, "tier3_mark")):
         return "tier3_mark", "tier3_protected_path"
     if any(path == p.rstrip("/") or path.startswith(p) for p in _TIER2_PREFIXES):
@@ -492,14 +522,10 @@ def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
         return "tier2_governance", "tier2_governance_path"
     if path.casefold() == "readme.md":
         return "tier1_auto", "tier1_auto_path"
-    configured_tier1 = list(_tier_section(tier_rules, "tier1_auto").get("patterns", []))
+    configured_tier1 = _section_patterns(_tier_section(tier_rules, "tier1_auto"))
     if _matches_any(path, configured_tier1) and not _is_gate_or_test_path(path):
         return "tier1_auto", "tier1_auto_path"
-    if _matches_any(
-        path,
-        list(_TIER1_PATTERNS)
-        + list(_tier_section(tier_rules, "tier1_auto").get("patterns", [])),
-    ):
+    if _matches_any(path, list(_TIER1_PATTERNS) + configured_tier1):
         if _is_gate_or_test_path(path):
             return "tier2_governance", "tier2_governance_path"
         if not (
@@ -511,10 +537,14 @@ def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
     elif path.endswith(".py"):
         if path.startswith(("tests/", "src/", "scripts/")) or "/tests/" in path:
             return "tier2_governance", "tier2_governance_path"
-    default_tier = "tier2_governance"
+    default_tier = _MIN_DEFAULT_TIER
     if isinstance(tier_rules, dict):
-        configured = tier_rules.get("default_tier", "tier2_governance")
-        if isinstance(configured, str) and configured in _TIER_RANK:
+        configured = tier_rules.get("default_tier", _MIN_DEFAULT_TIER)
+        if (
+            isinstance(configured, str)
+            and configured in _TIER_RANK
+            and _TIER_RANK[configured] >= _TIER_RANK[_MIN_DEFAULT_TIER]
+        ):
             default_tier = configured
     return default_tier, "default_deny" if default_tier == "tier3_mark" else "default_tier"
 
