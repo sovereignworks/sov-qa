@@ -199,11 +199,22 @@ class SnapshotTests(OfflineCase):
                 opener = self.opener([(200, self.pr_data()), (200, [entry])])
                 result = self.fetch(opener, max_diff_chars=limit)
                 self.assertEqual(result["diff_excerpt"], full_diff[:limit])
+                self.assertIs(result["diff_truncated"], len(full_diff) > limit)
+                self.assertEqual(result["patchless_files"], [])
                 self.assertEqual(result["files"], ["docs/guide.md"])
                 self.assertEqual(
                     result["diff_excerpt"].encode("utf-8").decode("utf-8"),
                     result["diff_excerpt"],
                 )
+
+    def test_snapshot_records_files_without_patches(self):
+        entry = self.file_data(name="image.png")
+        del entry["patch"]
+        opener = self.opener([(200, self.pr_data()), (200, [self.file_data(), entry])])
+        result = self.fetch(opener)
+        self.assertEqual(result["patchless_files"], ["image.png"])
+        self.assertIn("image.png (modified)", result["diff_excerpt"])
+        self.assertIs(result["diff_truncated"], False)
 
     def test_default_transport_uses_local_opener(self):
         transport = Mock()
@@ -488,9 +499,34 @@ class AutopilotTests(OfflineCase):
         self.assertEqual(result["action"], "tier2_approved_manual_merge")
         self.assertEqual(result["reason"], "tier2_requires_manual_merge")
         self.assertFalse(result["done"])
+        self.assertIs(result["ok"], True)
         self.rm.assert_called_once()
         self.merge.assert_not_called()
         self.github.assert_not_called()
+
+    def test_incomplete_diff_escalates_before_review_or_merge(self):
+        cases = (
+            ("diff_truncated", {"diff_truncated": True}),
+            ("diff_truncated", {"diff_excerpt": "+" * 16000}),
+            ("diff_truncated", {"diff_excerpt": "+" * 16001}),
+            ("diff_patch_missing", {"patchless_files": ["pyproject.toml"]}),
+            ("diff_patch_missing", {"diff_excerpt": " \n"}),
+        )
+        for tier in ("tier1_auto", "tier2_governance"):
+            self.governance.return_value = {
+                "ok": True, "tier": tier, "verdict": {"decision": "APPROVE", "tier": tier},
+            }
+            for reason, evidence in cases if tier == "tier2_governance" else cases[:-1]:
+                with self.subTest(tier=tier, reason=reason), patch.dict(self.snapshot, evidence):
+                    result = self.run_autopilot(dry_run=False)
+                    self.assertEqual(result["tier"], tier)
+                    self.assertEqual(result["action"], "escalate_to_mark")
+                    self.assertEqual(result["reason"], reason)
+                    self.assertIs(result["needs_mark"], True)
+                    self.assertEqual(result["recommended_label"], "needs-mark")
+                    self.assertIs(result["ok"], False)
+                    self.rm.assert_not_called()
+                    self.merge.assert_not_called()
 
     def test_governance_rejection_blocks_rm_and_merge(self):
         self.governance.return_value["verdict"]["decision"] = "REJECT"

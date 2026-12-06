@@ -139,7 +139,16 @@ class TailBlockerTests(unittest.TestCase):
                 deploy=True, kind="service", deploy_bin="/usr/local/sbin/sovworks-canary-deploy",
                 smoke_url=None, version_field="sha",
             ))
-            fallback = "/usr/local/sbin/agent-deploy"
+            with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_bin$"):
+                resolve(root, "sov-agent", default_deploy_bin="/usr/local/sbin/agent-deploy")
+            fallback = "/usr/local/sbin/sovworks-test-deploy"
+            with patch.object(run_job.os.path, "islink", return_value=True):
+                with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_bin$"):
+                    resolve(None, "sov-agent", default_deploy_bin=fallback)
+            linked_bin = root / "linked-deploy"
+            linked_bin.symlink_to(root / "deploy")
+            with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_bin$"):
+                resolve(root, "sov-agent", default_deploy_bin=str(linked_bin), allow_non_sudo_default=True)
             self.assertEqual(resolve(root, "sov-agent", default_deploy_bin=fallback), dict(
                 deploy=True, kind="service", deploy_bin=fallback, smoke_url=None, version_field="sha",
             ))
@@ -154,6 +163,12 @@ class TailBlockerTests(unittest.TestCase):
                         MERGE_SHA, repo=repo,
                         deploy_bin="/usr/local/sbin/sovworks-test-deploy", use_sudo=True,
                     )
+
+    def test_canary_governance_paths_require_two_families(self):
+        self.assertIs(run_job.is_two_family_pr("sov-canary", ["pyproject.toml"]), True)
+        self.assertIs(run_job.is_two_family_pr("sov-canary", ["src/app.py"]), False)
+        with patch.object(run_job, "pinned_pack_dirs", side_effect=ValueError("invalid_pinned_pack")):
+            self.assertIs(run_job.is_two_family_pr("sov-canary", ["src/app.py"]), True)
 
     def test_cli_records_verified_deploy_report_on_agile(self):
         deliveries = []

@@ -56,6 +56,7 @@ _OWNER_RE = re.compile(r"\A[a-zA-Z0-9_.\-]+\Z")
 _REPO_SLUG_RE = re.compile(r"\A[a-z0-9\-]+\Z")
 _SHA40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 _DEFAULT_ALLOWED_HOSTS = frozenset({"api.github.com"})
+_MAX_DIFF_CHARS = 16000
 
 
 class AutopilotError(Exception):
@@ -299,7 +300,7 @@ def fetch_pr_snapshot(
     opener=None,
     api_base: str = "https://api.github.com",
     allowed_hosts=None,
-    max_diff_chars: int = 16000,
+    max_diff_chars: int = _MAX_DIFF_CHARS,
     max_pages: int = 10,
 ) -> dict:
     owner, repo, pr = _validate_owner_repo_pr(owner, repo, pr)
@@ -335,6 +336,7 @@ def fetch_pr_snapshot(
     files: list[str] = []
     seen_files: set[str] = set()
     diff_parts: list[str] = []
+    patchless_files: list[str] = []
     for page in range(1, max_pages + 1):
         files_url = f"{base}/repos/{owner}/{repo}/pulls/{pr}/files?per_page=100&page={page}"
         f_status, f_body = _github_request(method="GET", url=files_url, token=token, opener=opener)
@@ -358,6 +360,7 @@ def fetch_pr_snapshot(
             if patch:
                 diff_parts.append(f"{filename} ({status_str})\n{patch}")
             else:
+                patchless_files.append(filename)
                 diff_parts.append(f"{filename} ({status_str})")
         if len(page_data) != 100:
             break
@@ -365,7 +368,8 @@ def fetch_pr_snapshot(
         raise AutopilotError("pr_files_truncated")
 
     diff_excerpt = "\n".join(diff_parts)
-    if len(diff_excerpt) > max_diff_chars:
+    diff_truncated = len(diff_excerpt) > max_diff_chars
+    if diff_truncated:
         diff_excerpt = diff_excerpt[:max_diff_chars]
 
     if "labels" in pr_data:
@@ -388,6 +392,8 @@ def fetch_pr_snapshot(
         "labels": [lbl["name"] for lbl in raw_labels],
         "files": files,
         "diff_excerpt": diff_excerpt,
+        "diff_truncated": diff_truncated,
+        "patchless_files": patchless_files,
     }
 
 
@@ -822,8 +828,37 @@ def run_pr_autopilot(
             result["comment"] = comment
         return result
 
-    # Step 4: RM skill review
     diff_excerpt = snap["diff_excerpt"]
+    raw_patchless = snap.get("patchless_files")
+    diff_truncated = snap.get("diff_truncated") is True or (
+        snap.get("diff_truncated") is not False and len(diff_excerpt) >= _MAX_DIFF_CHARS
+    )
+    diff_patch_missing = (
+        ("patchless_files" in snap and not isinstance(raw_patchless, list))
+        or (isinstance(raw_patchless, list) and len(raw_patchless) > 0)
+        or (tier == "tier2_governance" and not diff_excerpt.strip())
+    )
+    if diff_truncated or diff_patch_missing:
+        reason = "diff_truncated" if diff_truncated else "diff_patch_missing"
+        result = {
+            "done": False, "ok": False, "action": "escalate_to_mark",
+            "reason": reason, "needs_mark": True, "recommended_label": "needs-mark",
+            "owner": owner, "repo": repo, "pr": pr,
+            "head_sha": head_sha, "base_sha": base_sha,
+            "tier": tier, "ci": ci, "governance": gov_res,
+            "governance_verdict": gov_verdict,
+        }
+        comment = _maybe_post_comment(
+            post_comment=post_comment, owner=owner, repo=repo, pr=pr, token=token, sov_agent_token=sov_agent_token,
+            opener=github_opener, api_base=base, allowed_hosts=allowed_hosts,
+            tier=tier, action=result["action"], head_sha=head_sha,
+            ci_run_url=ci_run_url, reviewer_call_id=None, reviewer_family=None,
+        )
+        if comment is not None:
+            result["comment"] = comment
+        return result
+
+    # Step 4: RM skill review
     rm_input = "\n".join(
         part for part in (snap["title"], snap["body"], diff_excerpt) if part
     ) or snap["title"] or head_sha
@@ -904,7 +939,7 @@ def run_pr_autopilot(
     # Step 5: tier gate before merge
     if tier != "tier1_auto":
         result = {
-            "done": False, "action": "tier2_approved_manual_merge",
+            "done": False, "ok": True, "action": "tier2_approved_manual_merge",
             "reason": "tier2_requires_manual_merge",
             "owner": owner, "repo": repo, "pr": pr,
             "head_sha": head_sha, "base_sha": base_sha,
