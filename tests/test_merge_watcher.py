@@ -610,36 +610,63 @@ class MergeWatcherTests(unittest.TestCase):
 
 
 class MergeWatcherHttpTests(unittest.TestCase):
-    def _make_server(self, mode):
-        import json
+    def _make_server(self, mode, meta_id=CALL_META, google_id=CALL_GOOGLE):
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         requests = []
-        families = {CALL_META: "meta", CALL_GOOGLE: "google"}
+        records = {
+            f"/v1/calls/{meta_id}/attestation": {
+                "created_at": 1796504227.9496222,
+                "family": "meta",
+                "id": meta_id,
+                "lane_key": "muse/muse-sub/muse-wonder-1.0",
+                "ok": True,
+                "review_tier": "top",
+                "state": "done",
+            },
+            f"/v1/calls/{google_id}/attestation": {
+                "created_at": 1796563005.789612,
+                "family": "google",
+                "id": google_id,
+                "lane_key": "agy/google-sub/gemini-4-neon-high",
+                "ok": True,
+                "review_tier": "top",
+                "state": "done",
+            },
+        }
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
-                prefix = "/v1/calls/"
-                call_id = self.path[len(prefix):]
-                if not self.path.startswith(prefix) or call_id not in families:
-                    self.send_error(404)
-                    return
-                if mode == "500":
-                    self.send_error(500)
-                    return
-
-                payload = [] if mode == "list" else {
-                    "ok": True,
-                    "state": "done",
-                    "review_tier": "top",
-                    "target_repo": FULL_REPO,
-                    "head_sha": HEAD_SHA,
-                    "verdict": "APPROVE",
-                    "family": families[call_id],
-                    "call_id": call_id,
-                }
+                rework_id = "2bb8a7a3887b411390a8c6d4e27edb8e"
+                if mode == "same_caller_rework" and self.path == f"/v1/calls/{rework_id}":
+                    payload = {
+                        "id": rework_id,
+                        "state": "done",
+                        "suspected_secret": False,
+                        "answer": json.dumps({
+                            "schema_version": 1,
+                            "repo": "widgets",
+                            "pr": 7,
+                            "head_sha": HEAD_SHA,
+                            "verdict": "REWORK",
+                        }),
+                    }
+                else:
+                    if self.path not in records:
+                        self.send_error(404)
+                        return
+                    if mode == "500":
+                        self.send_error(500)
+                        return
+                    payload = [] if mode == "list" else dict(records[self.path])
+                if mode == "suspected_secret":
+                    payload["suspected_secret"] = True
+                elif mode == "wrong_id":
+                    payload["id"] = "0" * 32
+                elif mode == "wrong_family":
+                    payload["family"] = "openai"
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -714,7 +741,15 @@ class MergeWatcherHttpTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        for mode, expected_merges in (("ok", 1), ("500", 0), ("list", 0)):
+        cases = (
+            ("ok", 1),
+            ("500", 0),
+            ("list", 0),
+            ("suspected_secret", 0),
+            ("wrong_id", 0),
+            ("wrong_family", 0),
+        )
+        for mode, expected_merges in cases:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 broker_url, requests = self._make_server(mode)
                 policy_path = self._write_policy(directory)
@@ -725,12 +760,77 @@ class MergeWatcherHttpTests(unittest.TestCase):
                 self._run_cli(policy_path, state_path, broker_url, opener, runner)
 
                 self.assertEqual(len(runner.calls), expected_merges)
-                expected_paths = {f"/v1/calls/{CALL_META}", f"/v1/calls/{CALL_GOOGLE}"}
+                expected_paths = {
+                    f"/v1/calls/{CALL_META}/attestation",
+                    f"/v1/calls/{CALL_GOOGLE}/attestation",
+                    f"/v1/calls/{CALL_META}",
+                    f"/v1/calls/{CALL_GOOGLE}",
+                }
                 if expected_merges:
                     self.assertEqual(set(requests), expected_paths)
                 else:
                     self.assertTrue(requests)
                     self.assertLessEqual(set(requests), expected_paths)
+
+    def test_real_captured_broker_review_attestation_fixture_merges(self):
+        meta_id = "2bb8a7a3887b411390a8c6d4e27edb8e"
+        google_id = "71c93a0bc1ad42c196e9aa13ee837b80"
+        legacy_etag = '"legacy-open-etag"'
+
+        with tempfile.TemporaryDirectory() as directory:
+            broker_url, requests = self._make_server("ok", meta_id, google_id)
+            policy_path = self._write_policy(directory)
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(json.dumps({
+                "etags": {REPO: legacy_etag},
+                "processed": {},
+                "escalations": {},
+            }), encoding="utf-8")
+
+            opener = build_opener()
+            opener.etag = legacy_etag
+            opener.check_runs[HEAD_SHA] = [
+                make_run("meta", meta_id, check_id=11, started="2024-01-01T01:00:00Z"),
+                make_run("google", google_id, check_id=12, started="2024-01-01T02:00:00Z"),
+                ci_run("ci", 21),
+                ci_run("test", 22),
+            ]
+            runner = FakeMergeRunner()
+            result = self._run_cli(policy_path, state_path, f"{broker_url}/v1", opener, runner)
+
+            self.assertEqual(len(runner.calls), 1)
+            self.assertEqual(set(requests), {
+                f"/v1/calls/{meta_id}/attestation",
+                f"/v1/calls/{google_id}/attestation",
+                f"/v1/calls/{meta_id}",
+                f"/v1/calls/{google_id}",
+            })
+            self.assertEqual(result["not_modified"], 0)
+            pull_requests = [
+                request for request in opener.requests
+                if request["url"].split("?", 1)[0].endswith(f"/repos/{OWNER}/{REPO}/pulls")
+            ]
+            self.assertEqual(len(pull_requests), 1)
+
+            with self.subTest(mode="same_caller_rework"):
+                broker_url, requests = self._make_server("same_caller_rework", meta_id, google_id)
+                rework_opener = build_opener()
+                rework_opener.check_runs[HEAD_SHA] = list(opener.check_runs[HEAD_SHA])
+                rework_runner = FakeMergeRunner()
+                self._run_cli(
+                    policy_path,
+                    Path(directory) / "rework-state.json",
+                    f"{broker_url}/v1",
+                    rework_opener,
+                    rework_runner,
+                )
+                self.assertIn(f"/v1/calls/{meta_id}/attestation", requests)
+                self.assertIn(f"/v1/calls/{meta_id}", requests)
+                self.assertEqual(len(rework_runner.calls), 0)
+            self.assertNotIn("if-none-match", pull_requests[0]["headers"])
+            state = load_watcher_state(state_path)
+            self.assertEqual(state["etag_scope"], "empty_only")
+            self.assertNotIn(REPO, state["etags"])
 
     def test_etag_not_cached_while_open_pr_uneligible_then_merges_when_ready(self):
         import tempfile

@@ -14,10 +14,10 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from .auto_merge_orchestrator import validate_sha40
-from .merge_job import _broker_fetcher, _load_json, run_merge_job
+from .merge_job import _broker_fetcher, _load_json, _merge_call_row_answer, run_merge_job
 from .pr_picker import (
     AUTO_LABEL,
     REVIEW_APP_ID,
@@ -145,6 +145,8 @@ def _empty_state():
 def _validate_state(state):
     if not isinstance(state, dict):
         raise ValueError("invalid watcher state")
+    if "etag_scope" in state and not isinstance(state["etag_scope"], str):
+        raise ValueError("invalid etag_scope")
     for section in _empty_state():
         entries = state.get(section)
         if not isinstance(entries, dict):
@@ -305,6 +307,7 @@ def _candidate_result(candidate, *, owner, repo, base, job_args, lookup, job_fn)
             head_sha=candidate["head_sha"],
             approvals=approvals,
             human_approval=human_approval,
+            attested_by_review_app=True,
             **{key: value for key, value in job_args.items() if key != "timeout_s"},
         )
     except Exception:
@@ -428,9 +431,15 @@ def reconcile_merge_queue(
         if held is not None:
             return held
         state = load_watcher_state(state_path)
+        if state.get("etag_scope") != "empty_only":
+            state["etags"].clear()
         for repo in repos:
             summary["repos_checked"] += 1
-            etag = None if _has_blocked(state, repo) else state["etags"].get(repo)
+            etag = (
+                state["etags"].get(repo)
+                if state.get("etag_scope") == "empty_only" and not _has_blocked(state, repo)
+                else None
+            )
             response = fetch_open_prs_with_etag(owner, repo, etag=etag, **http)
             if response["not_modified"]:
                 summary["not_modified"] += 1
@@ -470,6 +479,7 @@ def reconcile_merge_queue(
                 else:
                     state["etags"].pop(repo, None)
         if not dry_run:
+            state["etag_scope"] = "empty_only"
             save_watcher_state(state_path, _scrub(state, github_token))
     return _scrub(summary, github_token)
 
@@ -507,15 +517,32 @@ def main(argv=None) -> int:
                 _validate_agent_url(args.broker_url)
 
                 def broker_fetch(call_id):
+                    if not isinstance(call_id, str) or re.fullmatch(r"[0-9a-fA-F]{32}", call_id) is None:
+                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch")
                     base = args.broker_url.rstrip("/")
-                    url = f"{base}/calls/{call_id}" if base.endswith("/v1") else f"{base}/v1/calls/{call_id}"
+                    if not base.endswith("/v1"):
+                        base += "/v1"
+                    quoted = quote(call_id, safe="")
+                    url = f"{base}/calls/{quoted}"
                     try:
-                        status, record = _broker_get(url, agent_token, opener=None, timeout_s=30.0)
+                        status, record = _broker_get(
+                            f"{url}/attestation", agent_token, opener=None, timeout_s=30.0
+                        )
+                        if status != 200 or not isinstance(record, dict):
+                            raise ValueError("invalid broker attestation response")
+                        if "verdict" in record and "head_sha" in record:
+                            return record
+
+                        row_status, row = _broker_get(
+                            url, agent_token, opener=None, timeout_s=30.0
+                        )
+                        if row_status == 404:
+                            return record
+                        if row_status != 200 or not isinstance(row, dict):
+                            raise ValueError("invalid broker call response")
+                        return _merge_call_row_answer(record, row, call_id)
                     except Exception:
                         raise MergeWatcherError("broker_fetch_failed", step="broker_fetch") from None
-                    if status != 200 or not isinstance(record, dict):
-                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch")
-                    return record
             else:
                 broker_fetch = _broker_fetcher(args.broker_url, agent_token)
             read_cmd = None
