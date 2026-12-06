@@ -1018,6 +1018,8 @@ def resolve_deploy_contract(
                 raise RunJobError("invalid_deploy_manifest")
             kind = kind.strip().lower()
             if kind == "library":
+                if repo in targets:
+                    raise RunJobError("invalid_deploy_manifest")
                 return library
             if kind != "service":
                 raise RunJobError("invalid_deploy_manifest")
@@ -1046,8 +1048,9 @@ def resolve_deploy_contract(
         script = root / ".sov" / "deploy.sh"
         if script.exists() or script.is_symlink():
             raise RunJobError("invalid_deploy_manifest")
-    if repo == "sov-agent":
-        return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(default_deploy_bin),
+    if repo in targets:
+        deploy_bin = default_deploy_bin if repo == "sov-agent" else targets[repo]
+        return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(deploy_bin),
                     smoke_url=None, version_field="sha")
     return library
 

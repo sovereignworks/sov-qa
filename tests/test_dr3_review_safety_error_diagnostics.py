@@ -155,6 +155,51 @@ class ReviewSafetyErrorDiagnosticsTests(unittest.TestCase):
         )
         self.assert_diagnostic(self.review_cli(), "opposite_family_required", "run_review")
 
+    def test_review_preserves_governance_diagnostics(self):
+        self.patch("sov_qa.review_job.fetch_pr_snapshot", return_value=self.snapshot)
+        self.patch("sov_qa.review_job.resolve_author_family_from_broker", return_value="family-a")
+        self.patch("sov_qa.review_job.pinned_pack_dirs", return_value=(Path("review"), Path("governance")))
+        autopilot = self.patch("sov_qa.review_job.run_pr_autopilot")
+        for action, reason, tier in (
+            ("escalate_to_mark", "tier3_mark", "tier3_mark"),
+            ("governance_blocked", "governance_not_approved", "tier2_governance"),
+        ):
+            with self.subTest(action=action):
+                autopilot.return_value = dict(done=False, action=action, reason=reason, tier=tier)
+                result = self.review_cli()
+                self.assert_diagnostic(result, action, "run_review")
+                self.assertEqual(result["summary"], f"{action}: {reason}")
+
+    def test_tier2_go_reviews_publish_two_approvals(self):
+        self.snapshot["files"] = ["Makefile"]
+        self.patch("sov_qa.review_job.fetch_pr_snapshot", return_value=self.snapshot)
+        self.patch("sov_qa.review_job.resolve_author_family_from_broker", return_value="family-a")
+        self.patch("sov_qa.review_job.pinned_pack_dirs", return_value=(Path("review"), Path("governance")))
+        self.patch("sov_qa.review_job._second_review_families", return_value=("family-b", "family-c"))
+        autopilot = self.patch(
+            "sov_qa.review_job.run_pr_autopilot",
+            side_effect=[
+                dict(done=False, action="tier2_approved_manual_merge", tier="tier2_governance",
+                     rm_verdict={"verdict": "GO"}, reviewer_family=family, reviewer_call_id=call_id)
+                for family, call_id in (("family-b", "review-call-42"), ("family-c", "review-call-43"))
+            ],
+        )
+        post = self.patch("sov_qa.review_job.post_review_check_run", side_effect=[{"id": 1}, {"id": 2}])
+        result = review_job.run_review_job_for_pr(
+            OWNER, REPO, PR, read_token=REVIEW_TOKEN, review_app_token=REVIEW_TOKEN,
+            sov_agent_token=AGENT_TOKEN, agent_url=AGENT_URL,
+        )
+
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["tier"], "two-family")
+        self.assertEqual(autopilot.call_count, 2)
+        self.assertEqual(autopilot.call_args.kwargs["reviewer_select"]["family"], "family-c")
+        self.assertEqual(
+            [(call.kwargs["verdict"], call.kwargs["reviewer_family"]) for call in post.call_args_list],
+            [("APPROVE", "family-b"), ("APPROVE", "family-c")],
+        )
+        self.assertEqual(result["check_runs"], [{"id": 1}, {"id": 2}])
+
     def test_review_token_file_read_error(self):
         self.token_file.side_effect = self.fail_review_token_read
         self.assert_diagnostic(self.review_cli(), "review_token_failed", "load_tokens")
