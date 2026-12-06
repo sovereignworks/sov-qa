@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -144,27 +145,20 @@ def _verify_review(
             raise invalid()
         return record
 
-    def validate_binding(record):
+    def validate_record(record):
+        if record.get("suspected_secret"):
+            raise invalid()
         if "id" in record:
             record_id = record["id"]
             if not isinstance(record_id, str) or record_id.lower() != call_id.lower():
                 raise invalid()
-        record_head = record.get("head_sha")
-        if not isinstance(record_head, str) or record_head != head_sha:
-            raise ReviewJobError("head_sha_mismatch", step="review_attestation")
 
     quoted = urllib.parse.quote(call_id, safe="")
     call_url = f"{agent_base}/v1/calls/{quoted}"
     att = get_record(f"{call_url}/attestation")
-    target_repo = att.get("target_repo")
-    if (
-        att.get("ok") is not True
-        or att.get("review_tier") != "top"
-        or not isinstance(target_repo, str)
-        or not _binding_repo_match(expected_repo, target_repo)
-    ):
+    if att.get("ok") is not True or att.get("review_tier") != "top":
         raise invalid()
-    validate_binding(att)
+    validate_record(att)
 
     family = att.get("family")
     if not isinstance(family, str) or family.strip().casefold() in {"", "unavailable"}:
@@ -174,20 +168,39 @@ def _verify_review(
         raise ReviewJobError("opposite_family_required", step="review_attestation")
 
     call_row = get_record(call_url)
-    validate_binding(call_row)
+    validate_record(call_row)
 
-    structured = (att.get("verdict"), call_row.get("verdict"))
-    if any(verdict is not None and verdict != "APPROVE" for verdict in structured):
-        raise invalid()
     answer = call_row.get("answer")
-    verdict_lines = (
-        re.findall(r"(?im)^\s*VERDICT\s*:\s*([A-Z_]+)\s*$", answer)
-        if isinstance(answer, str)
-        else []
-    )
-    if any(verdict.upper() != "APPROVE" for verdict in verdict_lines):
+    ans_json = None
+    if isinstance(answer, str):
+        try:
+            parsed = json.loads(answer)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            ans_json = parsed
+
+    records = (att, call_row) if ans_json is None else (att, call_row, ans_json)
+    heads = [record["head_sha"] for record in records if "head_sha" in record]
+    if not heads or any(not isinstance(value, str) or value != head_sha for value in heads):
+        raise ReviewJobError("head_sha_mismatch", step="review_attestation")
+
+    repos = [record["target_repo"] for record in records if "target_repo" in record]
+    if ans_json is not None and "repo" in ans_json:
+        repos.append(ans_json["repo"])
+    if not repos or any(
+        not isinstance(value, str) or not _binding_repo_match(expected_repo, value)
+        for value in repos
+    ):
         raise invalid()
-    if "APPROVE" not in structured and not verdict_lines:
+
+    verdicts = [record["verdict"] for record in records if "verdict" in record]
+    if ans_json is None and isinstance(answer, str):
+        verdicts.extend(re.findall(r"(?im)^[ \t]*VERDICT[ \t]*:([^\r\n]*)", answer))
+    if not verdicts or any(
+        not isinstance(value, str) or value.strip().upper() not in {"APPROVE", "GO"}
+        for value in verdicts
+    ):
         raise invalid()
 
     lane_key = att.get("lane_key")

@@ -636,37 +636,50 @@ class MergeWatcherHttpTests(unittest.TestCase):
             },
         }
 
+        meta_row_path = f"/v1/calls/{meta_id}"
+        for call_id, verdict in ((meta_id, "GO"), (google_id, "APPROVE")):
+            review = {
+                "schema_version": 1,
+                "repo": REPO,
+                "pr": PR,
+                "head_sha": HEAD_SHA,
+                "verdict": verdict,
+            }
+            if call_id == meta_id:
+                if mode == "same_caller_rework":
+                    review["verdict"] = "REWORK"
+                elif mode == "wrong_repo":
+                    review["repo"] = "other-repo"
+                elif mode == "wrong_head_sha":
+                    review["head_sha"] = OTHER_SHA
+            row = {
+                "id": call_id,
+                "state": "done",
+                "suspected_secret": False,
+                "answer": json.dumps(review),
+            }
+            records[f"/v1/calls/{call_id}"] = row
+
+        meta_row = records[meta_row_path]
+        if mode == "non_json_answer":
+            meta_row["answer"] = "Looks good"
+        elif mode == "suspected_secret":
+            meta_row["suspected_secret"] = True
+        elif mode == "wrong_id":
+            meta_row["id"] = "0" * 32
+        elif mode == "wrong_family":
+            records[f"{meta_row_path}/attestation"]["family"] = "openai"
+
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
-                rework_id = "2bb8a7a3887b411390a8c6d4e27edb8e"
-                if mode == "same_caller_rework" and self.path == f"/v1/calls/{rework_id}":
-                    payload = {
-                        "id": rework_id,
-                        "state": "done",
-                        "suspected_secret": False,
-                        "answer": json.dumps({
-                            "schema_version": 1,
-                            "repo": "widgets",
-                            "pr": 7,
-                            "head_sha": HEAD_SHA,
-                            "verdict": "REWORK",
-                        }),
-                    }
-                else:
-                    if self.path not in records:
-                        self.send_error(404)
-                        return
-                    if mode == "500":
-                        self.send_error(500)
-                        return
-                    payload = [] if mode == "list" else dict(records[self.path])
-                if mode == "suspected_secret":
-                    payload["suspected_secret"] = True
-                elif mode == "wrong_id":
-                    payload["id"] = "0" * 32
-                elif mode == "wrong_family":
-                    payload["family"] = "openai"
+                if self.path not in records or (mode == "row_404" and self.path == meta_row_path):
+                    self.send_error(404)
+                    return
+                if mode == "500":
+                    self.send_error(500)
+                    return
+                payload = [] if mode == "list" else records[self.path]
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -748,6 +761,11 @@ class MergeWatcherHttpTests(unittest.TestCase):
             ("suspected_secret", 0),
             ("wrong_id", 0),
             ("wrong_family", 0),
+            ("row_404", 0),
+            ("non_json_answer", 0),
+            ("same_caller_rework", 0),
+            ("wrong_repo", 0),
+            ("wrong_head_sha", 0),
         )
         for mode, expected_merges in cases:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
@@ -790,7 +808,7 @@ class MergeWatcherHttpTests(unittest.TestCase):
             opener = build_opener()
             opener.etag = legacy_etag
             opener.check_runs[HEAD_SHA] = [
-                make_run("meta", meta_id, check_id=11, started="2024-01-01T01:00:00Z"),
+                make_run("meta", meta_id, verdict="GO", check_id=11, started="2024-01-01T01:00:00Z"),
                 make_run("google", google_id, check_id=12, started="2024-01-01T02:00:00Z"),
                 ci_run("ci", 21),
                 ci_run("test", 22),

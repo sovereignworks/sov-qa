@@ -14,7 +14,6 @@ import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -37,6 +36,7 @@ SOVWORKS_MERGE_ORG = "sovereignworks"
 
 _DEFAULT_PROTECTED_PATHS = [".github/", ".sov-qa/", "packs/"]
 _ACCEPTABLE_CONCLUSIONS = ("success", "neutral", "skipped")
+_APPROVED_VERDICTS = frozenset({"APPROVE", "GO"})
 _REPO_PART = re.compile(r"[A-Za-z0-9_.-]+")
 _CALL_ID = re.compile(r"[0-9a-fA-F]{32}")
 _SHA40 = re.compile(r"[0-9a-fA-F]{40}")
@@ -276,7 +276,6 @@ def verify_two_family_approves(
     target_repo: str,
     head_sha: str,
     broker_fetch_fn,
-    attested_by_review_app: bool = False,
 ) -> dict:
     families: set[str] = set()
     valid_call_ids: list[str] = []
@@ -302,7 +301,8 @@ def verify_two_family_approves(
         if call_id.lower() in seen:
             return result("duplicate_call_id")
         seen.add(call_id.lower())
-        if entry.get("verdict") != "APPROVE":
+        verdict = entry.get("verdict")
+        if not isinstance(verdict, str) or verdict not in _APPROVED_VERDICTS:
             return result("invalid_verdict")
         if entry.get("head_sha") != head_sha:
             return result("approval_head_sha_mismatch")
@@ -351,16 +351,16 @@ def verify_two_family_approves(
         ):
             return result("invalid_attestation")
 
-        for field, expected in (
-            ("target_repo", target_repo),
-            ("head_sha", head_sha),
-            ("verdict", "APPROVE"),
+        attested_head = attestation.get("head_sha")
+        verdict = attestation.get("verdict")
+        if (
+            not _repo_matches(attestation.get("target_repo"), target_repo)
+            or not isinstance(attested_head, str)
+            or attested_head != head_sha
+            or not isinstance(verdict, str)
+            or verdict not in _APPROVED_VERDICTS
         ):
-            if field in attestation:
-                if attestation[field] != expected:
-                    return result("invalid_attestation")
-            elif not attested_by_review_app:
-                return result("invalid_attestation")
+            return result("invalid_attestation")
 
         families.add(norm_family)
         valid_call_ids.append(call_id)
@@ -498,6 +498,14 @@ def _valid_repo_part(part: object) -> bool:
     )
 
 
+def _repo_matches(attested_repo: object, expected_repo: str) -> bool:
+    if not isinstance(attested_repo, str) or not attested_repo:
+        return False
+    if "/" in attested_repo:
+        return attested_repo == expected_repo
+    return _valid_repo_part(attested_repo) and attested_repo == expected_repo.split("/", 1)[-1]
+
+
 def _run_merge_helper(
     cmd: list[str], *, timeout: float
 ) -> subprocess.CompletedProcess[str]:
@@ -526,7 +534,6 @@ def run_merge_job(
     merge_runner=None,
     merge_cmd_prefix: Sequence[str] | None = None,
     merge_timeout_s: float = 120.0,
-    attested_by_review_app: bool = False,
 ) -> dict:
     full_repo = f"{owner}/{repo}"
     context = {"dry_run": dry_run, "pr": pr, "repo": full_repo, "head_sha": head_sha}
@@ -646,7 +653,6 @@ def run_merge_job(
         target_repo=full_repo,
         head_sha=head_sha,
         broker_fetch_fn=broker_fetch_fn,
-        attested_by_review_app=attested_by_review_app,
     )
     if not rev_res["ok"]:
         return blocked(rev_res["reason"])
@@ -724,7 +730,7 @@ def _merge_call_row_answer(attestation: dict, row: dict, call_id: str) -> dict:
     if (
         not isinstance(row, dict)
         or row.get("state") != "done"
-        or row.get("suspected_secret") is True
+        or bool(row.get("suspected_secret"))
     ):
         raise MergeJobError("invalid_attestation")
     if "id" in row and (
@@ -732,17 +738,29 @@ def _merge_call_row_answer(attestation: dict, row: dict, call_id: str) -> dict:
     ):
         raise MergeJobError("invalid_attestation")
 
-    merged = dict(attestation)
     answer = row.get("answer")
-    if isinstance(answer, str):
-        try:
-            parsed = json.loads(answer)
-        except json.JSONDecodeError:
-            return merged
-        if isinstance(parsed, dict):
-            for key in ("verdict", "head_sha"):
-                if key in parsed and key not in merged:
-                    merged[key] = parsed[key]
+    if not isinstance(answer, str):
+        raise MergeJobError("invalid_attestation")
+    try:
+        parsed = json.loads(answer)
+    except json.JSONDecodeError:
+        raise MergeJobError("invalid_attestation") from None
+    if not isinstance(parsed, dict):
+        raise MergeJobError("invalid_attestation")
+
+    merged = dict(attestation)
+    repo_key = "target_repo" if "target_repo" in parsed else "repo"
+    for field, answer_key in (
+        ("verdict", "verdict"),
+        ("head_sha", "head_sha"),
+        ("target_repo", repo_key),
+    ):
+        if answer_key not in parsed:
+            continue
+        value = parsed[answer_key]
+        if field in merged and merged[field] != value:
+            raise MergeJobError("invalid_attestation")
+        merged[field] = value
     return merged
 
 
@@ -779,21 +797,15 @@ def _broker_fetcher(base_url: str, caller_token: str):
             method="GET",
         )
         record = get_record(request)
-        if "verdict" in record and "head_sha" in record:
+        if all(field in record for field in ("target_repo", "head_sha", "verdict")):
             return record
 
-        row_request = Request(
-            f"{base}/calls/{quoted}",
-            headers=dict(request.header_items()),
-            method="GET",
-        )
-        try:
-            row = get_record(row_request)
-        except HTTPError as exc:
-            if exc.code != 404:
-                raise
-            exc.close()
-            return record
+        headers = {
+            "Accept": "application/json",
+            "Authorization": request.get_header("Authorization"),
+        }
+        row_request = Request(f"{base}/calls/{quoted}", headers=headers, method="GET")
+        row = get_record(row_request)
         return _merge_call_row_answer(record, row, call_id)
 
     return fetch
