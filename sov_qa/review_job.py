@@ -21,6 +21,14 @@ from .pr_picker import REVIEW_CHECK_NAME, _positive_id, _target
 from .read_token import DEFAULT_MIRROR_ROOT, _base, _request, _scrub, _token, pinned_pack_dirs, scoped_read_token, scoped_review_token
 from .run_job import assert_allowed_target, is_two_family_pr, validate_pr_file_paths
 
+
+def _sanitize_failure_detail(detail: str, *secrets: str) -> str:
+    detail = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", detail)
+    detail = re.sub(r"\b(?:Bearer|Basic)\s+\S+", " ", detail, flags=re.IGNORECASE)
+    detail = re.sub(r"https?://\S+", " ", detail, flags=re.IGNORECASE)
+    return _scrub(" ".join(detail.split()), *secrets)[:240]
+
+
 __all__ = [
     "ReviewJobError",
     "build_review_check_payload",
@@ -30,7 +38,7 @@ __all__ = [
     "fetch_pr_commit_message",
     "fetch_pr_head_commit",
     "pinned_pack_dirs",
-    "post_review_check_run",
+    "post_review_check_run", "post_pr_labels",
     "resolve_author_family_from_broker",
     "run_review_job",
     "run_review_job_for_pr",
@@ -52,6 +60,10 @@ _SAFE_ERROR_CODES = frozenset({
     "governance_blocked",
     "diff_truncated",
     "diff_patch_missing",
+    "evidence_truncated",
+    "http_refused",
+    "service_request_failed",
+    "review_timeout",
     "opposite_family_required",
     "review_configuration_missing",
     "invalid_review_result",
@@ -129,9 +141,10 @@ def _capture_call(fn):
 class ReviewJobError(RuntimeError):
     """A fixed, non-secret review failure."""
 
-    def __init__(self, code, *, step=None):
+    def __init__(self, code, *, step=None, detail=None):
         self.code = code
         self.step = step
+        self.detail = detail
         super().__init__(code)
 
 
@@ -616,6 +629,22 @@ def post_review_check_run(owner: str, repo: str, head_sha: str, *, verdict: str,
         raise ReviewJobError("review_check_post_failed", step="post_review_check") from None
 
 
+def post_pr_labels(owner: str, repo: str, pr: int, *, add_labels: tuple[str, ...] = ("needs-mark",), review_app_token: str, opener=None, api_base: str = "https://api.github.com", allowed_hosts=None, timeout_s: float = 30.0):
+    _target(owner, repo)
+    _positive_id(pr)
+    _token(review_app_token)
+    base = _base(api_base, allowed_hosts)
+    if not isinstance(add_labels, (tuple, list)) or not add_labels or any(
+        not isinstance(label, str) or not label.strip() for label in add_labels
+    ):
+        raise ReviewJobError("invalid_arguments", step="validate_args")
+    _request(
+        "POST", f"{base}/repos/{owner}/{repo}/issues/{pr}/labels", review_app_token,
+        opener=opener, timeout_s=min(float(timeout_s), 15.0),
+        payload={"labels": list(add_labels)}, accepted=(200, 201),
+    )
+
+
 def _snapshot_head_ref(snapshot):
     if not isinstance(snapshot, dict):
         return None
@@ -762,6 +791,22 @@ def _second_review_families(agent_url, token, *, opener=None):
     return ("openai", "meta", "google", "xai", "anthropic")
 
 
+def _extract_step4_error(result):
+    if not isinstance(result, dict) or _text(result.get("reviewer_family")) or _text(result.get("reviewer_call_id")):
+        return None
+    rm = result.get("rm")
+    if not isinstance(rm, dict) or rm.get("ok") is not False:
+        return None
+    raw_err = _text(rm.get("error"))
+    if not raw_err:
+        return None
+    for code in ("http_refused", "review_timeout", "service_request_failed"):
+        if raw_err.startswith(code):
+            return code, raw_err
+    prefix = raw_err.split(":", 1)[0].strip()
+    return (prefix if prefix in _SAFE_ERROR_CODES else "review_failed"), raw_err
+
+
 def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, review_app_token: str, sov_agent_token: str, review_fn=None, expected_head_sha: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=DEFAULT_MIRROR_ROOT, timeout_s=600.0, dry_run: bool = False, agent_url: str | None = None, agent_opener=None, author_attestation_fn=None, require_author_binding: bool = True, author_ledger_path=None, seen_calls_path=None, label_fn=None) -> dict:
     step = "validate_args"
     try:
@@ -794,6 +839,16 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
     approved = False
     needs_mark = False
     label_applied = False
+    failure_detail = None
+
+    def default_label_fn(owner, repo, pr, *, add_labels):
+        return post_pr_labels(
+            owner, repo, pr, add_labels=add_labels, review_app_token=review_app_token,
+            opener=opener, api_base=api_base, allowed_hosts=allowed_hosts,
+            timeout_s=min(float(timeout_s), 15.0),
+        )
+
+    effective_label_fn = label_fn if label_fn is not None else default_label_fn
     two_family = False
     author_family = ""
     reviewer_family, reviewer_call_id = "unavailable", "unavailable"
@@ -917,16 +972,19 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 sov_agent_url=resolved_agent_url, sov_agent_token=sov_agent_token,
                 review_pack_dir=review_pack_dir, governance_pack_dir=governance_pack_dir,
                 author_family=author_family, dry_run=True, post_comment=False,
-                github_opener=opener, api_base=api_base, allowed_hosts=allowed_hosts,
-                timeout_s=timeout_s, expected_head_sha=head_sha,
+                github_opener=opener, agent_opener=agent_opener, api_base=api_base,
+                allowed_hosts=allowed_hosts, timeout_s=timeout_s, expected_head_sha=head_sha,
                 snapshot=review_snapshot, reviewer_select=reviewer_select)
 
         def parse_review(result, *, second=False):
             if isinstance(result, dict) and result.get("action") in ("escalate_to_mark", "governance_blocked"):
                 action = result["action"]
-                if action == "escalate_to_mark" and result.get("reason") in ("diff_truncated", "diff_patch_missing"):
+                if action == "escalate_to_mark" and result.get("reason") in ("diff_truncated", "diff_patch_missing", "evidence_truncated"):
                     action = result["reason"]
                 raise ReviewJobError(action, step="run_review")
+            step4_err = _extract_step4_error(result)
+            if step4_err is not None:
+                raise ReviewJobError(step4_err[0], step="run_review", detail=step4_err[1])
             if not isinstance(result, dict) or not isinstance(result.get("review", result), dict):
                 raise ReviewJobError("invalid_review_result")
             review = result.get("review", result)
@@ -1003,17 +1061,17 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 two_family = True
             if isinstance(raw_review, dict) and raw_review.get("action") in ("escalate_to_mark", "governance_blocked"):
                 reason = _text(raw_review.get("reason")) or raw_review["action"]
-                action_code = reason if reason in ("diff_truncated", "diff_patch_missing") else raw_review["action"]
+                action_code = reason if reason in ("diff_truncated", "diff_patch_missing", "evidence_truncated") else raw_review["action"]
                 failure_code = action_code
                 failure_step = "run_review"
                 verdict = "ERROR"
                 approved = False
-                if raw_review.get("needs_mark") is True or action_code in ("diff_truncated", "diff_patch_missing", "escalate_to_mark"):
+                if raw_review.get("needs_mark") is True or action_code in ("diff_truncated", "diff_patch_missing", "evidence_truncated", "escalate_to_mark"):
                     needs_mark = True
                     summary = f"needs-mark ({action_code}): {reason}"
-                    if label_fn is not None and not dry_run:
+                    if not dry_run:
                         try:
-                            label_fn(owner, repo, pr, add_labels=("needs-mark",))
+                            effective_label_fn(owner, repo, pr, add_labels=("needs-mark",))
                         except Exception:
                             pass
                         else:
@@ -1077,6 +1135,10 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
             failure_code = _resolve_error_code(exc, _safe_step(exc, step))
             failure_step = _safe_step(exc, step)
             verdict, summary = "ERROR", "review_failed_or_identity_invalid"
+            if isinstance(getattr(exc, "detail", None), str) and exc.detail.strip():
+                failure_detail = _sanitize_failure_detail(exc.detail, *secrets)
+                if failure_detail:
+                    summary = f"{failure_code}: {failure_detail}"
             approved = False
     clean = _scrub({"verdict": verdict, "summary": summary,
                     "reviewer_family": reviewer_family, "reviewer_call_id": reviewer_call_id}, *secrets)
@@ -1111,11 +1173,18 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
             except Exception as exc:
                 failure_code = _resolve_error_code(exc, "run_review")
                 failure_step = "run_review"
-                if failure_code in ("escalate_to_mark", "governance_blocked", "diff_truncated", "diff_patch_missing"):
+                failure_detail = None
+                if isinstance(getattr(exc, "detail", None), str) and exc.detail.strip():
+                    failure_detail = _sanitize_failure_detail(exc.detail, *secrets)
+                if failure_code in ("escalate_to_mark", "governance_blocked", "diff_truncated", "diff_patch_missing", "evidence_truncated"):
                     needs_mark = True
-                    if label_fn is not None and not dry_run:
-                        label_fn(owner, repo, pr, add_labels=("needs-mark",))
-                        label_applied = True
+                    if not dry_run:
+                        try:
+                            effective_label_fn(owner, repo, pr, add_labels=("needs-mark",))
+                        except Exception:
+                            pass
+                        else:
+                            label_applied = True
                     break
                 continue
             if accepted:
@@ -1135,13 +1204,20 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
             published_second = True
             break
         if not published_second:
-            publish_review("unavailable", "unavailable", "ERROR", "second_review_failed", False)
+            second_summary = "second_review_failed"
+            if failure_detail:
+                second_summary = f"{failure_code or 'second_review_failed'}: {failure_detail}"
+            publish_review("unavailable", "unavailable", "ERROR", second_summary, False)
+        else:
+            failure_detail = None
     else:
         publish_review(reviewer_family, reviewer_call_id, verdict, summary, approved)
     failure_info = {}
     if not approved:
         code = failure_code or "review_failed"
         failure_info = {"error": code, "error_code": code, "step": failure_step or "run_review"}
+        if failure_detail:
+            failure_info["error_detail"] = failure_detail
     result = {"ok": approved, "dry_run": dry_run, "owner": owner, "repo": repo, "pr": pr,
               "head_sha": head_sha, **clean, **failure_info,
               "tier": "two-family" if two_family else "one-review", "check_runs": check_runs,

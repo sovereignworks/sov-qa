@@ -1406,6 +1406,9 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
     if any(repo not in ALLOWLISTED_REPOS for repo in repo_list) or not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9-]+", owner) is None:
         raise AuthorJobError("invalid_target_repo", step="author_job")
     rework_candidates = []
+    skipped_repos = []
+    failed_repos = set()
+    readable_repos = repo_list
     if open_prs_by_repo is None and rehearsal:
         open_prs_by_repo = {}
     if open_prs_by_repo is None and not dry_run:
@@ -1413,12 +1416,21 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
         base = _base(kw.get("api_base", "https://api.github.com"), kw.get("allowed_hosts"))
         opener = kw.get("github_opener")
         with scoped_read_token(cmd=kw.get("read_token_cmd", DEFAULT_READ_TOKEN_CMD), opener=opener, api_base=base, allowed_hosts=kw.get("allowed_hosts")) as token:
-            for name in sorted(ALLOWLISTED_REPOS):
-                _, _, pulls = _request("GET", f"{base}/repos/{owner}/{name}/pulls?state=open&per_page=100", token, opener=opener, timeout_s=30.0)
-                if not isinstance(pulls, list) or len(pulls) >= 100 or any(not isinstance(pr, dict) for pr in pulls):
-                    raise AuthorJobError("invalid_pr_response", step="author_job")
-                open_prs_by_repo[name] = pulls
             for name in repo_list:
+                try:
+                    _, _, pulls = _request("GET", f"{base}/repos/{owner}/{name}/pulls?state=open&per_page=100", token, opener=opener, timeout_s=30.0)
+                    if not isinstance(pulls, list) or len(pulls) >= 100 or any(not isinstance(pr, dict) for pr in pulls):
+                        raise AuthorJobError("invalid_pr_response", step="author_job")
+                except Exception as exc:
+                    failed_repos.add(name)
+                    skipped_repos.append({
+                        "repo": name,
+                        "error": _scrub(f"{type(exc).__name__}: {exc}", token, sov_agent_token)[:240],
+                    })
+                else:
+                    open_prs_by_repo[name] = pulls
+            readable_repos = [name for name in repo_list if name not in failed_repos]
+            for name in readable_repos:
                 rework_candidates.extend(find_rework_candidates(
                     owner, name, open_prs_by_repo.get(name, []),
                     github_token=token, check_runs_by_sha=kw.get("check_runs_by_sha"),
@@ -1428,7 +1440,7 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
         read_token = kw.get("read_token") or kw.get("github_token")
         check_runs_by_sha = kw.get("check_runs_by_sha")
         if check_runs_by_sha is not None or read_token:
-            for name in repo_list:
+            for name in readable_repos:
                 rework_candidates.extend(find_rework_candidates(
                     owner, name, open_prs_by_repo.get(name, []),
                     github_token=read_token, check_runs_by_sha=check_runs_by_sha,
@@ -1455,16 +1467,18 @@ def run_author_job(*, owner=_DEFAULT_OWNER, repos=None, agile_client=None, agent
         results.append(result)
 
     open_prs = [dict(pr, repo=name) for name, pulls in (open_prs_by_repo or {}).items() for pr in pulls]
-    selected_all = pick_next_stories(stories, open_prs, allowed_repos=repo_list)
+    selected_all = pick_next_stories(stories, open_prs, allowed_repos=readable_repos) if readable_repos else []
     for story in selected_all:
         results.append(run_story_authoring(story, owner=owner, repo=_story_target_repo(story), agile_client=agile_client, agent_url=agent_url, sov_agent_token=sov_agent_token, mirror_root=mirror_root, workspace_root=workspace_root, ledger_path=ledger_path, author_token_cmd=author_token_cmd, dry_run=dry_run, rehearsal=rehearsal, **{k: v for k, v in kw.items() if k in {"agent_opener", "github_opener", "api_base", "allowed_hosts", "deadline_s", "author_call_fn", "runner"}}))
+    all_repos_unreadable = bool(skipped_repos) and not readable_repos
     return {
-        "ok": all(r.get("ok") for r in results),
+        "ok": not all_repos_unreadable and all(r.get("ok") for r in results),
         "selected": len(selected_all),
         "rework": sum(1 for r in rework_results if r.get("action") in {"reworked", "would_rework"}),
         "parked": sum(1 for r in rework_results if r.get("action") == "parked_max_rework"),
         "results": results,
-        "error_code": None,
+        "skipped_repos": skipped_repos,
+        "error_code": "all_repos_unreadable" if all_repos_unreadable else None,
         "step": None,
     }
 
@@ -1543,7 +1557,7 @@ def main(argv=None):
         summary = {
             "ok": bool(result.get("ok")),
             "dry_run": False,
-            "error_code": None if result.get("ok") else "author_job_failed",
+            "error_code": None if result.get("ok") else (result.get("error_code") or "author_job_failed"),
             "step": None if result.get("ok") else step,
             "selected": result.get("selected", 0),
             "authored": len(result.get("results", [])),
@@ -1553,6 +1567,8 @@ def main(argv=None):
         }
         if args.rehearsal:
             summary["rehearsal"] = True
+        if result.get("skipped_repos"):
+            summary["skipped_repos"] = result["skipped_repos"]
         if args.metrics_path and not args.rehearsal:
             write_prometheus_metrics(args.metrics_path, {"author_selected": summary["selected"], "author_authored": summary["authored"], "last_run_ts": time.time()})
         print(json.dumps(_scrub(summary, *secrets), allow_nan=False))
@@ -1565,11 +1581,14 @@ def main(argv=None):
             summary["rehearsal"] = True
         print(json.dumps(_scrub(summary, *secrets), allow_nan=False))
         return 1
-    except Exception:
-        summary = {"ok": False, "error_code": "author_job_failed", "error": "author_job_failed", "step": step}
+    except Exception as exc:
+        summary = {
+            "ok": False, "error_code": "author_job_failed", "error": "author_job_failed", "step": step,
+            "detail": _scrub(f"{type(exc).__name__}: {exc}", *secrets)[:240],
+        }
         if args.rehearsal:
             summary["rehearsal"] = True
-        print(json.dumps(summary))
+        print(json.dumps(_scrub(summary, *secrets), allow_nan=False))
         return 1
 
 if __name__ == "__main__":

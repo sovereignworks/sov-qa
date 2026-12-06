@@ -525,6 +525,31 @@ def _selection(select: dict | None) -> dict | None:
     return dict(select)
 
 
+def _sanitize_error_detail(text: str, token: str, *, limit: int = 160) -> str:
+    import unicodedata
+
+    text = re.sub(r"(?:Bearer|Basic)\s+\S+", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"https?://\S+", " ", text, flags=re.IGNORECASE)
+    if token:
+        text = text.replace(token, "[redacted]")
+    text = "".join(" " if unicodedata.category(char) in {"Cc", "Cf"} else char for char in text)
+    return " ".join(text.split())[:limit]
+
+
+def _extract_http_error_detail(raw: bytes, token: str) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        if re.search(r"<\s*(?:[!?]|/?[a-z][\w:-]*(?:\s|/?>))", text, flags=re.IGNORECASE):
+            return ""
+        return _sanitize_error_detail(text, token)
+    if not isinstance(value, dict):
+        return ""
+    fields = (value.get(key) for key in ("error", "error_code", "message", "detail"))
+    return _sanitize_error_detail(" ".join(field for field in fields if isinstance(field, str)), token)
+
+
 def call_sov_agent(
     base_url: str,
     token: str,
@@ -631,12 +656,61 @@ def call_sov_agent(
         except ReviewSkillError:
             raise
         except urllib.error.HTTPError as exc:
-            exc.close()
-            raise ReviewSkillError("http_refused") from None
+            try:
+                try:
+                    raw_err = exc.read(4096)
+                finally:
+                    exc.close()
+            except Exception:
+                raw_err = b""
+            status = getattr(exc, "code", None)
+            detail = _extract_http_error_detail(raw_err, token) if isinstance(raw_err, bytes) else ""
+            detail = safe_diagnostic(detail)
+            msg = "http_refused"
+            if isinstance(status, int):
+                msg += f":{status}"
+            if detail:
+                msg += f": {detail}"
+            raise ReviewSkillError(msg) from None
         except (TimeoutError,):
             raise ReviewSkillError("review_timeout") from None
-        except Exception:
-            raise ReviewSkillError("service_request_failed") from None
+        except Exception as exc:
+            detail = safe_diagnostic(str(exc))
+            code = f"service_request_failed:{type(exc).__name__}"
+            raise ReviewSkillError(f"{code}: {detail}" if detail else code) from None
+
+    def safe_diagnostic(text):
+        # A broker or transport can echo the submitted prompt in an error.
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from strings(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    yield from strings(item)
+
+        diagnostic = _sanitize_error_detail(text, token, limit=len(text))
+        if "\ufffd" in diagnostic:
+            return ""
+        for value in strings(payload):
+            for part in (value, *value.splitlines()):
+                for form in (part, json.dumps(part, ensure_ascii=True)[1:-1]):
+                    normalized = _sanitize_error_detail(form, token, limit=len(form))
+                    if (
+                        (len(normalized) >= 16 and normalized in diagnostic)
+                        or (len(diagnostic) >= 24 and diagnostic in normalized)
+                    ):
+                        return ""
+                    if len(normalized) > 160 and normalized[:160] in diagnostic:
+                        return ""
+                    if len(normalized) >= 16 and any(
+                        diagnostic.endswith(normalized[:length])
+                        for length in range(16, min(160, len(normalized)) + 1)
+                    ):
+                        return ""
+        return diagnostic[:160]
 
     response = request(
         base + "/v1/calls",
