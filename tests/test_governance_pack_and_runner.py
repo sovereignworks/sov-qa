@@ -270,10 +270,6 @@ class GovernanceSecurityTests(unittest.TestCase):
                 "path": ".github/workflows/check.yml",
                 "previous_path": "docs/readme.md",
             }]),
-            self.context("docs/readme.md", renamed_files=[{
-                "old_path": "sov_qa/gate.py",
-                "new_path": "docs/readme.md",
-            }]),
         ]
         for context in contexts:
             with self.subTest(files=context["files"]):
@@ -282,6 +278,16 @@ class GovernanceSecurityTests(unittest.TestCase):
                 self.assertEqual(verdict["tier"], "tier3_mark")
                 self.assertEqual(verdict["decision"], "ESCALATE_TO_MARK")
                 self.assertEqual(transport.calls, [])
+
+        context = self.context("docs/readme.md", renamed_files=[{
+            "old_path": "sov_qa/gate.py",
+            "new_path": "docs/readme.md",
+        }])
+        transport = self.transport([event(terminal(0)), event(terminal(1))])
+        verdict, _ = self.evaluate(context, transport)
+        self.assertEqual(verdict["tier"], "tier2_governance")
+        self.assertEqual(verdict["decision"], "APPROVE")
+        self.assertEqual([call["method"] for call in transport.calls], ["POST", "POST"])
 
     def test_missing_diff_and_summary_only_are_not_complete_evidence(self):
         for evidence in ({}, {"summary": "Safe change"}):
@@ -601,7 +607,7 @@ class GovernanceSecurityTests(unittest.TestCase):
         self.assertEqual(transport.calls, [])
 
     def test_noncanonical_tier3_patterns_are_rejected(self):
-        for pattern in (" .github/**", ".github/** "):
+        for pattern in (" .github/workflows/**", ".github/workflows/** "):
             with self.subTest(pattern=pattern):
                 pack = copy.deepcopy(self.pack)
                 rules = pack["tier_rules"]
@@ -611,7 +617,7 @@ class GovernanceSecurityTests(unittest.TestCase):
                     section if isinstance(section, list)
                     else section["patterns"]
                 )
-                index = patterns.index(".github/**")
+                index = patterns.index(".github/workflows/**")
                 patterns[index] = pattern
                 with patch.object(
                     runner, "load_governance_pack", return_value=pack
@@ -625,12 +631,18 @@ class GovernanceSecurityTests(unittest.TestCase):
         expected = {
             "docs/readme.md": "tier1_auto",
             "src/app.py": "tier1_auto",
-            "elsewhere/app.py": "tier3_mark",
-            "data.json": "tier3_mark",
-            "sov_qa/check.py": "tier3_mark",
-            ".github/check.py": "tier3_mark",
-            "rules/check.py": "tier3_mark",
-            "governance_pack/check.py": "tier3_mark",
+            ".github/workflows/ci.yml": "tier3_mark",
+            "docs/branch_protection.md": "tier3_mark",
+            "docs/ruleset.json": "tier3_mark",
+            "sov_qa/branch-protection.json": "tier3_mark",
+            "elsewhere/app.py": "tier2_governance",
+            "data.json": "tier2_governance",
+            "sov_qa/check.py": "tier2_governance",
+            ".github/check.py": "tier2_governance",
+            "rules/check.py": "tier2_governance",
+            "governance_pack/check.py": "tier2_governance",
+            "review_pack/check.py": "tier2_governance",
+            "gateway-checks/check.py": "tier2_governance",
             "src/pyproject.toml": "tier2_governance",
         }
         for path, tier in expected.items():
@@ -651,16 +663,31 @@ class GovernanceSecurityTests(unittest.TestCase):
                 self.assertNotEqual(tier, "tier1_auto")
 
     def test_deterministic_tiers_make_zero_transport_calls(self):
-        for path, decision in (
-            ("docs/readme.md", "APPROVE"),
-            ("sov_qa/check.py", "ESCALATE_TO_MARK"),
-            ("unlisted.file", "ESCALATE_TO_MARK"),
+        for path, tier, decision in (
+            ("docs/readme.md", "tier1_auto", "APPROVE"),
+            (".github/workflows/ci.yml", "tier3_mark", "ESCALATE_TO_MARK"),
+            ("docs/ruleset.json", "tier3_mark", "ESCALATE_TO_MARK"),
         ):
             with self.subTest(path=path):
                 transport = self.transport()
                 verdict, _ = self.evaluate(self.context(path), transport)
+                self.assertEqual(verdict["tier"], tier)
                 self.assertEqual(verdict["decision"], decision)
                 self.assertEqual(transport.calls, [])
+
+    def test_gate_code_and_unlisted_paths_require_dual_family_review(self):
+        for path in ("sov_qa/check.py", "unlisted.file"):
+            with self.subTest(path=path):
+                transport = self.transport([event(terminal(0)), event(terminal(1))])
+                verdict, _ = self.evaluate(self.context(path), transport)
+                self.assertEqual(verdict["tier"], "tier2_governance")
+                self.assertEqual(verdict["decision"], "APPROVE")
+                self.assertEqual(
+                    [call["method"] for call in transport.calls], ["POST", "POST"]
+                )
+                self.assertCountEqual(
+                    [opinion["family"] for opinion in verdict["opinions"]], FAMILIES
+                )
 
     # B6: egress and output clearance.
 
@@ -881,8 +908,8 @@ class GovernanceSecurityTests(unittest.TestCase):
                     ("evidence_cleared", True),
                 ):
                     context.setdefault(field, value)
-                # These legacy Tier-2 cases predate B1/B4.
-                if identity in ("g02", "g06"):
+                # Supply review evidence for Tier-2 fixtures that omit a diff.
+                if identity in ("g02", "g04", "g05", "g06"):
                     context.setdefault("diff", "+dep = 2.0\n")
                 behaviour_change = context.get("behaviour_change")
                 if isinstance(behaviour_change, dict):
