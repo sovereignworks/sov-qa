@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "default_tier": "tier3_mark",
+  "default_tier": "tier2_governance",
   "default_deny": true,
   "tier_precedence": [
     "tier3_mark",
@@ -8,14 +8,9 @@
     "tier1_auto"
   ],
   "tier3_mark": {
-    "description": "Always escalate to Mark. Workflows, gate code, rules, review/governance packs, gateway checks, rulesets and branch-protection configs.",
+    "description": "Always escalate GitHub workflow, ruleset, and branch-protection changes to Mark.",
     "patterns": [
-      ".github/**",
-      "sov_qa/**",
-      "rules/**",
-      "review_pack/**",
-      "governance_pack/**",
-      "gateway-checks/**"
+      ".github/workflows/**"
     ],
     "suffixes": [],
     "basenames": [],
@@ -26,10 +21,15 @@
     ]
   },
   "tier2_governance": {
-    "description": "Dependency and build files requiring dual-family review.",
+    "description": "Gate code, rules, review and governance packs, gateway checks, dependency and build files, approved behaviour changes, and default-deny paths require dual-family approval and green CI for auto-merge.",
     "patterns": [
       ".sov-qa/approved-behaviour-changes",
-      ".sov-qa/approved-behaviour-changes/**"
+      ".sov-qa/approved-behaviour-changes/**",
+      "sov_qa/**",
+      "rules/**",
+      "review_pack/**",
+      "governance_pack/**",
+      "gateway-checks/**"
     ],
     "suffixes": [
       "*.service"

@@ -10,7 +10,7 @@
     {
       "id": "G2",
       "name": "tier2_dual_family_review",
-      "description": "Tier-2 dependency and build changes require TWO independent non-author AI families returning APPROVE via sov-agent. Any disagreement yields ESCALATE_TO_MARK; unanimous rejection yields REJECT.",
+      "description": "Tier-2 changes include gate code, rules, review and governance packs, gateway checks, dependency and build files, approved behaviour changes, and default-deny paths. Auto-merge requires APPROVE from two independent non-author AI families via sov-agent and green CI. Any disagreement yields ESCALATE_TO_MARK. Unanimous rejection yields REJECT.",
       "enforcement": "dual_family_opinion"
     },
     {
@@ -22,7 +22,7 @@
     {
       "id": "G4",
       "name": "tier3_always_escalate",
-      "description": "Tier-3 paths (workflows, rulesets, required checks, gate code, review_pack, governance_pack) ALWAYS return ESCALATE_TO_MARK deterministically without calling an LLM to override Mark.",
+      "description": "Tier-3 covers only .github/workflows/** and paths containing ruleset, branch-protection, or branch_protection. These paths always return ESCALATE_TO_MARK with zero LLM calls.",
       "enforcement": "deterministic"
     },
     {
