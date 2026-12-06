@@ -294,15 +294,18 @@ class MergeWatcherTests(unittest.TestCase):
             def spy_revoke(**kwargs):
                 spy_calls.append(kwargs)
                 self.assertIs(kwargs["merge_runner"], runner)
-                return run_merge_job(**kwargs)
+                result = run_merge_job(**kwargs)
+                self.assertIs(result["merged"], True)
+                self.assertIs(result["revoke_failed"], True)
+                self.assertEqual(result["merge_sha"], MERGE_SHA)
+                return result
 
             call_reconcile(opener, state_path, broker_fetch_fn=broker, merge_runner=runner, merge_job_fn=spy_revoke, triage_fn=lambda case: triage_calls.append(case))
             self.assertEqual(len(runner.calls), 1)
             self.assertEqual(len(spy_calls), 1)
             saved = load_watcher_state(state_path)
             key = f"{REPO}#{PR}@{HEAD_SHA}"
-            self.assertEqual(saved["processed"][key]["blocked_reason"], "merge_revoke_failed")
-            self.assertEqual(saved["processed"][key]["status"], "escalated")
+            self.assertEqual(saved["processed"][key]["status"], "merged")
             opener.etag = "etag-v2"
             second = call_reconcile(opener, state_path, broker_fetch_fn=broker, merge_runner=runner, merge_job_fn=spy_revoke, triage_fn=lambda case: triage_calls.append(case))
             self.assertEqual(second["not_modified"], 0)

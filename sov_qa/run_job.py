@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -633,7 +634,7 @@ def run_autonomous_pr_job(
     opener=None,
     sign_fn=None,
     dry_run: bool = True,
-    deploy_after_merge: bool = True,
+    deploy_after_merge: bool | None = None,
     deploy_bin: str = _DEFAULT_DEPLOY,
     use_sudo: bool = True,
     timeout_s: float = 1600.0,
@@ -648,6 +649,9 @@ def run_autonomous_pr_job(
     merge_runner=None,
     instance: str = "ai.sovworks.agent.test",
     bundle_bytes: bytes | None = None,
+    repo_root: Path | None = None,
+    story_id: str | None = None,
+    agile_client=None,
 ) -> dict:
     # This guard intentionally precedes token handling and all external calls.
     assert_allowed_target(repo)
@@ -659,14 +663,18 @@ def run_autonomous_pr_job(
         raise RunJobError("invalid_owner")
     pr = _positive_id(pr)
     base = _api_base(api_base, allowed_hosts)
-    if not isinstance(dry_run, bool) or not isinstance(deploy_after_merge, bool):
+    if not isinstance(dry_run, bool) or (deploy_after_merge is not None and not isinstance(deploy_after_merge, bool)):
         raise RunJobError("invalid_job_options")
+    deploy_after_merge, deploy_bin, smoke_options, is_library = _deploy_settings(
+        repo_root, repo, deploy_bin, smoke_options, deploy_after_merge,
+    )
 
     gh = github_token or ""
     key_pem = private_key_pem
     key_file = private_key_file
     merge_attempted = False
     merge_error = None
+    revoke_failed = False
     try:
         _token(sov_agent_token)
         if github_token is None:
@@ -740,7 +748,7 @@ def run_autonomous_pr_job(
             pinned_target = (owner, repo, pr, head_sha)
 
             def merge_fn(*, owner, repo, pr, head_sha, dry_run):
-                nonlocal merge_attempted, merge_error
+                nonlocal merge_attempted, merge_error, revoke_failed
                 assert_allowed_target(repo)
                 assert_allowed_files(snap.get("files"))
                 if dry_run is not False or (owner, repo, pr, head_sha) != pinned_target:
@@ -758,7 +766,7 @@ def run_autonomous_pr_job(
                             timeout=merge_timeout, check=False, shell=False,
                         )
                         returncode = completed.returncode
-                        stdout = completed.stdout if type(returncode) is int and returncode == 0 else None
+                        stdout = completed.stdout if type(returncode) is int and returncode in (0, 5) else None
                     except subprocess.TimeoutExpired:
                         raise RunJobError("merge_timeout", merge_attempted=True, **target) from None
                     except Exception:
@@ -767,6 +775,9 @@ def run_autonomous_pr_job(
                 except RunJobError as exc:
                     merge_error = exc
                     raise
+                revoke_failed = returncode == 5
+                if revoke_failed:
+                    sys.stderr.write(_REVOKE_WARNING)
                 return {
                     "ok": True, "action": "merged",
                     "sha": merged_sha, "merged_sha": merged_sha,
@@ -822,6 +833,8 @@ def run_autonomous_pr_job(
             "smoke_calls": [],
             "autopilot_result": outcome,
         }
+        audit["revoke_failed"] = revoke_failed
+        audit.update(delivered=False, delivery=None, deploy_report_id=None)
         if outcome.get("action") == "merged":
             if dry_run:
                 raise RunJobError("unexpected_merge_in_dry_run")
@@ -858,6 +871,12 @@ def run_autonomous_pr_job(
                 audit["smoke_calls"] = deployed["smoke_calls"]
                 audit["ok"] = deployed["ok"]
                 audit["done"] = deployed["done"]
+            if audit["ok"] is True:
+                audit.update(_record_verified_delivery(
+                    agile_client, story_id, audit["merged_sha"],
+                    deploy_after_merge=deploy_after_merge, is_library=is_library,
+                    deploy_result=audit.get("deploy_result"),
+                ))
         return _scrub(audit, gh, sov_agent_token, key_pem or "")
     except RunJobError as exc:
         if merge_error is not None:
@@ -921,16 +940,117 @@ def _parse_merge_stdout(stdout: str) -> str:
     raise RunJobError("invalid_merge_result")
 
 
+_REVOKE_WARNING = "WARNING: sovworks-merge exited 5 (token revoke failed); merge landed, continuing to deploy\n"
+
+
+def resolve_deploy_contract(repo_root: Path | None, repo: str, *, default_deploy_bin: str = _DEFAULT_DEPLOY) -> dict:
+    library = dict(deploy=False, kind="library", deploy_bin=None, smoke_url=None, version_field=None)
+    if repo_root is not None:
+        try:
+            root = Path(repo_root).resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise RunJobError("invalid_deploy_manifest") from None
+        manifest = root / ".sovworks" / "deploy.toml"
+        if manifest.exists() or manifest.is_symlink():
+            if manifest.is_symlink() or not manifest.is_file() or not manifest.resolve().is_relative_to(root):
+                raise RunJobError("invalid_deploy_manifest")
+            try:
+                data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+                raise RunJobError("invalid_deploy_manifest") from None
+            kind = data.get("kind")
+            if not isinstance(kind, str):
+                raise RunJobError("invalid_deploy_manifest")
+            kind = kind.strip().lower()
+            if kind == "library":
+                return library
+            if kind != "service":
+                raise RunJobError("invalid_deploy_manifest")
+            bin_path = data.get("deploy_bin", default_deploy_bin)
+            if not isinstance(bin_path, str) or not bin_path.strip():
+                raise RunJobError("invalid_deploy_manifest")
+            bin_path = _deploy_bin(bin_path.strip() if "deploy_bin" in data else bin_path)
+            smoke_url = None
+            if "smoke_url" in data:
+                smoke_url = data["smoke_url"]
+                if not isinstance(smoke_url, str):
+                    raise RunJobError("invalid_deploy_manifest")
+                smoke_url = smoke_url.strip()
+                if not smoke_url.startswith(("http://", "https://")) or len(smoke_url) <= 8:
+                    raise RunJobError("invalid_deploy_manifest")
+            version_field = data.get("version_field", "sha")
+            if not isinstance(version_field, str) or not version_field.strip():
+                raise RunJobError("invalid_deploy_manifest")
+            return dict(deploy=True, kind="service", deploy_bin=bin_path,
+                        smoke_url=smoke_url, version_field=version_field.strip())
+        script = root / ".sov" / "deploy.sh"
+        if script.exists() or script.is_symlink():
+            if script.is_symlink() or not script.is_file():
+                raise RunJobError("invalid_deploy_manifest")
+            resolved_script = script.resolve()
+            if not resolved_script.is_relative_to(root):
+                raise RunJobError("invalid_deploy_manifest")
+            return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(str(resolved_script)),
+                        smoke_url=None, version_field="sha")
+    if repo == "sov-agent":
+        return dict(deploy=True, kind="service", deploy_bin=_deploy_bin(default_deploy_bin),
+                    smoke_url=None, version_field="sha")
+    return library
+
+
+def _deploy_settings(repo_root, repo, deploy_bin, smoke_options, explicit_deploy):
+    contract = resolve_deploy_contract(repo_root, repo, default_deploy_bin=deploy_bin)
+    if explicit_deploy is None or (explicit_deploy and repo_root is not None):
+        if explicit_deploy is None or contract["deploy"]:
+            deploy_bin = contract["deploy_bin"]
+        if contract["smoke_url"] is not None:
+            smoke_options = dict(smoke_options or {})
+            smoke_options.setdefault("smoke_url", contract["smoke_url"])
+            smoke_options.setdefault("version_field", contract["version_field"])
+    deploy_after_merge = contract["deploy"] if explicit_deploy is None else explicit_deploy
+    return deploy_after_merge, deploy_bin, smoke_options, contract["kind"] == "library"
+
+
+def _record_verified_delivery(
+    agile_client, story_id: str | None, merged_sha: str, *,
+    deploy_after_merge: bool, is_library: bool = False, deploy_result: dict | None,
+) -> dict:
+    pending = dict(delivered=False, delivery=None, deploy_report_id=None)
+    if agile_client is None or not isinstance(story_id, str) or not story_id.strip():
+        return pending
+    if deploy_after_merge:
+        if not isinstance(deploy_result, dict) or deploy_result.get("ok") is not True or deploy_result.get("done") is not True:
+            return pending
+        raw = deploy_result.get("report_id")
+        if not isinstance(raw, str) or not raw.strip():
+            raw = deploy_result.get("report_path")
+        if not isinstance(raw, str) or not raw.strip():
+            return pending
+        report_id = raw.strip()
+    elif is_library:
+        report_id = "library-ci-green"
+    else:
+        return pending
+    try:
+        delivery = agile_client.record_delivery(story_id.strip(), merged_sha, deploy_report_id=report_id)
+    except Exception:
+        return dict(pending, delivery_error="delivery_record_failed")
+    return dict(delivered=True, delivery=delivery, deploy_report_id=report_id)
+
+
 def _require_merge_sha(returncode, stdout, target) -> str:
-    if type(returncode) is not int or returncode != 0:
+    if type(returncode) is not int or returncode not in (0, 5):
         raise RunJobError("merge_execution_failed", merge_attempted=True, **target)
     try:
-        return _parse_merge_stdout(stdout)
+        merge_sha = _parse_merge_stdout(stdout)
+        if isinstance(merge_sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}", merge_sha):
+            return merge_sha
     except Exception:
         raise RunJobError("missing_merge_sha", merge_attempted=True, **target) from None
+    raise RunJobError("missing_merge_sha", merge_attempted=True, **target)
 
 
-def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: str, expected_head_sha: str | None = None, required_label: str | None = None, api_base: str = "https://api.github.com", allowed_hosts=None, opener=None, dry_run: bool = True, deploy_after_merge: bool = True, deploy_bin: str = _DEFAULT_DEPLOY, use_sudo: bool = True, timeout_s: float = 1600.0, runner=None, report_dir: str = _DEFAULT_REPORT_DIR, smoke_report: dict | None = None, smoke_options: dict | None = None, merge_bin: str = "/usr/local/sbin/sovworks-merge", merge_use_sudo: bool = True, merge_runner=None, instance: str = "ai.sovworks.agent.test", bundle_bytes: bytes | None = None) -> dict:
+def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: str, expected_head_sha: str | None = None, required_label: str | None = None, api_base: str = "https://api.github.com", allowed_hosts=None, opener=None, dry_run: bool = True, deploy_after_merge: bool | None = None, deploy_bin: str = _DEFAULT_DEPLOY, use_sudo: bool = True, timeout_s: float = 1600.0, runner=None, report_dir: str = _DEFAULT_REPORT_DIR, smoke_report: dict | None = None, smoke_options: dict | None = None, merge_bin: str = "/usr/local/sbin/sovworks-merge", merge_use_sudo: bool = True, merge_runner=None, instance: str = "ai.sovworks.agent.test", bundle_bytes: bytes | None = None, repo_root: Path | None = None, story_id: str | None = None, agile_client=None) -> dict:
     assert_allowed_target(repo)
     if not isinstance(owner, str) or not owner.strip():
         raise RunJobError("invalid_owner")
@@ -938,8 +1058,11 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
         raise RunJobError("invalid_pr")
     base = _api_base(api_base, allowed_hosts)
     gh = _token(github_token)
-    if not isinstance(dry_run, bool) or not isinstance(deploy_after_merge, bool):
+    if not isinstance(dry_run, bool) or (deploy_after_merge is not None and not isinstance(deploy_after_merge, bool)):
         raise RunJobError("invalid_merge_options")
+    deploy_after_merge, deploy_bin, smoke_options, is_library = _deploy_settings(
+        repo_root, repo, deploy_bin, smoke_options, deploy_after_merge,
+    )
     snap = fetch_pr_snapshot(owner, repo, pr, github_token=gh, opener=opener, api_base=base, allowed_hosts=allowed_hosts)
     if not isinstance(snap, dict):
         raise RunJobError("invalid_pr_snapshot")
@@ -996,14 +1119,18 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
             timeout=merge_timeout, check=False, shell=False,
         )
         returncode = completed.returncode
-        stdout = completed.stdout if type(returncode) is int and returncode == 0 else None
+        stdout = completed.stdout if type(returncode) is int and returncode in (0, 5) else None
     except subprocess.TimeoutExpired:
         raise RunJobError("merge_timeout", merge_attempted=True, **target) from None
     except Exception:
         raise RunJobError("merge_execution_failed", merge_attempted=True, **target) from None
     merged_sha = _require_merge_sha(returncode, stdout, target)
+    revoke_failed = returncode == 5
+    if revoke_failed:
+        sys.stderr.write(_REVOKE_WARNING)
     try:
         audit = {"ok": True, "done": True, "dry_run": False, "merge_attempted": merge_attempted, "action": "merged", "owner": owner, "repo": repo, "pr": pr, "head_sha": head_sha, "merged_sha": merged_sha, "sha": merged_sha, "ci_run_url": ci["run_url"], "deploy_result": None, "smoke_calls": []}
+        audit.update(revoke_failed=revoke_failed, delivered=False, delivery=None, deploy_report_id=None)
         if deploy_after_merge:
             try:
                 deployed = trigger_test_deploy(merged_sha, deploy_bin=deploy_bin, use_sudo=use_sudo, timeout_s=timeout_s, runner=runner, report_dir=report_dir, smoke_report=smoke_report, smoke_options=smoke_options, repo=repo, instance=instance, bundle_bytes=bundle_bytes)
@@ -1017,6 +1144,12 @@ def run_merge_handoff_for_pr(owner: str, repo: str, pr: int, *, github_token: st
             audit["smoke_calls"] = deployed.get("smoke_calls") or []
             audit["ok"] = deployed["ok"]
             audit["done"] = deployed["done"]
+        if audit["ok"] is True:
+            audit.update(_record_verified_delivery(
+                agile_client, story_id, merged_sha,
+                deploy_after_merge=deploy_after_merge, is_library=is_library,
+                deploy_result=audit["deploy_result"],
+            ))
         return _scrub(audit, gh)
     except Exception:
         raise RunJobError("merge_execution_failed", merge_attempted=True, **target) from None
