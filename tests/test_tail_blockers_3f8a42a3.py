@@ -1,8 +1,12 @@
 import io
+import json
+import os
 import subprocess
 import tempfile
+import threading
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -86,15 +90,32 @@ class TailBlockerTests(unittest.TestCase):
             root = Path(tmp)
             manifest = root / ".sovworks" / "deploy.toml"
             manifest.parent.mkdir()
-            manifest.write_text(
-                'kind = "service"\ndeploy_bin = "/usr/local/sbin/canary-deploy"\n'
-                'smoke_url = "https://canary.example/version"\nversion_field = "commit"\n',
-                encoding="utf-8",
-            )
-            self.assertEqual(resolve(root, "sov-canary"), dict(
-                deploy=True, kind="service", deploy_bin="/usr/local/sbin/canary-deploy",
-                smoke_url="https://canary.example/version", version_field="commit",
-            ))
+            canary_bin = "/usr/local/sbin/sovworks-canary-deploy"
+            smoke_url = "http://127.0.0.1:8089/version"
+            for selector in (f'deploy_bin = "{canary_bin}"', 'deploy_target = "sov-canary"'):
+                with self.subTest(selector=selector):
+                    manifest.write_text(
+                        f'kind = "service"\n{selector}\nsmoke_url = "{smoke_url}"\nversion_field = "commit"\n',
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(resolve(root, "sov-canary"), dict(
+                        deploy=True, kind="service", deploy_bin=canary_bin,
+                        smoke_url=smoke_url, version_field="commit",
+                    ))
+            for setting in (
+                'deploy_bin = "/usr/local/sbin/canary-deploy"',
+                'deploy_bin = "/tmp/evil.sh"',
+                'deploy_target = "sov-agent"',
+                'deploy_bin = "/usr/local/sbin/sovworks-test-deploy"',
+                'smoke_url = "https://canary.example/version"',
+                'smoke_url = "http://127.0.0.1:notaport/version"',
+                'smoke_url = "http://127.0.0.1:99999/version"',
+                r'smoke_url = "http://127.0.0.1:80\\evil.com"',
+            ):
+                with self.subTest(setting=setting):
+                    manifest.write_text(f'kind = "service"\n{setting}\n', encoding="utf-8")
+                    with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_manifest$"):
+                        resolve(root, "sov-canary")
             script = root / ".sov" / "deploy.sh"
             script.parent.mkdir()
             script.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -103,16 +124,99 @@ class TailBlockerTests(unittest.TestCase):
             library = dict(deploy=False, kind="library", deploy_bin=None, smoke_url=None, version_field=None)
             self.assertEqual(resolve(root, "sov-canary"), library)
             manifest.unlink()
-            self.assertEqual(resolve(root, "sov-canary"), dict(
-                deploy=True, kind="service", deploy_bin=str(script.resolve()),
-                smoke_url=None, version_field="sha",
-            ))
+            with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_manifest$"):
+                resolve(root, "sov-canary")
             script.unlink()
             fallback = "/usr/local/sbin/agent-deploy"
             self.assertEqual(resolve(root, "sov-agent", default_deploy_bin=fallback), dict(
                 deploy=True, kind="service", deploy_bin=fallback, smoke_url=None, version_field="sha",
             ))
             self.assertEqual(resolve(root, "unknown-repo"), library)
+
+        with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_bin$"):
+            run_job.trigger_test_deploy(MERGE_SHA, deploy_bin="/tmp/evil.sh", use_sudo=True)
+        for repo in ("sov-canary", "sov-qa"):
+            with self.subTest(repo=repo):
+                with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_bin$"):
+                    run_job.trigger_test_deploy(
+                        MERGE_SHA, repo=repo,
+                        deploy_bin="/usr/local/sbin/sovworks-test-deploy", use_sudo=True,
+                    )
+
+    def test_cli_records_verified_deploy_report_on_agile(self):
+        deliveries = []
+
+        class AgileHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                deliveries.append((self.path, payload))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        with tempfile.TemporaryDirectory() as directory, HTTPServer(("127.0.0.1", 0), AgileHandler) as agile:
+            root = Path(directory)
+            deploy_bin = "/usr/local/sbin/sovworks-canary-deploy"
+            manifest = root / ".sovworks" / "deploy.toml"
+            manifest.parent.mkdir()
+            manifest.write_text(
+                f'kind = "service"\ndeploy_target = "sov-canary"\ndeploy_bin = "{deploy_bin}"\n'
+                'smoke_url = "http://127.0.0.1:8089/version"\n', encoding="utf-8",
+            )
+            report = root / "reports" / "smoke.json"
+            report.parent.mkdir()
+            report.write_text(json.dumps({
+                "sha": MERGE_SHA, "ok": True,
+                "lanes": {"canary": {"pass": True, "family": "script", "call_id": "1" * 32}},
+            }), encoding="utf-8")
+            commands = []
+
+            def runner(cmd, **kwargs):
+                commands.append(cmd)
+                if cmd == ["sudo", "-n", "-u", "sovworks-merge", "/usr/local/sbin/sovworks-merge", "sov-canary", "1", HEAD_SHA]:
+                    return subprocess.CompletedProcess(cmd, 0, MERGE_SHA + "\n", "")
+                self.assertEqual(cmd, ["sudo", "-n", deploy_bin, MERGE_SHA])
+                self.assertEqual(deliveries, [])
+                return subprocess.CompletedProcess(cmd, 0, f"report: {report}\n", "")
+
+            stdout = io.StringIO()
+            thread = threading.Thread(target=agile.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                with (
+                    patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_" + "x" * 36, "NO_PROXY": "127.0.0.1"}, clear=True),
+                    patch.object(run_job, "fetch_pr_snapshot", return_value={
+                        "head_sha": HEAD_SHA, "files": ["src/app.py"], "labels": ["sovworks-auto"],
+                        "body": f"Sov-Story-Id: {STORY}",
+                    }),
+                    patch.object(pr_picker, "has_current_review_check", return_value=True),
+                    patch.object(run_job, "fetch_ci_evidence", return_value={
+                        "conclusion": "success", "run_head_sha": HEAD_SHA,
+                        "run_url": "https://github.com/sovereignworks/sov-canary/actions/runs/1",
+                    }),
+                    patch.object(run_job.subprocess, "run", side_effect=runner),
+                    redirect_stdout(stdout),
+                ):
+                    exit_code = run_job.main([
+                        "--owner", "sovereignworks", "--repo", "sov-canary", "--pr", "1",
+                        "--merge", "--merge-only", "--repo-root", str(root),
+                        "--report-dir", str(report.parent), "--agile-url", f"http://127.0.0.1:{agile.server_port}",
+                    ])
+            finally:
+                agile.shutdown()
+                thread.join()
+            audit = json.loads(stdout.getvalue())
+            self.assertEqual(exit_code, 0, audit)
+            self.assertEqual(len(commands), 2)
+            self.assertIs(audit["delivered"], True)
+            self.assertEqual(deliveries, [(f"/v1/backlog-stories/{STORY}/delivery", {
+                "sha": MERGE_SHA, "deploy_report_id": str(report.resolve()),
+            })])
 
     def test_author_sync_merged_story_never_calls_record_delivery(self):
         agile = Mock()

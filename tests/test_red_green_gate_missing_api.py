@@ -346,6 +346,77 @@ class TestRedGreenGateMissingApiErrors(unittest.TestCase):
         self.assertFalse(_field(result, "ok"))
         self.assertEqual(_stage(result), "base_setup_error_not_assertion")
 
+    def test_unrelated_missing_api_errors_fail_closed(self):
+        base = {"app.py": "READY = False\n"}
+        for error in (
+            "TypeError('unrelated keyword')",
+            "AttributeError('unrelated attribute')",
+            "NameError('unrelated name')",
+            "ImportError('unrelated import')",
+            "ModuleNotFoundError('unrelated module')",
+        ):
+            with self.subTest(error=error):
+                result = _run_scenario(base, {
+                    "app.py": "READY = True\ndef unrelated_feature():\n    return 1\n",
+                    "tests/test_ready.py": (
+                        "import unittest\n"
+                        "import app\n"
+                        "class TestReady(unittest.TestCase):\n"
+                        "    def test_ready(self):\n"
+                        "        if not app.READY:\n"
+                        f"            raise {error}\n"
+                        "        self.assertIs(app.READY, True)\n"
+                    ),
+                })
+                self.assertFalse(_field(result, "ok"))
+                self.assertEqual(_stage(result), "base_setup_error_not_assertion")
+
+    def test_new_function_parameters_do_not_excuse_unrelated_errors(self):
+        base = {"app.py": "READY = False\ndef existing():\n    return None\n"}
+        for statement in (
+            "unknown_name",
+            "app.does_not_exist",
+            "import unrelated_missing_module",
+            "app.existing(argument=1)",
+        ):
+            with self.subTest(statement=statement):
+                result = _run_scenario(base, {
+                    "app.py": base["app.py"].replace("False", "True")
+                    + "def helper(name, object, module, attribute, argument):\n    return name\n",
+                    "tests/test_ready.py": (
+                        "import unittest\n"
+                        "import app\n"
+                        "class TestReady(unittest.TestCase):\n"
+                        "    def test_ready(self):\n"
+                        "        if not app.READY:\n"
+                        f"            {statement}\n"
+                        "        self.assertIs(app.READY, True)\n"
+                    ),
+                })
+                self.assertFalse(_field(result, "ok"))
+                self.assertEqual(_stage(result), "base_setup_error_not_assertion")
+
+    def test_new_module_does_not_excuse_errors_on_existing_parent_package(self):
+        base = {"pkg/__init__.py": "READY = False\n"}
+        for statement in ("pkg.does_not_exist", "from pkg import does_not_exist"):
+            with self.subTest(statement=statement):
+                result = _run_scenario(base, {
+                    "pkg/__init__.py": "READY = True\n",
+                    "pkg/new_mod.py": "VALUE = 1\n",
+                    "tests/test_ready.py": (
+                        "import unittest\n"
+                        "import pkg\n"
+                        "class TestReady(unittest.TestCase):\n"
+                        "    def test_ready(self):\n"
+                        "        if not pkg.READY:\n"
+                        f"            {statement}\n"
+                        "        from pkg import new_mod\n"
+                        "        self.assertEqual(new_mod.VALUE, 1)\n"
+                    ),
+                })
+                self.assertFalse(_field(result, "ok"))
+                self.assertEqual(_stage(result), "base_setup_error_not_assertion")
+
     def test_existing_test_rules_remain_enforced_alongside_missing_api_support(self):
         result = _attribute_error_gate()
         self.assertTrue(_field(result, "ok"))

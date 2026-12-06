@@ -87,13 +87,14 @@ _INSPECT = r'''
 import importlib.util
 import json
 import pathlib
+import re
 import sys
 import traceback
 import unittest
 
 _MISSING_API_ERRORS = (TypeError, AttributeError, ImportError, ModuleNotFoundError, NameError)
 
-methods, new_modules, empty_new_modules, allow_missing_api = json.loads(sys.argv[1])
+methods, new_modules, empty_new_modules, allow_missing_api, added_api_spec = json.loads(sys.argv[1])
 _dumps = json.dumps
 _os_open = os.open
 _os_write = os.write
@@ -104,6 +105,34 @@ _O_CREAT = os.O_CREAT
 report = {'passed': [], 'failures': [], 'errors': []}
 modules = {}
 sys.path.insert(0, str(pathlib.Path.cwd()))
+
+def _exc_matches_added_api(exc, added_api_spec):
+    if not added_api_spec or len(added_api_spec) != 3:
+        return False
+    added_symbols, added_params, sig_changed_callables = added_api_spec
+    sym_set, param_set, call_set = set(added_symbols), set(added_params), set(sig_changed_callables)
+    if isinstance(exc, (NameError, AttributeError, ModuleNotFoundError)):
+        exc_name = getattr(exc, 'name', None)
+        return isinstance(exc_name, str) and exc_name in sym_set
+    if isinstance(exc, ImportError):
+        exc_name = getattr(exc, 'name', None)
+        match = re.search(r"cannot import name ['\"]([^'\"]+)['\"]", str(exc))
+        if match:
+            return match.group(1) in sym_set
+        return isinstance(exc_name, str) and exc_name in sym_set
+    if isinstance(exc, TypeError):
+        msg = str(exc)
+        keyword = re.search(r"unexpected keyword argument ['\"]([^'\"]+)['\"]", msg)
+        if keyword:
+            return keyword.group(1) in param_set
+        callable_name = re.search(
+            r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\(\) "
+            r"(?:got an unexpected keyword argument|takes .* positional argument|missing \d+ required)",
+            msg,
+        )
+        if callable_name:
+            return callable_name.group(1) in call_set
+    return False
 
 def error(label, info):
     exc = info[1]
@@ -120,7 +149,8 @@ def error(label, info):
             for name in empty_new_modules))
     is_missing_api_error = (
         bool(allow_missing_api) and isinstance(exc, _MISSING_API_ERRORS)
-        and not is_dummy_module_import)
+        and not is_dummy_module_import
+        and _exc_matches_added_api(exc, added_api_spec))
     report['errors'].append({
         'test': label,
         'is_new_module_import': bool(is_new_module_import),
@@ -237,8 +267,84 @@ def _run(command, tree, timeout_s, pass_env=(), *, extra_env=None):
         raise RuntimeError(f'Cannot execute test command: {exc}') from exc
 
 
+def _added_api_symbols(
+    base: Path, head: Path, changed: list[str], new_modules: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    import ast
+
+    def definitions(path):
+        symbols = set()
+        callables = set()
+        signatures = {}
+        try:
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+        except (OSError, SyntaxError, UnicodeError):
+            return symbols, callables, signatures
+
+        def collect(node, scope=(), enclosing_class=None):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope = (*scope, node.name)
+                symbols.add(node.name)
+                callables.add(scope)
+                if isinstance(node, ast.ClassDef):
+                    enclosing_class = node.name
+                else:
+                    args = node.args
+                    params = [arg.arg for arg in (
+                        *args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg,
+                    ) if arg is not None]
+                    signatures[scope] = (set(params), len(params), enclosing_class)
+                    enclosing_class = None
+            if isinstance(node, (ast.Module, ast.ClassDef)):
+                for statement in node.body:
+                    if isinstance(statement, ast.Assign):
+                        targets = statement.targets
+                    elif isinstance(statement, ast.AnnAssign):
+                        targets = [statement.target]
+                    else:
+                        continue
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            symbols.add(target.id)
+                        elif isinstance(target, ast.Attribute):
+                            symbols.add(target.attr)
+            for child in ast.iter_child_nodes(node):
+                collect(child, scope, enclosing_class)
+
+        collect(tree)
+        return symbols, callables, signatures
+
+    symbols = set(new_modules)
+    symbols.update(module.rsplit('.', 1)[-1] for module in new_modules)
+    params = set()
+    changed_callables = set()
+    for name in changed:
+        if not name.endswith('.py') or _is_test(name):
+            continue
+        head_symbols, head_callables, head_signatures = definitions(_safe_file(head, name))
+        base_symbols, base_callables, base_signatures = definitions(_safe_file(base, name))
+        symbols.update(head_symbols - base_symbols)
+        changed_callables.update(key[-1] for key in head_callables - base_callables)
+        for key in head_signatures.keys() & base_signatures.keys():
+            head_params, head_count, enclosing_class = head_signatures[key]
+            base_params, base_count, _ = base_signatures[key]
+            new_params = head_params - base_params
+            if new_params or head_count != base_count:
+                params.update(new_params)
+                callable_name = key[-1]
+                changed_callables.add(callable_name)
+                if enclosing_class and callable_name in ('__init__', '__new__'):
+                    changed_callables.add(enclosing_class)
+
+    return (
+        sorted(symbol for symbol in symbols if all(part.isidentifier() for part in symbol.split('.'))),
+        sorted(param for param in params if param.isidentifier()),
+        sorted(name for name in changed_callables if name.isidentifier()),
+    )
+
+
 def _inspect(methods, new_modules, tree, timeout_s, pass_env, empty_new_modules=(),
-             *, allow_missing_api=True):
+             *, allow_missing_api=True, added_api_spec=None):
     # Remove the private channel from the environment before importing tests.
     script = ("import os\n"
               "_sov_qa_inspect_out = os.environ.pop('SOV_QA_INSPECT_OUT')\n"
@@ -247,7 +353,7 @@ def _inspect(methods, new_modules, tree, timeout_s, pass_env, empty_new_modules=
         output = Path(directory) / 'verdict.json'
         inspection = _run(
             [sys.executable, '-c', script,
-             json.dumps([methods, new_modules, empty_new_modules, allow_missing_api])],
+             json.dumps([methods, new_modules, empty_new_modules, allow_missing_api, added_api_spec])],
             tree, timeout_s, pass_env=pass_env,
             extra_env={'SOV_QA_INSPECT_OUT': str(output)})
         try:
@@ -490,10 +596,15 @@ def run_red_green_gate(
                            base_output=_output(red.stdout))
             if new_methods:
                 try:
+                    modules = [*new_modules, *sorted(ancestors)]
+                    added_symbols, added_params, sig_changed_callables = _added_api_symbols(
+                        base, head, changed, new_modules)
+                    added_api_spec = [added_symbols, added_params, sig_changed_callables]
                     passed, failures, errors = _inspect(
-                        new_methods, [*new_modules, *sorted(ancestors)], base, timeout_s, pass_env,
+                        new_methods, modules, base, timeout_s, pass_env,
                         empty_new_modules=empty_new_modules,
-                        allow_missing_api=has_executable_prod_change)
+                        allow_missing_api=has_executable_prod_change,
+                        added_api_spec=added_api_spec)
                     labels = {f'{path}::{name}' for path, name in new_methods}
                 except (subprocess.TimeoutExpired, RuntimeError, ValueError,
                         IndexError, KeyError, TypeError) as exc:

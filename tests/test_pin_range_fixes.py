@@ -113,6 +113,7 @@ class BrokerStub:
             "review_tier": "top",
             "target_repo": FULL_REPO,
             "family": family,
+            "author_family": "google",
             "head_sha": HEAD_SHA,
             "verdict": "APPROVE",
             "call_id": call_id,
@@ -605,6 +606,25 @@ class TestTwoFamilyAttestation(unittest.TestCase):
 
     def test_4_missing_call_id_invalid(self):
         result = self._verify("call_id")
+        self.assertIs(result["ok"], False)
+        self.assertEqual(result["reason"], "invalid_attestation")
+
+
+    def test_4_missing_author_family_invalid(self):
+        result = self._verify(omit="author_family")
+        self.assertIs(result["ok"], False)
+        self.assertEqual(result["reason"], "invalid_attestation")
+
+    def test_4_author_matches_approver_invalid(self):
+        broker = BrokerStub()
+
+        def fetch(call_id):
+            return dict(broker(call_id), author_family=" OpenAI ")
+
+        result = verify_two_family_approves(
+            make_approvals(), target_repo=FULL_REPO, head_sha=HEAD_SHA,
+            broker_fetch_fn=fetch,
+        )
         self.assertIs(result["ok"], False)
         self.assertEqual(result["reason"], "invalid_attestation")
 
