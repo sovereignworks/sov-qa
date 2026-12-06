@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import tempfile
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -463,8 +464,11 @@ def reconcile_merge_queue(
                     summary["escalated"][-1]["repo"] = f"{owner}/{repo}"
                 if not dry_run:
                     save_watcher_state(state_path, _scrub(state, github_token))
-            if not dry_run and response["etag"] is not None and not _has_blocked(state, repo):
-                state["etags"][repo] = response["etag"]
+            if not dry_run:
+                if response["etag"] is not None and not response["prs"] and not _has_blocked(state, repo):
+                    state["etags"][repo] = response["etag"]
+                else:
+                    state["etags"].pop(repo, None)
         if not dry_run:
             save_watcher_state(state_path, _scrub(state, github_token))
     return _scrub(summary, github_token)
@@ -503,11 +507,26 @@ def main(argv=None) -> int:
                 _validate_agent_url(args.broker_url)
 
                 def broker_fetch(call_id):
-                    url = f"{args.broker_url.rstrip('/')}/v1/calls/{call_id}"
-                    return _broker_get(url, agent_token, opener=None, timeout_s=30.0)
+                    base = args.broker_url.rstrip("/")
+                    url = f"{base}/calls/{call_id}" if base.endswith("/v1") else f"{base}/v1/calls/{call_id}"
+                    try:
+                        status, record = _broker_get(url, agent_token, opener=None, timeout_s=30.0)
+                    except Exception:
+                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch") from None
+                    if status != 200 or not isinstance(record, dict):
+                        raise MergeWatcherError("broker_fetch_failed", step="broker_fetch")
+                    return record
             else:
                 broker_fetch = _broker_fetcher(args.broker_url, agent_token)
-            with scoped_read_token(args.read_token_cmd) as github_token:
+            read_cmd = None
+            if args.read_token_cmd not in (None, "default"):
+                try:
+                    read_cmd = shlex.split(args.read_token_cmd)
+                except ValueError:
+                    raise MergeWatcherError("invalid_arguments", step="read_token") from None
+                if not read_cmd:
+                    raise MergeWatcherError("invalid_arguments", step="read_token")
+            with scoped_read_token(cmd=read_cmd) as github_token:
                 result = reconcile_merge_queue(
                     args.owner, args.repo, policy=policy, github_token=github_token,
                     broker_fetch_fn=broker_fetch, **options,
