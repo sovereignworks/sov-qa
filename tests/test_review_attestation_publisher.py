@@ -135,6 +135,7 @@ def make_attestation(call_id, family, target_repo):
         "family": family,
         "review_tier": "top",
         "target_repo": target_repo,
+        "head_sha": HEAD_SHA,
         "lane_key": "review/top",
     }
 
@@ -150,7 +151,9 @@ def make_broker(target_repo="sovereignworks/sov-qa"):
     calls = {}
     for call_id, family in specs:
         attestations[call_id] = make_attestation(call_id, family, target_repo)
-        calls[call_id] = {"id": call_id, "state": "done", "answer": APPROVE_ANSWER}
+        calls[call_id] = {
+            "id": call_id, "state": "done", "answer": APPROVE_ANSWER, "head_sha": HEAD_SHA,
+        }
     return BrokerOpener(attestations, calls)
 
 
@@ -484,6 +487,42 @@ class PublishAttestedReviewChecksTests(unittest.TestCase):
             parsed = json.loads(captured.getvalue().strip())
             self.assertIs(parsed.get("ok"), False)
             self.assertEqual(parsed.get("error_code"), "invalid_arguments")
+
+
+class ReviewHeadBindingTests(unittest.TestCase):
+    def test_review_missing_null_or_different_head_sha_refused(self):
+        from sov_qa.review_attestation_publisher import publish_attested_review_checks
+        from sov_qa.review_job import ReviewJobError
+
+        target_repo = f"{OWNER}/{REPO}"
+        missing = object()
+        for endpoint in ("attestation", "call_row"):
+            for value in (missing, None, "f" * 40):
+                with self.subTest(endpoint=endpoint, head_sha=value):
+                    broker = make_broker()
+                    record = (broker.attestations if endpoint == "attestation" else broker.calls)[REVIEW_META]
+                    if value is missing:
+                        record.pop("head_sha")
+                    else:
+                        record["head_sha"] = value
+                    github = make_github()
+
+                    with self.assertRaises(ReviewJobError) as raised:
+                        publish_attested_review_checks(
+                            owner=OWNER,
+                            repo=REPO,
+                            pr=PR_NUMBER,
+                            head_sha=HEAD_SHA,
+                            review_call_ids=[REVIEW_META, REVIEW_GOOGLE],
+                            read_token=READ_TOKEN,
+                            review_app_token=REVIEW_TOKEN,
+                            sov_agent_token=AGENT_TOKEN,
+                            agent_url=AGENT_URL,
+                            opener=github,
+                            agent_opener=broker,
+                        )
+                    self.assertEqual(raised.exception.code, "head_sha_mismatch")
+                    self.assertEqual(github.posts, [])
 
 
 if __name__ == "__main__":
