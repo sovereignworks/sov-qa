@@ -124,13 +124,13 @@ def extract_approvals_from_check_runs(
         call_id = fields["reviewer_call_id"]
         if (
             conclusion == "success"
-            and fields["verdict"] == "APPROVE"
+            and fields["verdict"] in ("APPROVE", "GO")
             and "unavailable" not in (family, author)
             and family != author
             and re.fullmatch(r"[0-9a-fA-F]{32}", call_id)
         ):
             entries.append({
-                "call_id": call_id, "verdict": "APPROVE", "head_sha": head_sha,
+                "call_id": call_id, "verdict": fields["verdict"], "head_sha": head_sha,
                 "family": family, "author_family": author,
             })
     if len({entry["author_family"] for entry in entries}) > 1:
@@ -307,7 +307,6 @@ def _candidate_result(candidate, *, owner, repo, base, job_args, lookup, job_fn)
             head_sha=candidate["head_sha"],
             approvals=approvals,
             human_approval=human_approval,
-            attested_by_review_app=True,
             **{key: value for key, value in job_args.items() if key != "timeout_s"},
         )
     except Exception:
@@ -530,14 +529,12 @@ def main(argv=None) -> int:
                         )
                         if status != 200 or not isinstance(record, dict):
                             raise ValueError("invalid broker attestation response")
-                        if "verdict" in record and "head_sha" in record:
+                        if all(field in record for field in ("target_repo", "head_sha", "verdict")):
                             return record
 
                         row_status, row = _broker_get(
                             url, agent_token, opener=None, timeout_s=30.0
                         )
-                        if row_status == 404:
-                            return record
                         if row_status != 200 or not isinstance(row, dict):
                             raise ValueError("invalid broker call response")
                         return _merge_call_row_answer(record, row, call_id)

@@ -245,6 +245,49 @@ class PublishAttestedReviewChecksTests(unittest.TestCase):
         self.assertEqual(headers["reviewer_call_id"], call_id)
         self.assertEqual(headers["author_family"], "openai")
 
+    def test_real_broker_attestation_and_json_review_skill_answer_publishes(self):
+        for case in ("approved", "rework", "wrong_repo"):
+            with self.subTest(case=case):
+                broker = make_broker()
+                github = make_github()
+                for call_id, family, created_at, lane_key, verdict in (
+                    (REVIEW_META, "meta", 1796504227.9496222, "muse/muse-sub/muse-wonder-1.0", "GO"),
+                    (REVIEW_GOOGLE, "google", 1796563005.789612, "agy/google-sub/gemini-4-neon-high", "APPROVE"),
+                ):
+                    broker.attestations[call_id] = {
+                        "created_at": created_at,
+                        "family": family,
+                        "id": call_id,
+                        "lane_key": lane_key,
+                        "ok": True,
+                        "review_tier": "top",
+                        "state": "done",
+                    }
+                    review = {
+                        "schema_version": 1,
+                        "repo": REPO,
+                        "pr": PR_NUMBER,
+                        "head_sha": HEAD_SHA,
+                        "verdict": verdict,
+                    }
+                    if call_id == REVIEW_META:
+                        if case == "rework":
+                            review["verdict"] = "REWORK"
+                        elif case == "wrong_repo":
+                            review["repo"] = "other-repo"
+                    broker.calls[call_id] = {
+                        "id": call_id,
+                        "state": "done",
+                        "suspected_secret": False,
+                        "answer": json.dumps(review),
+                    }
+
+                if case == "approved":
+                    self.run_publish(github=github, broker=broker)
+                    self.assertEqual(len(github.posts), 2)
+                else:
+                    self.assert_error("invalid_review_attestation", github=github, broker=broker)
+
     def test_happy_path_two_family_publish(self):
         result = self.run_publish()
         self.assertTrue(result["ok"])
@@ -491,38 +534,50 @@ class PublishAttestedReviewChecksTests(unittest.TestCase):
 
 class ReviewHeadBindingTests(unittest.TestCase):
     def test_review_missing_null_or_different_head_sha_refused(self):
-        from sov_qa.review_attestation_publisher import publish_attested_review_checks
-        from sov_qa.review_job import ReviewJobError
+        cases = [
+            (source, value)
+            for source in ("attestation", "call_row", "answer")
+            for value in (None, "f" * 40)
+        ]
+        cases.append(("missing_everywhere", None))
+        for source, value in cases:
+            with self.subTest(source=source, head_sha=value):
+                broker = make_broker()
+                attestation = broker.attestations[REVIEW_META]
+                call_row = broker.calls[REVIEW_META]
+                if source == "attestation":
+                    attestation["head_sha"] = value
+                elif source == "call_row":
+                    call_row["head_sha"] = value
+                elif source == "answer":
+                    call_row["answer"] = json.dumps({
+                        "schema_version": 1,
+                        "repo": REPO,
+                        "pr": PR_NUMBER,
+                        "head_sha": value,
+                        "verdict": "GO",
+                    })
+                else:
+                    attestation.pop("head_sha")
+                    call_row.pop("head_sha")
+                github = make_github()
 
-        target_repo = f"{OWNER}/{REPO}"
-        missing = object()
-        for endpoint in ("attestation", "call_row"):
-            for value in (missing, None, "f" * 40):
-                with self.subTest(endpoint=endpoint, head_sha=value):
-                    broker = make_broker()
-                    record = (broker.attestations if endpoint == "attestation" else broker.calls)[REVIEW_META]
-                    if value is missing:
-                        record.pop("head_sha")
-                    else:
-                        record["head_sha"] = value
-                    github = make_github()
-
-                    with self.assertRaises(ReviewJobError) as raised:
-                        publish_attested_review_checks(
-                            owner=OWNER,
-                            repo=REPO,
-                            pr=PR_NUMBER,
-                            head_sha=HEAD_SHA,
-                            review_call_ids=[REVIEW_META, REVIEW_GOOGLE],
-                            read_token=READ_TOKEN,
-                            review_app_token=REVIEW_TOKEN,
-                            sov_agent_token=AGENT_TOKEN,
-                            agent_url=AGENT_URL,
-                            opener=github,
-                            agent_opener=broker,
-                        )
-                    self.assertEqual(raised.exception.code, "head_sha_mismatch")
-                    self.assertEqual(github.posts, [])
+                with self.assertRaises(ReviewJobError) as raised:
+                    publish_attested_review_checks(
+                        owner=OWNER,
+                        repo=REPO,
+                        pr=PR_NUMBER,
+                        head_sha=HEAD_SHA,
+                        review_call_ids=[REVIEW_META, REVIEW_GOOGLE],
+                        read_token=READ_TOKEN,
+                        review_app_token=REVIEW_TOKEN,
+                        sov_agent_token=AGENT_TOKEN,
+                        agent_url=AGENT_URL,
+                        opener=github,
+                        agent_opener=broker,
+                    )
+                self.assertEqual(raised.exception.code, "head_sha_mismatch")
+                self.assertEqual(github.posts, [])
 
 
 if __name__ == "__main__":
