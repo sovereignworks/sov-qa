@@ -26,7 +26,7 @@ from .review_job import extract_author_call_id, resolve_author_family_from_broke
 __all__ = ["AuthorJobError", "AgileClient", "MAX_REWORK_ROUNDS", "ALLOWLISTED_REPOS", "ALLOWED_REPOS", "apply_author_changes", "apply_author_response", "append_ledger_row", "build_author_prompt", "call_author_lane", "check_changed_paths", "commit_workspace", "count_rework_rounds", "create_commit", "evaluate_deadman_alerts", "extract_blocking_findings", "extract_payload_paths", "find_rework_candidates", "get_changed_paths", "main", "open_or_update_pr", "pick_next_stories", "prepare_workspace", "push_branch", "record_delivery", "run_author_job", "run_rework_cycle", "run_story_authoring", "select_next_story", "sync_merged_story", "update_pr_labels", "validate_agile_url", "write_prometheus_metrics"]
 
 MAX_REWORK_ROUNDS = 3
-ALLOWLISTED_REPOS = frozenset({"sov-agent", "sov-agile", "sov-console", "sov-qa"})
+ALLOWLISTED_REPOS = frozenset({"sov-agent", "sov-agile", "sov-canary", "sov-client", "sov-console", "sov-qa"})
 ALLOWED_REPOS = ALLOWLISTED_REPOS
 AUTO_LABEL = "sovworks-auto"
 _DEFAULT_OWNER = "sovereignworks"

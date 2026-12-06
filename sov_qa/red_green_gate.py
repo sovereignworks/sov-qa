@@ -565,6 +565,14 @@ def run_red_green_gate(
                             new_modules.append(module_name)
                         else:
                             empty_new_modules.append(module_name)
+            def _module_exists(tree: Path, dotted: str) -> bool:
+                rel = Path(*dotted.split('.'))
+                return (
+                    (tree / rel).with_suffix('.py').exists()
+                    or (tree / rel / '__init__.py').exists()
+                    or (tree / rel).is_dir()
+                )
+
             has_executable_prod_change = bool(new_modules) or any(
                 not _is_test(name)
                 and (not name.endswith('.py') or _safe_file(base, name).exists()
@@ -575,6 +583,7 @@ def run_red_green_gate(
                 for mod in new_modules
                 for parts in (mod.split('.'),)
                 for i in range(1, len(parts))
+                if not _module_exists(base, '.'.join(parts[:i]))
             }
             empty_new_modules = [
                 mod for mod in empty_new_modules if mod not in new_modules and mod not in ancestors

@@ -459,6 +459,22 @@ class AutopilotTests(OfflineCase):
         self.rm.assert_not_called()
         self.merge.assert_not_called()
 
+    def test_real_tier2_governance_hands_off_to_rm(self):
+        from sov_qa.governance_runner import evaluate_governance
+
+        self.snapshot["files"] = ["sov_qa/governance_runner.py", "governance_pack/tier_rules.json"]
+        self.governance.side_effect = evaluate_governance
+        result = self.run_autopilot(repo="sov-qa", dry_run=False)
+
+        self.assertNotIn("diff", self.governance.call_args.args[0])
+        self.agent.assert_not_called()
+        self.rm.assert_called_once()
+        self.merge.assert_not_called()
+        self.assertEqual(result["action"], "tier2_approved_manual_merge")
+        self.assertEqual(result["tier"], "tier2_governance")
+        self.assertEqual(result["reviewer_call_id"], CALL_ID)
+        self.assertEqual(result["reviewer_family"], FAMILY)
+
     def test_tier2_approval_and_go_never_merge(self):
         self.snapshot["files"] = ["pyproject.toml"]
         self.governance.return_value = {

@@ -398,7 +398,12 @@ class TestRedGreenGateMissingApiErrors(unittest.TestCase):
 
     def test_new_module_does_not_excuse_errors_on_existing_parent_package(self):
         base = {"pkg/__init__.py": "READY = False\n"}
-        for statement in ("pkg.does_not_exist", "from pkg import does_not_exist"):
+        for statement in (
+            "pkg.does_not_exist",
+            "from pkg import does_not_exist",
+            "raise ModuleNotFoundError(\"No module named 'pkg'\", name='pkg')",
+            "raise ImportError(\"cannot import name 'bogus' from 'pkg'\", name='pkg')",
+        ):
             with self.subTest(statement=statement):
                 result = _run_scenario(base, {
                     "pkg/__init__.py": "READY = True\n",

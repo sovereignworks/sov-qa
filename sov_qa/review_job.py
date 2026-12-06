@@ -48,6 +48,8 @@ _SAFE_ERROR_CODES = frozenset({
     "ambiguous_author_call_id",
     "head_sha_mismatch",
     "review_head_drift",
+    "escalate_to_mark",
+    "governance_blocked",
     "opposite_family_required",
     "review_configuration_missing",
     "invalid_review_result",
@@ -916,6 +918,8 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 snapshot=review_snapshot, reviewer_select=reviewer_select)
 
         def parse_review(result, *, second=False):
+            if isinstance(result, dict) and result.get("action") in ("escalate_to_mark", "governance_blocked"):
+                raise ReviewJobError(result["action"], step="run_review")
             if not isinstance(result, dict) or not isinstance(result.get("review", result), dict):
                 raise ReviewJobError("invalid_review_result")
             review = result.get("review", result)
@@ -948,7 +952,11 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
                 raise ReviewJobError("opposite_family_required")
             reported = review.get("verdict")
             if reported is None:
-                reported = result.get("rm_verdict")
+                rm_v = result.get("rm_verdict")
+                if isinstance(rm_v, dict):
+                    reported = rm_v.get("verdict")
+                elif isinstance(rm_v, str):
+                    reported = rm_v
                 if not isinstance(reported, str):
                     rm = result.get("rm")
                     reported = rm.get("verdict") if isinstance(rm, dict) else None
@@ -962,7 +970,15 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
             if result.get("ok") is False or review.get("ok") is False:
                 reported, text = "ERROR", "review_failed"
             if review_fn is None:
-                accepted = reported in {"APPROVE", "GO"} and result.get("ok") is True and result.get("action") in {"dry_run", "merged"}
+                action = result.get("action")
+                accepted = reported in {"APPROVE", "GO"} and (
+                    (result.get("ok") is True and action in {"dry_run", "merged"})
+                    or (
+                        action == "tier2_approved_manual_merge"
+                        and result.get("tier") == "tier2_governance"
+                        and result.get("ok") is not False
+                    )
+                )
             else:
                 accepted = reported == "APPROVE"
             return author, family, call_id, reported, text, accepted
@@ -970,7 +986,20 @@ def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, re
         step = "run_review"
         try:
             raw_review = request_review()
-            if (isinstance(raw_review, dict) and raw_review.get("action") == "blocked"
+            if isinstance(raw_review, dict) and (
+                raw_review.get("tier") == "tier2_governance"
+                or raw_review.get("action") == "tier2_approved_manual_merge"
+            ):
+                two_family = True
+            if isinstance(raw_review, dict) and raw_review.get("action") in ("escalate_to_mark", "governance_blocked"):
+                action_code = raw_review["action"]
+                failure_code = action_code
+                failure_step = "run_review"
+                verdict = "ERROR"
+                reason = _text(raw_review.get("reason")) or action_code
+                summary = f"{action_code}: {reason}"
+                approved = False
+            elif (isinstance(raw_review, dict) and raw_review.get("action") == "blocked"
                     and raw_review.get("reason") == "ci_not_green"):
                 ci = raw_review.get("ci")
                 if not isinstance(ci, dict):

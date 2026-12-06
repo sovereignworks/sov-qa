@@ -554,7 +554,7 @@ class PipelineUnmockedContractTests(unittest.TestCase):
                 if self.attempt_log.exists():
                     self.attempt_log.unlink()
                 outcome2 = self._run_job(files=[name], verdict="GO")
-                self.assertEqual(self.server.agent_posts, 0)
+                self.assertEqual(self.server.agent_posts, 1)
                 self.assertEqual(self._recorded(self.merge_calls_file), [])
                 self.assertIs(outcome2["ok"], False)
                 self.assertIn("tier2_governance", json.dumps(outcome2))

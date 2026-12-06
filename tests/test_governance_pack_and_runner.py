@@ -689,6 +689,57 @@ class GovernanceSecurityTests(unittest.TestCase):
                     [opinion["family"] for opinion in verdict["opinions"]], FAMILIES
                 )
 
+    def test_classify_only_tier2_handoff_and_deterministic_gates(self):
+        def classify(path, **changes):
+            context = self.context(path, **changes)
+            context.pop("diff")
+            transport = self.transport()
+            verdict = runner.evaluate_governance(
+                context,
+                pack_dir=PACK,
+                base_url=ORIGIN,
+                reviewers=FAMILIES,
+                opener=transport,
+                classify_only=True,
+            )
+            self.assertEqual(transport.calls, [])
+            return verdict
+
+        with self.subTest(case="tier2 handoff"):
+            verdict = classify("sov_qa/check.py")
+            self.assertEqual(verdict["decision"], "APPROVE")
+            self.assertEqual(verdict["tier"], "tier2_governance")
+            self.assertIn("needs_two_family_review", verdict["reasons"])
+            self.assertNotIn("G2", verdict["policies_checked"])
+
+        with self.subTest(case="evidence clearance"):
+            verdict = classify("sov_qa/check.py", evidence_cleared=False)
+            self.assertEqual(verdict["decision"], "REJECT")
+            self.assertIn("evidence_not_cleared", verdict["reasons"])
+
+        with self.subTest(case="input tier"):
+            verdict = classify("sov_qa/check.py", input_tiers=["external_ok"])
+            self.assertEqual(verdict["decision"], "REJECT")
+            self.assertIn("unverified_input_tier", verdict["reasons"])
+
+        with self.subTest(case="tier3"):
+            verdict = classify(".github/workflows/ci.yml")
+            self.assertEqual(verdict["decision"], "ESCALATE_TO_MARK")
+            self.assertIn("G4", verdict["blocking_policies"])
+
+        with self.subTest(case="G6 freeze"):
+            with patch.object(
+                runner, "load_governance_pack", return_value=self.protected_freeze(),
+            ):
+                verdict = classify("docs/readme.md", change_kind="feature")
+            self.assertEqual(verdict["decision"], "REJECT")
+            self.assertIn("G6", verdict["blocking_policies"])
+
+        with self.subTest(case="tier1"):
+            verdict = classify("docs/readme.md")
+            self.assertEqual(verdict["decision"], "APPROVE")
+            self.assertEqual(verdict["tier"], "tier1_auto")
+
     # B6: egress and output clearance.
 
     def test_plain_http_only_for_exact_loopback_hosts(self):

@@ -1205,6 +1205,7 @@ def evaluate_governance(
     timeout_s: float = 180.0,
     opener: Any = None,
     api_mode: str = "v1",
+    classify_only: bool = False,
     **kwargs: Any,
 ) -> dict:
     if opener is None and "transport" in kwargs:
@@ -1352,6 +1353,17 @@ def evaluate_governance(
                          policies_checked=[*policies_checked, "G2"], **binding),
                 pack,
             )
+
+    if classify_only:
+        handoff_reasons = list(reasons)
+        if "needs_two_family_review" not in handoff_reasons:
+            handoff_reasons.append("needs_two_family_review")
+        return _finalize_verdict(
+            _verdict("APPROVE", "tier2_governance", [], handoff_reasons,
+                     author_family=author_family,
+                     policies_checked=list(policies_checked), **binding),
+            pack,
+        )
 
     diff_value: Any = None
     for key in ("diff", "diff_excerpt"):

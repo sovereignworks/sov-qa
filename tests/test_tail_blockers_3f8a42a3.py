@@ -84,6 +84,10 @@ class TailBlockerTests(unittest.TestCase):
         self.assertEqual(stderr, "")
         agile.record_delivery.assert_not_called()
 
+    def test_author_repo_allowlist_includes_canary_and_client(self):
+        self.assertIn("sov-canary", author_job.ALLOWLISTED_REPOS)
+        self.assertIn("sov-client", author_job.ALLOWLISTED_REPOS)
+
     def test_resolve_deploy_contract_manifest_script_and_library(self):
         resolve = run_job.resolve_deploy_contract
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,11 +126,19 @@ class TailBlockerTests(unittest.TestCase):
             script.chmod(0o755)
             manifest.write_text('kind = "library"\n', encoding="utf-8")
             library = dict(deploy=False, kind="library", deploy_bin=None, smoke_url=None, version_field=None)
-            self.assertEqual(resolve(root, "sov-canary"), library)
+            self.assertEqual(resolve(root, "sov-qa"), library)
+            for repo in ("sov-canary", "sov-agent"):
+                with self.subTest(repo=repo):
+                    with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_manifest$"):
+                        resolve(root, repo)
             manifest.unlink()
             with self.assertRaisesRegex(run_job.RunJobError, "^invalid_deploy_manifest$"):
                 resolve(root, "sov-canary")
             script.unlink()
+            self.assertEqual(resolve(root, "sov-canary"), dict(
+                deploy=True, kind="service", deploy_bin="/usr/local/sbin/sovworks-canary-deploy",
+                smoke_url=None, version_field="sha",
+            ))
             fallback = "/usr/local/sbin/agent-deploy"
             self.assertEqual(resolve(root, "sov-agent", default_deploy_bin=fallback), dict(
                 deploy=True, kind="service", deploy_bin=fallback, smoke_url=None, version_field="sha",
@@ -241,7 +253,9 @@ class TailBlockerTests(unittest.TestCase):
             manifest = root / ".sovworks" / "deploy.toml"
             manifest.parent.mkdir()
             manifest.write_text('kind = "library"\n', encoding="utf-8")
-            audit, agile, _ = self.run_handoff(0, smoke_ok=True, repo_root=root, expect_deploy=False)
+            audit, agile, _ = self.run_handoff(
+                0, smoke_ok=True, repo="sov-qa", repo_root=root, expect_deploy=False,
+            )
         self.assertIs(audit["delivered"], True)
         self.assertEqual(audit["deploy_report_id"], "library-ci-green")
         agile.record_delivery.assert_called_once_with(STORY, MERGE_SHA, deploy_report_id="library-ci-green")

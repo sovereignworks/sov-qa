@@ -759,6 +759,7 @@ def run_pr_autopilot(
             timeout_s=timeout_s,
             opener=agent_opener,
             api_mode=api_mode,
+            classify_only=True,
         )
     except (GovernanceError, OrchestratorError, ReviewSkillError) as exc:
         return {
