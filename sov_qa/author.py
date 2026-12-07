@@ -31,7 +31,14 @@ from .policy import (
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
 
-def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeout_s: float = 120.0) -> str:
+def _run_git(
+    cwd: Path,
+    args: list[str],
+    *,
+    input_text: str | None = None,
+    timeout_s: float = 120.0,
+    git_token: str | None = None,
+) -> str:
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "LANG": "C.UTF-8",
@@ -41,18 +48,36 @@ def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeo
         "GIT_COMMITTER_NAME": "SovWorks Author",
         "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
     }
-    proc = subprocess.run(
-        ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
-        cwd=str(cwd),
-        env=env,
-        input=input_text,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=timeout_s,
-    )
+    askpass_dir = None
+    try:
+        if git_token:
+            askpass_dir = tempfile.TemporaryDirectory(prefix="sov-askpass-")
+            askpass = Path(askpass_dir.name) / "askpass.sh"
+            askpass.write_text(
+                "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n"
+                "  *) printf '%s\\n' \"$SOV_GIT_TOKEN\" ;;\nesac\n",
+                encoding="utf-8",
+            )
+            os.chmod(askpass, 0o700)
+            env["GIT_ASKPASS"] = str(askpass)
+            env["SOV_GIT_TOKEN"] = git_token
+        proc = subprocess.run(
+            ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
+            cwd=str(cwd),
+            env=env,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    finally:
+        if askpass_dir is not None:
+            askpass_dir.cleanup()
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        if git_token:
+            detail = detail.replace(git_token, "[REDACTED]")
         raise RuntimeError(f"git_failed:{' '.join(args[:3])}:{detail}")
     return proc.stdout
 
@@ -245,7 +270,11 @@ def author_story(
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
-            _run_git(work, ["push", "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"])
+            _run_git(
+                work,
+                ["push", "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"],
+                git_token=gh.token if gh is not None else None,
+            )
 
         pr_url = ""
         if gh is not None and pr_number is None:

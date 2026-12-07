@@ -111,6 +111,7 @@ def review_pr(
     reviewer_id: str | None = None,
     ledger_path: str | Path | None = None,
     candidate_families: tuple[str, ...] = ("anthropic", "google", "openai", "meta", "xai"),
+    status_mode: str = "check-run",
 ) -> dict:
     """Review a PR inside a real read-only bwrap workspace with cross-family enforcement."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -123,10 +124,13 @@ def review_pr(
     try:
         safe_files = check_changed_paths(pr_files)
     except (PermissionError, ValueError) as exc:
-        gh.create_check_run(
-            owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
-            conclusion="failure", title="Protected path violation", summary=str(exc),
-        )
+        if status_mode == "commit-status":
+            gh.create_commit_status(owner, short, sha=head_sha, state="failure", context=REVIEW_CHECK_NAME, description=str(exc))
+        else:
+            gh.create_check_run(
+                owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
+                conclusion="failure", title="Protected path violation", summary=str(exc),
+            )
         return {"ok": False, "approved": False, "reason": str(exc), "head_sha": head_sha}
 
     # Rework-shopping ledger: block re-reviewing the exact same rejected SHA.
@@ -215,14 +219,24 @@ def review_pr(
         all_findings.extend(seat["findings"])
     summary = "\n".join(summary_lines)
 
-    gh.create_check_run(
-        owner, short,
-        name=REVIEW_CHECK_NAME,
-        head_sha=head_sha,
-        conclusion="success" if approved else "action_required",
-        title="Cross-family review approved" if approved else "Changes requested",
-        summary=summary,
-    )
+    if status_mode == "commit-status":
+        gh.create_commit_status(
+            owner, short,
+            sha=head_sha,
+            state="success" if approved else "failure",
+            context=REVIEW_CHECK_NAME,
+            description=(f"Approved by {', '.join(reviewer_families)} (author={author_family})"
+                         if approved else f"Changes requested ({', '.join(reviewer_families)})"),
+        )
+    else:
+        gh.create_check_run(
+            owner, short,
+            name=REVIEW_CHECK_NAME,
+            head_sha=head_sha,
+            conclusion="success" if approved else "action_required",
+            title="Cross-family review approved" if approved else "Changes requested",
+            summary=summary,
+        )
 
     if not approved:
         ledger[pr_key] = {"rejected_sha": head_sha, "attempts": int(prev.get("attempts", 0)) + 1}
@@ -269,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-id")
     parser.add_argument("--reviewer-id")
     parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
+    parser.add_argument("--status-mode", choices=("check-run", "commit-status"), default="commit-status")
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
@@ -285,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         review_id=args.review_id,
         reviewer_id=args.reviewer_id,
         ledger_path=args.ledger_file,
+        status_mode=args.status_mode,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("approved") else 1

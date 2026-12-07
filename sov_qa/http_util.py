@@ -203,6 +203,20 @@ class GitHubClient:
         })
         return dict(data or {})
 
+    def create_commit_status(self, owner: str, repo: str, *, sha: str, state: str, context: str, description: str) -> dict:
+        validate_sha(sha)
+        if state not in ("success", "failure", "error", "pending"):
+            raise ValueError("invalid_commit_status_state")
+        _, data = self._req("POST", f"/repos/{owner}/{repo}/statuses/{sha}", {
+            "state": state, "context": context, "description": description[:140],
+        })
+        return dict(data or {})
+
+    def get_combined_status(self, owner: str, repo: str, sha: str) -> list[dict]:
+        validate_sha(sha)
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/status")
+        return list((data or {}).get("statuses") or [])
+
     def merge_pr(self, owner: str, repo: str, number: int, *, sha: str, method: str = "squash") -> dict:
         validate_sha(sha)
         _, data = self._req("PUT", f"/repos/{owner}/{repo}/pulls/{int(number)}/merge", {
