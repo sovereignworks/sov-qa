@@ -1,0 +1,252 @@
+"""Shared GitHub, sov-agent, and sov-agile HTTP clients with strict validation."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+MAX_HTTP_BYTES = 4 * 1024 * 1024
+
+
+class HttpClientError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def validate_sha(sha: str) -> str:
+    if not isinstance(sha, str) or _SHA_RE.fullmatch(sha) is None:
+        raise ValueError("invalid_git_sha")
+    return sha
+
+
+def validate_branch(branch: str) -> str:
+    if (
+        not isinstance(branch, str)
+        or _BRANCH_RE.fullmatch(branch) is None
+        or ".." in branch
+        or branch.endswith(("/", ".", ".lock"))
+    ):
+        raise ValueError("invalid_branch_name")
+    return branch
+
+
+def validate_call_id(call_id: str) -> str:
+    if not isinstance(call_id, str) or _CALL_ID_RE.fullmatch(call_id) is None:
+        raise ValueError("invalid_call_id")
+    return call_id
+
+
+def load_token_file(path: str | Path) -> str:
+    """Load a secret token from a 0400/0600 regular non-symlink file."""
+    p = Path(path)
+    info = os.lstat(p)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise PermissionError(f"token_file_must_be_regular_file:{p.name}")
+    if info.st_mode & 0o077:
+        raise PermissionError(f"insecure_token_file_mode:{p.name}")
+    token = p.read_text(encoding="utf-8").strip()
+    if not token or "\x00" in token or "\n" in token:
+        raise ValueError(f"invalid_token_file:{p.name}")
+    return token
+
+
+def scrub_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
+    out = str(text)
+    for sec in secrets:
+        if sec:
+            out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect_blocked:{code}", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def http_json(
+    method: str,
+    url: str,
+    *,
+    token: str | None = None,
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+    etag: str | None = None,
+    timeout_s: float = 30.0,
+) -> tuple[int, dict | list | None, str | None]:
+    """Perform an HTTP JSON request with no redirects, token scrubbing, and ETag support."""
+    req_headers = {"Accept": "application/json", "User-Agent": "sov-qa/0.2"}
+    if headers:
+        req_headers.update(headers)
+    if token:
+        req_headers["Authorization"] = f"Bearer {token}"
+    if etag:
+        req_headers["If-None-Match"] = etag
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    secrets = (token,) if token else ()
+    try:
+        with _OPENER.open(req, timeout=timeout_s) as resp:
+            raw = resp.read(MAX_HTTP_BYTES + 1)
+            if len(raw) > MAX_HTTP_BYTES:
+                raise HttpClientError(502, "response_too_large")
+            resp_etag = resp.headers.get("ETag")
+            data = json.loads(raw.decode("utf-8")) if raw else None
+            return resp.status, data, resp_etag
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304:
+            return 304, None, exc.headers.get("ETag") if exc.headers else etag
+        detail = ""
+        try:
+            detail = exc.read(1024).decode("utf-8", errors="replace")
+        except OSError:
+            pass
+        raise HttpClientError(exc.code, scrub_secrets(f"http_{exc.code}: {detail}", secrets)) from None
+    except urllib.error.URLError as exc:
+        raise HttpClientError(0, scrub_secrets(f"url_error: {exc.reason}", secrets)) from None
+
+
+class GitHubClient:
+    def __init__(self, token: str, api_base: str = "https://api.github.com"):
+        self.token = token
+        self.api_base = api_base.rstrip("/")
+        self._etags: dict[str, str] = {}
+
+    def _headers(self) -> dict[str, str]:
+        return {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+
+    def _req(self, method: str, path: str, payload: dict | None = None, *, use_etag: bool = False):
+        url = self.api_base + path
+        etag = self._etags.get(url) if use_etag else None
+        status, data, new_etag = http_json(
+            method, url, token=self.token, payload=payload, headers=self._headers(), etag=etag,
+        )
+        if new_etag and use_etag:
+            self._etags[url] = new_etag
+        return status, data
+
+    def list_open_prs(self, owner: str, repo: str, *, use_etag: bool = True) -> list[dict] | None:
+        status, data = self._req("GET", f"/repos/{owner}/{repo}/pulls?state=open&per_page=50", use_etag=use_etag)
+        return None if status == 304 else list(data or [])
+
+    def get_pr(self, owner: str, repo: str, number: int) -> dict:
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")
+        return dict(data or {})
+
+    def get_commit(self, owner: str, repo: str, sha: str) -> dict:
+        validate_sha(sha)
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}")
+        return dict(data or {})
+
+    def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
+        files: list[str] = []
+        for page in range(1, 31):
+            _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/files?per_page=100&page={page}")
+            batch = list(data or [])
+            for item in batch:
+                if item.get("filename"):
+                    files.append(str(item["filename"]))
+                if item.get("previous_filename"):
+                    files.append(str(item["previous_filename"]))
+            if len(batch) < 100:
+                return files
+        raise PermissionError("pr_files_truncated_over_3000")
+
+    def create_pr(self, owner: str, repo: str, *, title: str, body: str, head: str, base: str = "main") -> dict:
+        validate_branch(head)
+        validate_branch(base)
+        _, data = self._req("POST", f"/repos/{owner}/{repo}/pulls", {
+            "title": title, "body": body, "head": head, "base": base,
+        })
+        return dict(data or {})
+
+    def add_labels(self, owner: str, repo: str, number: int, labels: list[str]) -> None:
+        self._req("POST", f"/repos/{owner}/{repo}/issues/{int(number)}/labels", {"labels": labels})
+
+    def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
+        validate_sha(sha)
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100")
+        runs = []
+        for item in (data or {}).get("check_runs", []):
+            app = item.get("app") or {}
+            runs.append({
+                "id": int(item.get("id") or 0),
+                "name": str(item.get("name") or ""),
+                "status": str(item.get("status") or ""),
+                "conclusion": item.get("conclusion"),
+                "app_id": app.get("id"),
+                "completed_at": str(item.get("completed_at") or ""),
+                "output_summary": str((item.get("output") or {}).get("summary") or ""),
+            })
+        return runs
+
+    def create_check_run(self, owner: str, repo: str, *, name: str, head_sha: str, conclusion: str, title: str, summary: str) -> dict:
+        validate_sha(head_sha)
+        _, data = self._req("POST", f"/repos/{owner}/{repo}/check-runs", {
+            "name": name, "head_sha": head_sha, "status": "completed",
+            "conclusion": conclusion, "output": {"title": title[:200], "summary": summary[:60000]},
+        })
+        return dict(data or {})
+
+    def merge_pr(self, owner: str, repo: str, number: int, *, sha: str, method: str = "squash") -> dict:
+        validate_sha(sha)
+        _, data = self._req("PUT", f"/repos/{owner}/{repo}/pulls/{int(number)}/merge", {
+            "sha": sha, "merge_method": method,
+        })
+        return dict(data or {})
+
+
+class AgentClient:
+    def __init__(self, token: str, base_url: str = "http://127.0.0.1:18790"):
+        self.token = token
+        self.base_url = base_url.rstrip("/")
+
+    def call_and_wait(self, payload: dict, *, poll_s: float = 2.0, max_wait_s: float = 900.0) -> dict:
+        _, run, _ = http_json("POST", f"{self.base_url}/v1/calls", token=self.token, payload=payload, timeout_s=75.0)
+        assert isinstance(run, dict)
+        call_id = validate_call_id(run["id"])
+        deadline = time.monotonic() + max_wait_s
+        while run.get("state") == "running":
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"agent_call_timeout:{call_id}")
+            time.sleep(poll_s)
+            _, run, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}", token=self.token, timeout_s=15.0)
+            assert isinstance(run, dict)
+        return run
+
+    def get_attestation(self, call_id: str) -> dict:
+        validate_call_id(call_id)
+        _, data, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}/attestation", token=self.token, timeout_s=15.0)
+        return dict(data or {})
+
+
+class AgileClient:
+    def __init__(self, token: str, base_url: str = "http://127.0.0.1:18780"):
+        self.token = token
+        self.base_url = base_url.rstrip("/")
+
+    def rpc(self, op: str, **args):
+        _, data, _ = http_json(
+            "POST", f"{self.base_url}/v1/rpc",
+            token=self.token,
+            payload={"schema_version": 1, "op": op, "args": args},
+            timeout_s=15.0,
+        )
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise RuntimeError(f"agile_rpc_failed:{op}")
+        return data.get("result")

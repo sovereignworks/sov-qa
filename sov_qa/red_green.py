@@ -1,0 +1,140 @@
+"""Lean git base-vs-head red-then-green CI gate (zero repo mutation)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+
+def _git(repo: Path, args: list[str]) -> str:
+    proc = subprocess.run(
+        ["git", "-c", f"core.hooksPath={os.devnull}", *args],
+        cwd=str(repo),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git_failed:{' '.join(args[:3])}:{(proc.stderr or proc.stdout).strip()[:300]}")
+    return proc.stdout
+
+
+def _export_ref(repo: Path, ref: str, dest: Path) -> None:
+    proc = subprocess.run(
+        ["git", "archive", "--format=tar", ref],
+        cwd=str(repo),
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git_archive_failed:{ref}:{proc.stderr.decode('utf-8', 'replace')[:200]}")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as tf:
+        tf.write(proc.stdout)
+        tar_path = Path(tf.name)
+    try:
+        with tarfile.open(tar_path, "r") as tar:
+            tar.extractall(dest, filter="data")
+    finally:
+        tar_path.unlink(missing_ok=True)
+
+
+def _changed_test_files(repo: Path, base_ref: str, head_ref: str) -> list[str]:
+    raw = _git(repo, ["diff", "--name-only", "--diff-filter=AM", f"{base_ref}..{head_ref}"])
+    return [
+        line.strip()
+        for line in raw.splitlines()
+        if line.strip().endswith(".py")
+        and (line.strip().startswith("tests/") or Path(line.strip()).name.startswith("test_"))
+    ]
+
+
+def _run_cmd(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, str]:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return proc.returncode, out[-2000:]
+
+
+def check_red_green(
+    repo_dir: str | Path,
+    base_ref: str,
+    test_cmd: list[str],
+    *,
+    head_ref: str = "HEAD",
+    timeout_s: float = 120.0,
+) -> dict:
+    """Verify changed/new tests FAIL on base_ref (red) and PASS on head_ref (green)."""
+    repo = Path(repo_dir).resolve()
+    changed_tests = _changed_test_files(repo, base_ref, head_ref)
+    if not changed_tests:
+        return {"ok": True, "skipped": True, "reason": "no_changed_test_files", "changed_tests": []}
+
+    with tempfile.TemporaryDirectory(prefix="sov-redgreen-") as tmp:
+        base_dir = Path(tmp) / "base"
+        head_dir = Path(tmp) / "head"
+        _export_ref(repo, base_ref, base_dir)
+        _export_ref(repo, head_ref, head_dir)
+
+        # Copy the PR's changed/new test files onto the base tree and run tests -> MUST FAIL.
+        for rel in changed_tests:
+            src = head_dir / rel
+            dst = base_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+        base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s)
+        head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s)
+
+    ok = (base_rc != 0) and (head_rc == 0)
+    reason = "ok"
+    if base_rc == 0:
+        reason = "tests_passed_on_base_not_red"
+    elif head_rc != 0:
+        reason = "tests_failed_on_head_not_green"
+    return {
+        "ok": ok,
+        "reason": reason,
+        "changed_tests": changed_tests,
+        "base_rc": base_rc,
+        "head_rc": head_rc,
+        "base_tail": base_out[-500:],
+        "head_tail": head_out[-500:],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sov-qa-red-green")
+    parser.add_argument("--repo", default=".")
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--timeout-s", type=float, default=120.0)
+    parser.add_argument("--test-cmd", nargs=argparse.REMAINDER, required=True)
+    args = parser.parse_args(argv)
+    cmd = list(args.test_cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("empty --test-cmd", file=sys.stderr)
+        return 2
+    report = check_red_green(args.repo, args.base, cmd, head_ref=args.head, timeout_s=args.timeout_s)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
