@@ -64,7 +64,7 @@ def _run_hook(cmd: list[str], *, sha: str, repo: str, cwd: Path, timeout_s: floa
 def _checkout_sha(mirror_dir: Path, sha: str, dest: Path) -> None:
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
     subprocess.run(
-        ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--no-hardlinks", str(mirror_dir), str(dest)],
+        ["git", "-c", "safe.directory=*", "-c", f"core.hooksPath={os.devnull}", "clone", "--no-hardlinks", str(mirror_dir), str(dest)],
         env=env, check=True, capture_output=True, text=True, timeout=60,
     )
     res = subprocess.run(

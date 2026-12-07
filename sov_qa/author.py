@@ -62,7 +62,13 @@ def _run_git(
             env["GIT_ASKPASS"] = str(askpass)
             env["SOV_GIT_TOKEN"] = git_token
         proc = subprocess.run(
-            ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
+            [
+                "git", "--literal-pathspecs",
+                "-c", "safe.directory=*",
+                "-c", f"core.hooksPath={os.devnull}",
+                "-c", "core.fsmonitor=false",
+                *args,
+            ],
             cwd=str(cwd),
             env=env,
             input=input_text,
