@@ -61,7 +61,14 @@ def _run_hook(cmd: list[str], *, sha: str, repo: str, cwd: Path, timeout_s: floa
     return proc.returncode, out[-2000:]
 
 
-def _checkout_sha(mirror_dir: Path, sha: str, dest: Path) -> None:
+def _checkout_sha(
+    mirror_dir: Path,
+    sha: str,
+    dest: Path,
+    *,
+    remote_url: str | None = None,
+    git_token: str | None = None,
+) -> None:
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
         gitconfig = Path(cfg_dir) / "gitconfig"
         gitconfig.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
@@ -72,6 +79,16 @@ def _checkout_sha(mirror_dir: Path, sha: str, dest: Path) -> None:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": str(gitconfig),
         }
+        if git_token:
+            askpass = Path(cfg_dir) / "askpass.sh"
+            askpass.write_text(
+                "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n"
+                "  *) printf '%s\\n' \"$SOV_GIT_TOKEN\" ;;\nesac\n",
+                encoding="utf-8",
+            )
+            os.chmod(askpass, 0o700)
+            env["GIT_ASKPASS"] = str(askpass)
+            env["SOV_GIT_TOKEN"] = git_token
         subprocess.run(
             ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--no-hardlinks", str(mirror_dir), str(dest)],
             env=env, check=True, capture_output=True, text=True, timeout=60,
@@ -81,8 +98,9 @@ def _checkout_sha(mirror_dir: Path, sha: str, dest: Path) -> None:
             cwd=str(dest), env=env, capture_output=True, text=True, check=False, timeout=60,
         )
         if res.returncode != 0:
+            fetch_target = remote_url or "origin"
             subprocess.run(
-                ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", "origin", sha],
+                ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", fetch_target, sha],
                 cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
             )
             subprocess.run(
@@ -149,7 +167,13 @@ def ship_pr(
             deploy_cfg = deploy_config_override
             work_cwd = Path(tmp)
         else:
-            _checkout_sha(Path(mirror_dir), merge_sha, checkout)
+            _checkout_sha(
+                Path(mirror_dir),
+                merge_sha,
+                checkout,
+                remote_url=f"https://github.com/{owner}/{short}.git",
+                git_token=gh.token,
+            )
             deploy_cfg = load_deploy_config(checkout)
             work_cwd = checkout
         if deploy_cfg is None:

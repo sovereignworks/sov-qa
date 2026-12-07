@@ -214,7 +214,6 @@ def author_story(
             "writable_workspace": True,
             "workspace_repo": short,
             "workspace_ref": base_branch,
-            "exclude_family": "anthropic",
             "target_repo": full_repo,
             "target_branch": branch,
             "story_id": story_id,
@@ -223,6 +222,8 @@ def author_story(
         }
         if select:
             call_payload["select"] = select
+        else:
+            call_payload["exclude_family"] = "anthropic"
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         if run.get("state") != "done":
@@ -351,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-api", default="https://api.github.com")
     parser.add_argument("--github-token-file")
     parser.add_argument("--max-rounds", type=int, default=2)
+    parser.add_argument("--select-model")
+    parser.add_argument("--select-family")
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
@@ -358,6 +361,11 @@ def main(argv: list[str] | None = None) -> int:
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None
     story = {"id": args.story_id, "title": args.story_title, "body": args.story_body, "status": "ready"}
+    select: dict[str, str] = {}
+    if args.select_model:
+        select["model"] = args.select_model
+    if args.select_family:
+        select["family"] = args.select_family
     result = author_story(
         story,
         repo_slug=args.repo,
@@ -369,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         gh=gh,
         base_branch=args.base_branch,
         max_rounds=args.max_rounds,
+        select=select or None,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1
