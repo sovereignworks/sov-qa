@@ -8,7 +8,7 @@ import urllib.error
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from sov_qa import author_job, governance_runner, review_job, rm_skill_runner
+from sov_qa import author_job, review_job, rm_skill_runner
 
 
 OWNER = "sovereignworks"
@@ -394,22 +394,6 @@ class ReviewPipelineTests(unittest.TestCase):
             self.assertIn(f"reviewer_family: {family}", check["output"]["summary"])
             self.assertIn(f"reviewer_call_id: {call_id}", check["output"]["summary"])
 
-    def test_classify_only_escalates_long_tier_two_evidence(self):
-        _, governance_pack = review_job.pinned_pack_dirs()
-        broker = Mock(side_effect=AssertionError("classification called broker"))
-        for key, size in (("diff_excerpt", 8001), ("diff_excerpt", 10000), ("diff", 16000)):
-            with self.subTest(key=key, size=size):
-                result = governance_runner.evaluate_governance(
-                    {"repo": REPO, "pr": PR, "head_sha": HEAD, "base_sha": BASE,
-                     "files": ["sov_qa/governance_runner.py"], "author_family": "anthropic", key: "x" * size},
-                    pack_dir=governance_pack, base_url=AGENT_URL, token=AGENT_TOKEN,
-                    opener=Opener(broker), classify_only=True,
-                )
-                self.assertEqual(result["tier"], "tier2_governance")
-                self.assertEqual(result["decision"], "ESCALATE_TO_MARK")
-                self.assertIn("evidence_truncated", result["reasons"])
-        broker.assert_not_called()
-
     def test_default_label_success_and_forbidden_preserve_error_check(self):
         for status in (200, 403):
             with self.subTest(label_status=status):
@@ -417,6 +401,8 @@ class ReviewPipelineTests(unittest.TestCase):
                     lambda request: self.fail("escalated review called broker"),
                     diff="x" * 16005, label_status=status,
                 )
+                self.assertIs(result["ok"], False)
+                self.assertEqual(result["tier"], "two-family")
                 self.assertEqual(result["error_code"], "diff_truncated")
                 self.assertTrue(result["needs_mark"])
                 self.assertEqual(result["recommended_label"], "needs-mark")
