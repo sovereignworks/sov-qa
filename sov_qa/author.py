@@ -43,16 +43,19 @@ def _run_git(
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "LANG": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "SovWorks Author",
         "GIT_AUTHOR_EMAIL": "author@sovereignworks.local",
         "GIT_COMMITTER_NAME": "SovWorks Author",
         "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
     }
-    askpass_dir = None
+    tmp_dir = tempfile.TemporaryDirectory(prefix="sov-gitcfg-")
     try:
+        gitconfig = Path(tmp_dir.name) / "gitconfig"
+        gitconfig.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+        env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         if git_token:
-            askpass_dir = tempfile.TemporaryDirectory(prefix="sov-askpass-")
-            askpass = Path(askpass_dir.name) / "askpass.sh"
+            askpass = Path(tmp_dir.name) / "askpass.sh"
             askpass.write_text(
                 "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n"
                 "  *) printf '%s\\n' \"$SOV_GIT_TOKEN\" ;;\nesac\n",
@@ -62,7 +65,12 @@ def _run_git(
             env["GIT_ASKPASS"] = str(askpass)
             env["SOV_GIT_TOKEN"] = git_token
         proc = subprocess.run(
-            ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
+            [
+                "git", "--literal-pathspecs",
+                "-c", f"core.hooksPath={os.devnull}",
+                "-c", "core.fsmonitor=false",
+                *args,
+            ],
             cwd=str(cwd),
             env=env,
             input=input_text,
@@ -72,8 +80,7 @@ def _run_git(
             timeout=timeout_s,
         )
     finally:
-        if askpass_dir is not None:
-            askpass_dir.cleanup()
+        tmp_dir.cleanup()
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
         if git_token:
@@ -207,7 +214,6 @@ def author_story(
             "writable_workspace": True,
             "workspace_repo": short,
             "workspace_ref": base_branch,
-            "exclude_family": "anthropic",
             "target_repo": full_repo,
             "target_branch": branch,
             "story_id": story_id,
@@ -216,6 +222,8 @@ def author_story(
         }
         if select:
             call_payload["select"] = select
+        else:
+            call_payload["exclude_family"] = "anthropic"
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         if run.get("state") != "done":
@@ -344,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-api", default="https://api.github.com")
     parser.add_argument("--github-token-file")
     parser.add_argument("--max-rounds", type=int, default=2)
+    parser.add_argument("--select-model")
+    parser.add_argument("--select-family")
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
@@ -351,6 +361,11 @@ def main(argv: list[str] | None = None) -> int:
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None
     story = {"id": args.story_id, "title": args.story_title, "body": args.story_body, "status": "ready"}
+    select: dict[str, str] = {}
+    if args.select_model:
+        select["model"] = args.select_model
+    if args.select_family:
+        select["family"] = args.select_family
     result = author_story(
         story,
         repo_slug=args.repo,
@@ -362,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         gh=gh,
         base_branch=args.base_branch,
         max_rounds=args.max_rounds,
+        select=select or None,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1
