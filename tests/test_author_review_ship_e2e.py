@@ -438,5 +438,51 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertNotIn("secret-tok-999", str(ctx.exception))
 
 
+    def test_review_infra_failure_is_retryable_and_attestation_binds_patch_sha(self):
+        head_sha = "b" * 40
+        patch_sha = "c" * 64
+        self.state["prs"][5] = {
+            "number": 5, "title": "Retryable infra",
+            "body": f"Sov-Author-Call-Id: call-auth5\nSov-Base-Sha: {self.base_sha}\nSov-Patch-Sha256: {patch_sha}\n",
+            "head": {"ref": "story/retry5", "sha": head_sha}, "base": {"ref": "main"},
+        }
+        self.state["pr_files"][5] = ["app.py"]
+        self.state["attestations"]["call-auth5"] = {
+            "id": "call-auth5", "state": "done", "family": "openai",
+            "target_repo": "sovereignworks/sov-canary", "target_branch": "story/retry5",
+            "workspace_base_sha": self.base_sha, "workspace_patch_sha256": patch_sha,
+        }
+        ledger = self.base / "retry_ledger.json"
+
+        # 1. Infra failure MUST NOT poison the rework-shopping ledger.
+        self.state["next_agent_responses"] = [{"id": "call-infra1", "state": "failed", "family": "anthropic", "error": "timeout"}]
+        res1 = review_pr(
+            repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
+            agent=self.agent, agile=self.agile, review_id="rr-5", reviewer_id="rev-1", ledger_path=ledger,
+        )
+        self.assertFalse(res1["ok"])
+        self.assertTrue(res1["retryable"])
+        self.assertEqual(res1["reason"], "reviewer_infra_failure")
+        self.assertFalse(ledger.exists())
+
+        # 2. Retry on the SAME SHA succeeds once reviewer recovers.
+        self.state["next_agent_responses"] = [
+            {"id": "call-rev5", "state": "done", "family": "anthropic", "answer": '{"verdict":"APPROVE","summary":"clean","findings":[]}'},
+        ]
+        res2 = review_pr(
+            repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
+            agent=self.agent, agile=self.agile, review_id="rr-5", reviewer_id="rev-1", ledger_path=ledger,
+        )
+        self.assertTrue(res2["approved"], res2)
+
+        # 3. Mismatched patch SHA in broker attestation fails closed.
+        self.state["attestations"]["call-auth5"]["workspace_patch_sha256"] = "d" * 64
+        with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
+            review_pr(
+                repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
+                agent=self.agent, ledger_path=ledger,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

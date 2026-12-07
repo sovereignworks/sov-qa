@@ -27,6 +27,8 @@ SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 REVIEW_CHECK_NAME = "sov-qa/review"
 _CALL_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Author-Call-Id:\s*([A-Za-z0-9_-]{4,64})\s*$")
 _STORY_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Story-Id:\s*([A-Za-z0-9_-]{4,64})\s*$")
+_BASE_SHA_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Base-Sha:\s*([0-9a-f]{40})\s*$")
+_PATCH_SHA_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Patch-Sha256:\s*([0-9a-f]{64})\s*$")
 
 
 def extract_author_call_id(text: str) -> str:
@@ -149,7 +151,8 @@ def review_pr(
     # Verify trusted broker attestation from head commit message first (prevents stale PR body on rework).
     head_commit = gh.get_commit(owner, short, head_sha)
     commit_msg = str((head_commit.get("commit") or {}).get("message") or "")
-    author_call_id = extract_author_call_id(commit_msg or str(pr.get("body") or ""))
+    trailer_src = commit_msg or str(pr.get("body") or "")
+    author_call_id = extract_author_call_id(trailer_src)
     att = agent.get_attestation(author_call_id)
     head_branch = str((pr.get("head") or {}).get("ref") or "")
     att_branch = att.get("target_branch")
@@ -161,6 +164,12 @@ def review_pr(
         or att_branch != head_branch
     ):
         raise PermissionError("invalid_author_attestation")
+    base_match = _BASE_SHA_TRAILER_RE.search(trailer_src)
+    if att.get("workspace_base_sha") and base_match and att["workspace_base_sha"] != base_match.group(1):
+        raise PermissionError("author_attestation_base_sha_mismatch")
+    patch_match = _PATCH_SHA_TRAILER_RE.search(trailer_src)
+    if att.get("workspace_patch_sha256") and patch_match and att["workspace_patch_sha256"] != patch_match.group(1):
+        raise PermissionError("author_attestation_patch_sha_mismatch")
     author_family = str(att.get("family") or "").strip().lower()
     if not author_family:
         raise PermissionError("missing_author_family_in_attestation")
@@ -172,6 +181,7 @@ def review_pr(
 
     seats: list[dict] = []
     used_families: set[str] = {author_family}
+    infra_error = False
     for seat_idx in range(needed):
         payload: dict = {
             "prompt": prompt,
@@ -194,16 +204,37 @@ def review_pr(
 
         run = agent.call_and_wait(payload)
         fam = str(run.get("family") or "").strip().lower()
-        if run.get("state") != "done" or not fam or fam in used_families:
+        if run.get("state") != "done" or not fam:
+            infra_error = True
+            verdict = {
+                "verdict": "INFRA_ERROR",
+                "summary": f"reviewer_infra_failed:{run.get('error') or run.get('state')}",
+                "findings": [f"Reviewer seat {seat_idx + 1} infra failure: state={run.get('state')} error={run.get('error')}"],
+            }
+        elif fam in used_families:
             verdict = {
                 "verdict": "CHANGES_REQUESTED",
-                "summary": f"reviewer_failed_or_same_family:{fam or run.get('error')}",
-                "findings": [f"Reviewer seat {seat_idx + 1} invalid: state={run.get('state')} family={fam}"],
+                "summary": f"reviewer_same_family:{fam}",
+                "findings": [f"Reviewer seat {seat_idx + 1} violated cross-family rule: family={fam}"],
             }
         else:
             used_families.add(fam)
             verdict = parse_verdict_json(str(run.get("answer") or ""))
         seats.append({"call_id": run.get("id"), "family": fam, **verdict})
+
+    if infra_error:
+        # Never poison the rework-shopping ledger or Agile verdict on transient reviewer infra errors.
+        return {
+            "ok": False,
+            "approved": False,
+            "retryable": True,
+            "reason": "reviewer_infra_failure",
+            "repo": full_repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "author_family": author_family,
+            "seats": seats,
+        }
 
     reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != author_family]
     distinct_ok = len(set(reviewer_families)) >= needed
@@ -215,7 +246,7 @@ def review_pr(
     ]
     all_findings: list[str] = []
     for idx, seat in enumerate(seats, 1):
-        summary_lines.append(f"- Seat {idx} (`{seat['family']}`): **{seat['verdict']}** — {seat['summary']}")
+        summary_lines.append(f"- Seat {idx} (`{seat['family']}`, call `{seat.get('call_id')}`): **{seat['verdict']}** — {seat['summary']}")
         all_findings.extend(seat["findings"])
     summary = "\n".join(summary_lines)
 
@@ -283,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-id")
     parser.add_argument("--reviewer-id")
     parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
-    parser.add_argument("--status-mode", choices=("check-run", "commit-status"), default="commit-status")
+    parser.add_argument("--status-mode", choices=("check-run", "commit-status"), default="check-run")
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
