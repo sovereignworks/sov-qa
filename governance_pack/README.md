@@ -15,7 +15,7 @@ No LLM can override Mark on Tier-3 paths.
 
 | Tier | Meaning | Outcome |
 |------|---------|---------|
-| `tier3_mark` | `.github/workflows/**` and paths containing `ruleset`, `branch-protection`, or `branch_protection` | Always `ESCALATE_TO_MARK` with zero LLM calls |
+| `tier3_mark` | `.github/workflows/**`, `.github/actions/**`, `CODEOWNERS` at any path, and paths containing `ruleset`, `branch-protection`, or `branch_protection` | Always `ESCALATE_TO_MARK` with zero LLM calls |
 | `tier2_governance` | Gate code, rules, review and governance packs, gateway checks, dependency and build files, approved behaviour changes, and default-deny paths | Auto-merge after `APPROVE` from two independent non-author AI families via `sov-agent` and green CI |
 | `tier1_auto` | Explicit allow-list source/docs only | `APPROVE`, ready for RM skill + auto-merge |
 

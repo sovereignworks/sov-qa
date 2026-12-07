@@ -22,7 +22,7 @@
     {
       "id": "G4",
       "name": "tier3_always_escalate",
-      "description": "Tier-3 covers only .github/workflows/** and paths containing ruleset, branch-protection, or branch_protection. These paths always return ESCALATE_TO_MARK with zero LLM calls.",
+      "description": "Tier-3 covers .github/workflows/**, .github/actions/**, CODEOWNERS at any path, and paths containing ruleset, branch-protection, or branch_protection. These paths always return ESCALATE_TO_MARK with zero LLM calls.",
       "enforcement": "deterministic"
     },
     {

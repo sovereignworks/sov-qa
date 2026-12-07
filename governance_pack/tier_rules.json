@@ -8,12 +8,13 @@
     "tier1_auto"
   ],
   "tier3_mark": {
-    "description": "Always escalate GitHub workflow, ruleset, and branch-protection changes to Mark.",
+    "description": "Always escalate GitHub workflow, GitHub action, CODEOWNERS, ruleset, and branch-protection changes to Mark.",
     "patterns": [
-      ".github/workflows/**"
+      ".github/workflows/**",
+      ".github/actions/**"
     ],
     "suffixes": [],
-    "basenames": [],
+    "basenames": ["CODEOWNERS"],
     "contains": [
       "ruleset",
       "branch-protection",
