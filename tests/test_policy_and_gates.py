@@ -1,0 +1,203 @@
+"""Real-boundary tests for policy, size_gate, test_gate, and git red_green gate."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from sov_qa.policy import (
+    INTERNAL_FORBIDDEN_REPOS,
+    assert_external_product_repo,
+    check_changed_paths,
+    check_size_gate,
+    load_deploy_config,
+    load_enrolled_repos,
+    load_program_config,
+    required_reviewer_families,
+)
+from sov_qa.red_green import check_red_green
+from sov_qa.test_gate import check_test_file
+
+
+def _git(cwd: Path, *args: str) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@local",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@local",
+    }
+    proc = subprocess.run(["git", *args], cwd=str(cwd), env=env, check=True, text=True, capture_output=True)
+    return proc.stdout.strip()
+
+
+class TestPolicyAndGates(unittest.TestCase):
+    def test_internal_repos_hard_blocked_even_if_in_enrolled_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "enrolled.json"
+            cfg.write_text(json.dumps({"owner": "sovereignworks", "external_product_repos": ["sov-qa"]}), encoding="utf-8")
+            with self.assertRaisesRegex(PermissionError, "internal_repo_forbidden"):
+                load_enrolled_repos(cfg)
+
+            cfg.write_text(json.dumps({"owner": "sovereignworks", "external_product_repos": ["sov-canary", "my-app"]}), encoding="utf-8")
+            enrolled = load_enrolled_repos(cfg)
+            self.assertEqual(assert_external_product_repo("sov-canary", enrolled), ("sovereignworks", "sov-canary"))
+            self.assertEqual(assert_external_product_repo("sovereignworks/my-app", enrolled), ("sovereignworks", "my-app"))
+            for internal in INTERNAL_FORBIDDEN_REPOS:
+                with self.assertRaisesRegex(PermissionError, "internal_repo_forbidden"):
+                    assert_external_product_repo(internal, {"owner": "sovereignworks", "external_product_repos": (internal,)})
+            with self.assertRaisesRegex(PermissionError, "repo_not_enrolled"):
+                assert_external_product_repo("unknown-repo", enrolled)
+
+    def test_protected_paths_and_sensitive_family_count(self):
+        self.assertEqual(check_changed_paths(["app/main.py", "tests/test_main.py"]), ["app/main.py", "tests/test_main.py"])
+        self.assertEqual(required_reviewer_families(["app/main.py", "tests/test_main.py"]), 1)
+        self.assertEqual(required_reviewer_families(["app/auth_middleware.py"]), 2)
+        self.assertEqual(required_reviewer_families(["pyproject.toml"]), 2)
+        for bad in (
+            ".github/workflows/ci.yml",
+            ".sovworks/deploy.toml",
+            "sov_qa/policy.py",
+            "sov-program.toml",
+            "skills/author.md",
+            "../escape.py",
+            "/etc/passwd",
+            r".github\workflows\ci.yml",
+        ):
+            with self.assertRaises(PermissionError):
+                check_changed_paths([bad])
+
+    def test_size_gate_enforces_file_src_and_test_caps(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sov-program.toml").write_text(
+                '[program]\nname = "demo"\n[limits]\nmax_file_lines = 10\nmax_src_lines = 15\nmax_test_lines = 12\n',
+                encoding="utf-8",
+            )
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg" / "a.py").write_text("x = 1\n" * 8, encoding="utf-8")
+            (root / "tests" / "test_a.py").write_text("y = 1\n" * 8, encoding="utf-8")
+            ok_rep = check_size_gate(root)
+            self.assertTrue(ok_rep["ok"])
+            self.assertEqual(ok_rep["src_lines"], 8)
+            self.assertEqual(ok_rep["test_lines"], 8)
+
+            # Exceed per-file cap and total src cap
+            (root / "pkg" / "b.py").write_text("z = 2\n" * 12, encoding="utf-8")
+            bad_rep = check_size_gate(root)
+            self.assertFalse(bad_rep["ok"])
+            joined = "\n".join(bad_rep["violations"])
+            self.assertIn("file_cap_exceeded: pkg/b.py", joined)
+            self.assertIn("src_cap_exceeded", joined)
+
+    def test_program_and_deploy_config_loaders(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "sov-program.toml").write_text(
+                '[program]\nname = "canary"\n[commands]\ntest = ["python3", "-m", "unittest"]\nsetup = ["true"]\n',
+                encoding="utf-8",
+            )
+            cfg = load_program_config(root)
+            self.assertEqual(cfg["commands"]["test"], ["python3", "-m", "unittest"])
+            self.assertEqual(cfg["commands"]["setup"], ["true"])
+            self.assertIsNone(load_deploy_config(root))
+
+            (root / ".sovworks").mkdir()
+            (root / ".sovworks" / "deploy.toml").write_text(
+                'environment = "uat"\ndeploy_cmd = ["./deploy.sh", "{sha}"]\nsmoke_cmd = ["./smoke.sh", "{sha}"]\n',
+                encoding="utf-8",
+            )
+            dcfg = load_deploy_config(root)
+            self.assertEqual(dcfg["environment"], "uat")
+            self.assertEqual(dcfg["deploy_cmd"], ["./deploy.sh", "{sha}"])
+
+    def test_ast_test_gate_catches_fake_tests_and_accepts_real_tests(self):
+        with tempfile.TemporaryDirectory() as td:
+            good = Path(td) / "test_good.py"
+            good.write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_math(self):\n"
+                "        self.assertEqual(2 + 2, 4)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_test_file(good), [])
+
+            bad = Path(td) / "test_bad.py"
+            bad.write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_empty(self):\n"
+                "        pass\n"
+                "    def test_tautology(self):\n"
+                "        self.assertTrue(True)\n"
+                "    @unittest.skip('')\n"
+                "    def test_skipped(self):\n"
+                "        self.assertEqual(1, 2)\n",
+                encoding="utf-8",
+            )
+            findings = "\n".join(check_test_file(bad))
+            self.assertIn("missing_real_assertion", findings)
+            self.assertIn("tautological_assertion", findings)
+            self.assertIn("unjustified_skip", findings)
+
+    def test_red_green_gate_with_real_git_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom calc import add\n"
+                "class C(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(add(0, 0), 0)\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # Fix bug AND add test that fails on base, passes on head
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (repo / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom calc import add\n"
+                "class C(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(add(0, 0), 0)\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "fix add")
+            res = check_red_green(repo, base_sha, [sys.executable, "-m", "unittest", "discover", "-s", "tests"])
+            self.assertTrue(res["ok"], res)
+            self.assertNotEqual(res["base_rc"], 0)
+            self.assertEqual(res["head_rc"], 0)
+
+            # Negative proof: test that already passes on base fails red-green gate!
+            _git(repo, "checkout", "-b", "weak", base_sha)
+            (repo / "tests" / "test_weak.py").write_text(
+                "import unittest\nfrom calc import add\n"
+                "class W(unittest.TestCase):\n"
+                "    def test_still_zero(self):\n"
+                "        self.assertEqual(add(5, 5), 0)\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "weak test")
+            bad = check_red_green(repo, base_sha, [sys.executable, "-m", "unittest", "discover", "-s", "tests"])
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["reason"], "tests_passed_on_base_not_red")
+
+
+if __name__ == "__main__":
+    unittest.main()

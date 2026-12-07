@@ -1,0 +1,254 @@
+"""Canonical security policy, external-product repo gating, config loaders, and size_gate."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+# Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.
+INTERNAL_FORBIDDEN_REPOS = frozenset({
+    "sov-qa",
+    "sov-agent",
+    "sov-agile",
+    "gateway-checks",
+    "sov-client",
+    "sov-console",
+})
+
+# Single canonical protected-path policy shared by author, review, and ship.
+PROTECTED_PREFIXES = (
+    ".github/",
+    ".sovworks/",
+    ".sov-qa/",
+    "sov_qa/",
+    "governance_pack/",
+    "review_pack/",
+    "rules/",
+    "skills/",
+)
+PROTECTED_EXACT = frozenset({
+    "sov-program.toml",
+    "CODEOWNERS",
+    ".gitattributes",
+})
+
+# Sensitive paths requiring 2 distinct non-author model families in review.
+SENSITIVE_TOKENS = (
+    "auth",
+    "security",
+    "secret",
+    "crypto",
+    "permission",
+    "migration",
+    "migrations/",
+    "dockerfile",
+    "pyproject.toml",
+    "package.json",
+    "package-lock.json",
+    "requirements.txt",
+)
+
+DEFAULT_ENROLLED_REPOS_PATH = Path("/etc/sovworks/enrolled-repos.json")
+_REPO_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", re.ASCII)
+
+
+def parse_repo_slug(repo: str, default_owner: str = "sovereignworks") -> tuple[str, str]:
+    """Return (owner, name) after strict validation."""
+    if not isinstance(repo, str) or not repo.strip() or len(repo) > 128:
+        raise ValueError("invalid_repo_name")
+    parts = repo.strip().split("/")
+    if len(parts) == 1:
+        owner, name = default_owner, parts[0]
+    elif len(parts) == 2:
+        owner, name = parts
+    else:
+        raise ValueError("invalid_repo_name")
+    for seg in (owner, name):
+        if seg in (".", "..") or _REPO_SEG_RE.fullmatch(seg) is None:
+            raise ValueError("invalid_repo_name")
+    return owner, name
+
+
+def load_enrolled_repos(path: str | Path = DEFAULT_ENROLLED_REPOS_PATH) -> dict:
+    """Load external product repo enrollment config."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("invalid_enrolled_repos_config")
+    owner = str(raw.get("owner") or "sovereignworks").strip()
+    if _REPO_SEG_RE.fullmatch(owner) is None:
+        raise ValueError("invalid_enrolled_owner")
+    repos = raw.get("external_product_repos")
+    if not isinstance(repos, list) or not all(isinstance(r, str) for r in repos):
+        raise ValueError("invalid_external_product_repos")
+    cleaned: list[str] = []
+    for entry in repos:
+        _, short = parse_repo_slug(entry, default_owner=owner)
+        if short.lower() in INTERNAL_FORBIDDEN_REPOS:
+            raise PermissionError(f"internal_repo_forbidden:{short}")
+        cleaned.append(short)
+    return {"owner": owner, "external_product_repos": tuple(cleaned)}
+
+
+def assert_external_product_repo(repo: str, enrolled: dict) -> tuple[str, str]:
+    """Enforce that repo is an enrolled external product and NEVER an internal SovWorks repo."""
+    owner, short = parse_repo_slug(repo, default_owner=enrolled.get("owner", "sovereignworks"))
+    if short.lower() in INTERNAL_FORBIDDEN_REPOS:
+        raise PermissionError(f"internal_repo_forbidden:{short}")
+    allowed = {r.lower() for r in enrolled.get("external_product_repos", ())}
+    if short.lower() not in allowed:
+        raise PermissionError(f"repo_not_enrolled:{owner}/{short}")
+    return owner, short
+
+
+def normalize_rel_path(path: str) -> str:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("invalid_path")
+    norm = path.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        raise PermissionError(f"absolute_path_forbidden:{path}")
+    parts = [p for p in norm.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise PermissionError(f"path_traversal_forbidden:{path}")
+    return "/".join(parts)
+
+
+def is_protected_path(path: str) -> bool:
+    norm = normalize_rel_path(path)
+    low = norm.lower()
+    if norm in PROTECTED_EXACT or low in {p.lower() for p in PROTECTED_EXACT}:
+        return True
+    return any(low.startswith(prefix) for prefix in PROTECTED_PREFIXES)
+
+
+def check_changed_paths(paths: list[str] | tuple[str, ...]) -> list[str]:
+    """Validate changed paths and raise PermissionError on any protected or unsafe path."""
+    if not paths:
+        raise ValueError("no_changed_files")
+    normalized: list[str] = []
+    for raw in paths:
+        norm = normalize_rel_path(raw)
+        if is_protected_path(norm):
+            raise PermissionError(f"protected_path_forbidden:{norm}")
+        normalized.append(norm)
+    return normalized
+
+
+def is_sensitive_path(path: str) -> bool:
+    low = normalize_rel_path(path).lower()
+    return any(tok in low for tok in SENSITIVE_TOKENS)
+
+
+def required_reviewer_families(paths: list[str] | tuple[str, ...]) -> int:
+    return 2 if any(is_sensitive_path(p) for p in paths) else 1
+
+
+def load_program_config(repo_dir: str | Path) -> dict:
+    """Load sov-program.toml ([limits] and [commands]) with safe defaults."""
+    cfg_path = Path(repo_dir) / "sov-program.toml"
+    data = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    limits = data.get("limits", {})
+    commands = data.get("commands", {})
+    default_test = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"]
+    test_cmd = commands.get("test", default_test)
+    if not isinstance(test_cmd, list) or not test_cmd or not all(isinstance(x, str) for x in test_cmd):
+        raise ValueError("invalid_program_test_command")
+    setup_cmd = commands.get("setup")
+    if setup_cmd is not None and (not isinstance(setup_cmd, list) or not all(isinstance(x, str) for x in setup_cmd)):
+        raise ValueError("invalid_program_setup_command")
+    return {
+        "name": str(data.get("program", {}).get("name") or Path(repo_dir).name),
+        "limits": {
+            "max_file_lines": int(limits.get("max_file_lines", 500)),
+            "max_src_lines": int(limits.get("max_src_lines", 2500)),
+            "max_test_lines": int(limits.get("max_test_lines", 1500)),
+        },
+        "commands": {
+            "setup": setup_cmd,
+            "test": test_cmd,
+            "lint": commands.get("lint"),
+            "build": commands.get("build"),
+        },
+    }
+
+
+def load_deploy_config(repo_dir: str | Path) -> dict | None:
+    """Load .sovworks/deploy.toml if present."""
+    path = Path(repo_dir) / ".sovworks" / "deploy.toml"
+    if not path.is_file():
+        return None
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    deploy_cmd = data.get("deploy_cmd")
+    smoke_cmd = data.get("smoke_cmd")
+    for label, cmd in (("deploy_cmd", deploy_cmd), ("smoke_cmd", smoke_cmd)):
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            raise ValueError(f"invalid_{label}")
+    return {
+        "environment": str(data.get("environment") or "uat"),
+        "deploy_cmd": deploy_cmd,
+        "smoke_cmd": smoke_cmd,
+        "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)),
+        "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
+    }
+
+
+def _count_lines(path: Path) -> int:
+    with path.open("r", encoding="utf-8") as handle:
+        return sum(1 for _ in handle)
+
+
+def check_size_gate(repo_dir: str | Path) -> dict:
+    """Enforce sov-program.toml file, src, and test LOC caps as a blocking gate."""
+    root = Path(repo_dir).resolve()
+    cfg = load_program_config(root)
+    limits = cfg["limits"]
+    src_lines, test_lines = 0, 0
+    violations: list[str] = []
+    skip_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".ruff_cache", "build", "dist"}
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs and not d.endswith(".egg-info")]
+        for name in sorted(filenames):
+            if not name.endswith(".py"):
+                continue
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            lines = _count_lines(full)
+            if lines > limits["max_file_lines"]:
+                violations.append(f"file_cap_exceeded: {rel} has {lines} lines (limit {limits['max_file_lines']})")
+            if rel.startswith("tests/"):
+                test_lines += lines
+            else:
+                src_lines += lines
+
+    if src_lines > limits["max_src_lines"]:
+        violations.append(f"src_cap_exceeded: {src_lines} lines (limit {limits['max_src_lines']})")
+    if test_lines > limits["max_test_lines"]:
+        violations.append(f"test_cap_exceeded: {test_lines} lines (limit {limits['max_test_lines']})")
+    return {
+        "ok": not violations,
+        "src_lines": src_lines,
+        "test_lines": test_lines,
+        "limits": limits,
+        "violations": violations,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sov-qa-policy")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sg = sub.add_parser("size-gate")
+    sg.add_argument("--repo", default=".")
+    args = parser.parse_args(argv)
+    if args.cmd == "size-gate":
+        report = check_size_gate(args.repo)
+        print(json.dumps(report, indent=2))
+        return 0 if report["ok"] else 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

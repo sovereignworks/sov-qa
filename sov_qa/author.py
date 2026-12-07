@@ -1,0 +1,281 @@
+"""Real writable-workspace authoring loop for enrolled external product repos."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .http_util import (
+    AgentClient,
+    AgileClient,
+    GitHubClient,
+    load_token_file,
+    validate_branch,
+    validate_sha,
+)
+from .policy import (
+    DEFAULT_ENROLLED_REPOS_PATH,
+    assert_external_product_repo,
+    check_changed_paths,
+    load_enrolled_repos,
+    load_program_config,
+)
+
+SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+
+
+def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeout_s: float = 120.0) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "SovWorks Author",
+        "GIT_AUTHOR_EMAIL": "author@sovereignworks.local",
+        "GIT_COMMITTER_NAME": "SovWorks Author",
+        "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
+    }
+    proc = subprocess.run(
+        ["git", "-c", f"core.hooksPath={os.devnull}", *args],
+        cwd=str(cwd),
+        env=env,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[:400]
+        raise RuntimeError(f"git_failed:{' '.join(args[:3])}:{detail}")
+    return proc.stdout
+
+
+def _run_local_tests(repo_dir: Path, cfg: dict, *, timeout_s: float = 180.0) -> tuple[int, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "HOME": str(repo_dir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    setup_cmd = cfg["commands"].get("setup")
+    if setup_cmd:
+        proc = subprocess.run(setup_cmd, cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s)
+        if proc.returncode != 0:
+            return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
+    proc = subprocess.run(
+        cfg["commands"]["test"], cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
+    )
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return proc.returncode, out[-2000:]
+
+
+def _author_prompt(story: dict, repo_slug: str, skill_text: str, feedback: str = "") -> str:
+    parts = [
+        skill_text.strip(),
+        f"\nTarget external product repo: {repo_slug}",
+        f"Story ID: {story['id']}",
+        f"Title: {story.get('title', '')}",
+        f"Description:\n{story.get('body', '')}",
+    ]
+    if feedback:
+        parts.append(f"\nPrevious attempt failed local verification. Fix these exact issues:\n{feedback}")
+    parts.append(
+        "\nEdit the repo files directly, run the test suite from sov-program.toml (or unittest), "
+        "verify all tests pass, and summarize your changes."
+    )
+    return "\n".join(parts)
+
+
+def author_story(
+    story: dict,
+    *,
+    repo_slug: str,
+    mirror_dir: str | Path,
+    push_url: str,
+    enrolled: dict,
+    agent: AgentClient,
+    agile: AgileClient | None = None,
+    gh: GitHubClient | None = None,
+    base_branch: str = "main",
+    max_rounds: int = 2,
+    pr_number: int | None = None,
+    select: dict | None = None,
+) -> dict:
+    """Author a story in a real writable bwrap workspace, run tests locally, then commit/push/PR."""
+    owner, short = assert_external_product_repo(repo_slug, enrolled)
+    full_repo = f"{owner}/{short}"
+    validate_branch(base_branch)
+    story_id = str(story["id"])
+    branch = validate_branch(f"story/{story_id[:12]}")
+    skill_path = SKILLS_DIR / "author.md"
+    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    feedback = ""
+    last_error = "author_failed"
+
+    for round_idx in range(1, max_rounds + 1):
+        prompt = _author_prompt(story, full_repo, skill_text, feedback=feedback)
+        call_payload = {
+            "prompt": prompt,
+            "input_tiers": ["external_ok"],
+            "writable_workspace": True,
+            "workspace_repo": short,
+            "workspace_ref": base_branch,
+            "exclude_family": "anthropic",
+            "target_repo": full_repo,
+            "target_branch": branch,
+            "story_id": story_id,
+            "timeout_s": 600,
+            "wait_s": 60,
+        }
+        if select:
+            call_payload["select"] = select
+        run = agent.call_and_wait(call_payload)
+        call_id = str(run.get("id") or "")
+        if run.get("state") != "done":
+            last_error = f"agent_call_failed:{run.get('error') or run.get('state')}"
+            feedback = last_error
+            continue
+
+        patch = str(run.get("workspace_patch") or "")
+        changed_files = list(run.get("changed_files") or [])
+        if not patch.strip() or not changed_files:
+            last_error = "empty_workspace_patch"
+            feedback = "No file changes were produced. Implement the story and add tests."
+            continue
+
+        # Policy gate BEFORE touching git checkout or pushing.
+        safe_files = check_changed_paths(changed_files)
+
+        with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
+            work = Path(tmp) / short
+            _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
+            _run_git(work, ["checkout", "-B", branch, f"origin/{base_branch}"])
+            _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
+
+            cfg = load_program_config(work)
+            rc, test_out = _run_local_tests(work, cfg)
+            patch_sha = hashlib.sha256(patch.encode("utf-8")).hexdigest()
+            if agile is not None:
+                agile.rpc(
+                    "record_evidence",
+                    story_id=story_id,
+                    kind="test",
+                    passed=(rc == 0),
+                    summary=f"author round {round_idx} local test rc={rc}",
+                    exit_code=rc,
+                    artifact_sha256=patch_sha,
+                )
+            if rc != 0:
+                last_error = f"local_tests_failed_rc_{rc}"
+                feedback = test_out
+                continue
+
+            _run_git(work, ["add", "--", *safe_files])
+            msg = (
+                f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
+                f"Sov-Story-Id: {story_id}\n"
+                f"Sov-Author-Call-Id: {call_id}\n"
+            )
+            _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
+            commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
+            _run_git(work, ["remote", "set-url", "origin", push_url])
+            _run_git(work, ["push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"])
+
+        pr_url = ""
+        if gh is not None and pr_number is None:
+            pr_body = (
+                f"Automated external-product change for story `{story_id}`.\n\n"
+                f"Sov-Story-Id: {story_id}\n"
+                f"Sov-Author-Call-Id: {call_id}\n"
+                f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
+            )
+            pr = gh.create_pr(
+                owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"),
+                body=pr_body, head=branch, base=base_branch,
+            )
+            pr_number = int(pr["number"])
+            pr_url = str(pr.get("html_url") or "")
+
+        review_req = None
+        if agile is not None:
+            cur_status = story.get("status")
+            if cur_status == "ready":
+                agile.rpc("transition_story", story_id=story_id, new_status="in_progress")
+                cur_status = "in_progress"
+            if cur_status == "in_progress":
+                agile.rpc("transition_story", story_id=story_id, new_status="in_review")
+            review_req = agile.rpc("request_review", story_id=story_id, target_sha=commit_sha)
+
+        return {
+            "ok": True,
+            "repo": full_repo,
+            "story_id": story_id,
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "call_id": call_id,
+            "changed_files": safe_files,
+            "pr_number": pr_number,
+            "pr_url": pr_url,
+            "review_id": (review_req or {}).get("id") if isinstance(review_req, dict) else None,
+            "rounds": round_idx,
+        }
+
+    if gh is not None and pr_number is not None:
+        gh.add_labels(owner, short, pr_number, ["needs-mark"])
+    return {
+        "ok": False,
+        "repo": full_repo,
+        "story_id": story_id,
+        "reason": "max_rework_rounds_exceeded",
+        "last_error": last_error,
+        "rounds": max_rounds,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sov-qa-author")
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--story-id", required=True)
+    parser.add_argument("--story-title", required=True)
+    parser.add_argument("--story-body", default="")
+    parser.add_argument("--mirror-dir", required=True)
+    parser.add_argument("--push-url", required=True)
+    parser.add_argument("--base-branch", default="main")
+    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
+    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
+    parser.add_argument("--agent-token-file", required=True)
+    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
+    parser.add_argument("--agile-token-file")
+    parser.add_argument("--github-api", default="https://api.github.com")
+    parser.add_argument("--github-token-file")
+    parser.add_argument("--max-rounds", type=int, default=2)
+    args = parser.parse_args(argv)
+
+    enrolled = load_enrolled_repos(args.enrolled_repos)
+    agent = AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url)
+    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
+    gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None
+    story = {"id": args.story_id, "title": args.story_title, "body": args.story_body, "status": "ready"}
+    result = author_story(
+        story,
+        repo_slug=args.repo,
+        mirror_dir=args.mirror_dir,
+        push_url=args.push_url,
+        enrolled=enrolled,
+        agent=agent,
+        agile=agile,
+        gh=gh,
+        base_branch=args.base_branch,
+        max_rounds=args.max_rounds,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
