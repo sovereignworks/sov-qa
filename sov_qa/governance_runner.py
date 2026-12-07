@@ -1355,6 +1355,16 @@ def evaluate_governance(
             )
 
     if classify_only:
+        if any(
+            isinstance(value, str) and len(value) > _MAX_EVIDENCE_CHARS
+            for value in (context.get("diff"), context.get("diff_excerpt"))
+        ):
+            return _finalize_verdict(
+                _verdict("ESCALATE_TO_MARK", "tier2_governance", ["G2"], ["evidence_truncated"],
+                         escalate_reason="evidence_truncated", author_family=author_family,
+                         policies_checked=[*policies_checked, "G2"], **binding),
+                pack,
+            )
         handoff_reasons = list(reasons)
         if "needs_two_family_review" not in handoff_reasons:
             handoff_reasons.append("needs_two_family_review")

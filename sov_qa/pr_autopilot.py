@@ -792,9 +792,17 @@ def run_pr_autopilot(
             "owner": owner, "repo": repo, "pr": pr,
             "head_sha": head_sha, "base_sha": base_sha, "ci": ci, "governance": gov_res,
         }
-    if tier == "tier3_mark":
+    if tier == "tier3_mark" or gov_decision == "ESCALATE_TO_MARK":
+        esc_reason = "tier3_mark"
+        if tier != "tier3_mark":
+            verdict = gov_verdict if isinstance(gov_verdict, dict) else gov_res
+            esc_reason = verdict.get("escalate_reason") or (
+                "evidence_truncated" if "evidence_truncated" in (verdict.get("reasons") or ())
+                else "escalate_to_mark"
+            )
         result: dict[str, Any] = {
-            "done": False, "action": "escalate_to_mark", "reason": "tier3_mark",
+            "done": False, "ok": False, "action": "escalate_to_mark", "reason": esc_reason,
+            "needs_mark": True, "recommended_label": "needs-mark",
             "owner": owner, "repo": repo, "pr": pr,
             "head_sha": head_sha, "base_sha": base_sha,
             "tier": tier, "ci": ci, "governance": gov_res,

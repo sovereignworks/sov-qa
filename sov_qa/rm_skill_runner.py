@@ -518,11 +518,42 @@ def _selection(select: dict | None) -> dict | None:
     if (
         type(select) is not dict
         or not select
-        or set(select) - {"client", "service", "model", "lane", "lane_key", "review_tier", "capability"}
+        or set(select) - {"client", "service", "model", "family", "lane", "lane_key", "review_tier", "capability"}
         or any(type(value) is not str or not value.strip() for value in select.values())
     ):
         raise ReviewSkillError("invalid_selection")
     return dict(select)
+
+
+def _sanitize_error_detail(text: str, token: str, *, limit: int = 160) -> str:
+    def redact(value: str) -> str:
+        if token:
+            value = value.replace(token, "[redacted]")
+        value = re.sub(r"(?:Bearer|Basic)\s+\S+", " ", value, flags=re.IGNORECASE)
+        return re.sub(r"https?://\S+", " ", value, flags=re.IGNORECASE)
+
+    text = redact(text)
+    text = "".join(
+        "" if cat == "Cf" or (cat == "Cc" and not char.isspace()) else " " if cat == "Cc" else char
+        for char in text
+        for cat in (unicodedata.category(char),)
+    )
+    text = redact(text)
+    return " ".join(text.split())[:limit]
+
+
+def _extract_http_error_detail(raw: bytes, token: str) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        if re.search(r"<\s*(?:[!?]|/?[a-z][\w:-]*(?:\s|/?>))", text, flags=re.IGNORECASE):
+            return ""
+        return _sanitize_error_detail(text, token)
+    if not isinstance(value, dict):
+        return ""
+    fields = (value.get(key) for key in ("error", "error_code", "message", "detail"))
+    return _sanitize_error_detail(" ".join(field for field in fields if isinstance(field, str)), token)
 
 
 def call_sov_agent(
@@ -562,6 +593,12 @@ def call_sov_agent(
         raise ReviewSkillError("invalid_exclude_families")
     selected = _selection(select)
     excluded = {family.strip().casefold() for family in exclude_families}
+    if (
+        selected is not None
+        and isinstance(selected.get("family"), str)
+        and selected["family"].strip().casefold() in excluded
+    ):
+        raise ReviewSkillError("invalid_selection")
     payload: dict[str, Any]
     if api_mode == "v1":
         payload = {
@@ -594,6 +631,39 @@ def call_sov_agent(
     if not callable(open_request):
         raise ReviewSkillError("invalid_opener")
     deadline = time.monotonic() + timeout
+
+    def safe_diagnostic(text):
+        # A broker or transport can echo the submitted prompt in an error.
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from strings(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    yield from strings(item)
+
+        diagnostic = _sanitize_error_detail(text, token, limit=len(text))
+        if "\ufffd" in diagnostic:
+            return ""
+        for value in strings(payload):
+            for part in (value, *value.splitlines()):
+                for form in (part, json.dumps(part, ensure_ascii=True)[1:-1]):
+                    normalized = _sanitize_error_detail(form, token, limit=len(form))
+                    if (
+                        (len(normalized) >= 16 and normalized in diagnostic)
+                        or (len(diagnostic) >= 24 and diagnostic in normalized)
+                    ):
+                        return ""
+                    if len(normalized) > 160 and normalized[:160] in diagnostic:
+                        return ""
+                    if len(normalized) >= 16 and any(
+                        diagnostic.endswith(normalized[:length])
+                        for length in range(16, min(160, len(normalized)) + 1)
+                    ):
+                        return ""
+        return diagnostic[:160]
 
     def request(url: str, body: bytes | None) -> dict:
         remaining = deadline - time.monotonic()
@@ -631,12 +701,28 @@ def call_sov_agent(
         except ReviewSkillError:
             raise
         except urllib.error.HTTPError as exc:
-            exc.close()
-            raise ReviewSkillError("http_refused") from None
+            try:
+                try:
+                    raw_err = exc.read(4096)
+                finally:
+                    exc.close()
+            except Exception:
+                raw_err = b""
+            status = getattr(exc, "code", None)
+            detail = _extract_http_error_detail(raw_err, token) if isinstance(raw_err, bytes) else ""
+            detail = safe_diagnostic(detail)
+            msg = "http_refused"
+            if isinstance(status, int):
+                msg += f":{status}"
+            if detail:
+                msg += f": {detail}"
+            raise ReviewSkillError(msg) from None
         except (TimeoutError,):
             raise ReviewSkillError("review_timeout") from None
-        except Exception:
-            raise ReviewSkillError("service_request_failed") from None
+        except Exception as exc:
+            detail = safe_diagnostic(str(exc))
+            code = f"service_request_failed:{type(exc).__name__}"
+            raise ReviewSkillError(f"{code}: {detail}" if detail else code) from None
 
     response = request(
         base + "/v1/calls",
@@ -691,6 +777,12 @@ def call_sov_agent(
                 raise ReviewSkillError("missing_reviewer_family")
             if served.casefold() in excluded:
                 raise ReviewSkillError("excluded_reviewer_family")
+            if (
+                selected is not None
+                and isinstance(selected.get("family"), str)
+                and served.casefold() != selected["family"].strip().casefold()
+            ):
+                raise ReviewSkillError("reviewer_family_changed")
             answers = []
             if "answer" in response and response["answer"] is not None:
                 answers.append(response["answer"])
