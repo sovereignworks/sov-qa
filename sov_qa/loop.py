@@ -69,52 +69,57 @@ def run_active_sprint(
         if story.get("status") in ("verified", "done"):
             continue
         sid = story["id"]
-        lint = agile.rpc("lint_story", story_id=sid)
-        if not lint.get("ok"):
-            agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"story_lint_failed:{sid}")
-            return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": "story_lint_failed", "lint": lint, "processed": processed}
+        try:
+            lint = agile.rpc("lint_story", story_id=sid)
+            if not lint.get("ok"):
+                agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"story_lint_failed:{sid}")
+                return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": "story_lint_failed", "lint": lint, "processed": processed}
 
-        if story.get("status") == "backlog":
-            agile.rpc("transition_story", story_id=sid, new_status="ready")
-            story = {**story, "status": "ready"}
+            if story.get("status") == "backlog":
+                agile.rpc("transition_story", story_id=sid, new_status="ready")
+                story = {**story, "status": "ready"}
 
-        auth = author_story(
-            story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url,
-            enrolled=enrolled, agent=agent, agile=agile, gh=gh_builder, select=select, require_bwrap=require_bwrap,
-        )
-        if not auth.get("ok"):
-            agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"author_failed:{sid}")
-            return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": auth.get("reason"), "author": auth, "processed": processed}
-
-        if not _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s):
-            agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"ci_failed:{sid}")
-            return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": "ci_failed", "pr_number": auth["pr_number"], "processed": processed}
-
-        rev = review_pr(
-            repo_slug=repo_slug, pr_number=auth["pr_number"], enrolled=enrolled, gh=gh_reviewer,
-            agent=agent, agile=agile, review_id=auth.get("review_id"), reviewer_id=reviewer_id,
-            ledger_path=ledger_path, status_mode="check-run",
-        )
-        if not rev.get("approved"):
-            agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"review_not_approved:{sid}")
-            return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": rev.get("reason") or "changes_requested", "review": rev, "processed": processed}
-
-        shipped = ship_pr(
-            repo_slug=repo_slug, pr_number=auth["pr_number"], enrolled=enrolled, gh=gh_builder,
-            mirror_dir=mirror_dir, required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
-            agile=agile, story_id=sid, review_id=auth.get("review_id"), require_review_status=False,
-        )
-        if not shipped.get("delivered"):
-            agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"ship_failed:{sid}")
-            return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": shipped.get("reason"), "ship": shipped, "processed": processed}
-
-        oracle_res = None
-        if uat_url:
-            oracle_res = run_oracle(
-                repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=agile,
-                story_id=sid, delivery_id=shipped.get("delivery_id"), author_family=rev.get("author_family"), plan_out=plan_out,
+            auth = author_story(
+                story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url,
+                enrolled=enrolled, agent=agent, agile=agile, gh=gh_builder, select=select, require_bwrap=require_bwrap,
             )
-        processed.append({"story_id": sid, "pr_number": auth["pr_number"], "merge_sha": shipped["merge_sha"], "delivery_id": shipped.get("delivery_id"), "oracle": oracle_res})
+            if not auth.get("ok"):
+                agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"author_failed:{sid}")
+                return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": auth.get("reason"), "author": auth, "processed": processed}
+
+            if not _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s):
+                agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"ci_failed:{sid}")
+                return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": "ci_failed", "pr_number": auth["pr_number"], "processed": processed}
+
+            rev = review_pr(
+                repo_slug=repo_slug, pr_number=auth["pr_number"], enrolled=enrolled, gh=gh_reviewer,
+                agent=agent, agile=agile, review_id=auth.get("review_id"), reviewer_id=reviewer_id,
+                ledger_path=ledger_path, status_mode="check-run",
+            )
+            if not rev.get("approved"):
+                agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"review_not_approved:{sid}")
+                return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": rev.get("reason") or "changes_requested", "review": rev, "processed": processed}
+
+            shipped = ship_pr(
+                repo_slug=repo_slug, pr_number=auth["pr_number"], enrolled=enrolled, gh=gh_builder,
+                mirror_dir=mirror_dir, required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
+                agile=agile, story_id=sid, review_id=auth.get("review_id"), require_review_status=False,
+            )
+            if not shipped.get("delivered"):
+                agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"ship_failed:{sid}")
+                return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": shipped.get("reason"), "ship": shipped, "processed": processed}
+
+            agile.rpc("transition_story", story_id=sid, new_status="verified")
+            oracle_res = None
+            if uat_url:
+                oracle_res = run_oracle(
+                    repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=agile,
+                    story_id=sid, delivery_id=shipped.get("delivery_id"), author_family=rev.get("author_family"), plan_out=plan_out,
+                )
+            processed.append({"story_id": sid, "pr_number": auth["pr_number"], "merge_sha": shipped["merge_sha"], "delivery_id": shipped.get("delivery_id"), "oracle": oracle_res})
+        except Exception as exc:  # noqa: BLE001
+            agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"exception:{type(exc).__name__}:{sid}")
+            return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": sid, "reason": f"exception:{type(exc).__name__}:{exc}", "processed": processed}
 
     return {"ok": True, "sprint_id": sprint_id, "completed_count": len(processed), "processed": processed}
 

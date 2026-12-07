@@ -109,6 +109,9 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             self.assertFalse(res["passed"])
             self.assertTrue(res["freeze"]["frozen"])
             self.assertEqual([op for op, _ in ops], ["record_evidence", "record_observation", "propose_feedback_story"])
+            obs_args = ops[1][1]
+            self.assertEqual(obs_args["kind"], "feedback")
+            self.assertEqual(obs_args["severity"], "blocker")
             self.assertEqual(len(res["filed_feedback_stories"]), 1)
 
     def test_plan_audit_and_loop_only_run_approved_active_sprints_and_pause_on_lint(self):

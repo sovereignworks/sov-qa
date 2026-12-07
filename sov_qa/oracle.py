@@ -19,6 +19,20 @@ from .policy import (
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 MAX_FEEDBACK_DEFECTS = 5
+_SEVERITY_MAP = {
+    "critical": "blocker",
+    "blocker": "blocker",
+    "high": "blocker",
+    "medium": "warn",
+    "warn": "warn",
+    "warning": "warn",
+    "low": "info",
+    "info": "info",
+}
+
+
+def _map_severity(raw: object) -> str:
+    return _SEVERITY_MAP.get(str(raw or "").strip().lower(), "warn")
 
 
 def parse_oracle_json(raw: str) -> dict:
@@ -169,21 +183,25 @@ def run_oracle(
         )
     if agile is not None and delivery_id and parsed["defects"]:
         for defect in parsed["defects"][:MAX_FEEDBACK_DEFECTS]:
+            title = str(defect.get("title") or "Fix live UAT defect").strip()[:120]
+            expected = str(defect.get("expected") or "Match specification behavior").strip()
+            repro = str(defect.get("repro") or uat_url).strip()
+            actual = str(defect.get("actual") or "Unexpected live response").strip()
             obs = agile.rpc(
                 "record_observation",
                 delivery_id=delivery_id,
-                kind="defect",
-                severity=str(defect.get("severity") or "medium"),
-                summary=str(defect.get("title") or "Oracle defect")[:200],
+                kind="feedback",
+                severity=_map_severity(defect.get("severity")),
+                summary=title[:200],
             )
             body = (
-                f"## Goal\nFix live UAT defect found by Oracle: {defect.get('title')}\n\n"
-                f"## Acceptance Criteria\n- Expected: {defect.get('expected')}\n"
+                f"## Goal\nFix live UAT defect found by Oracle: {title}\n\n"
+                f"## Acceptance Criteria\n- Expected behavior: {expected}\n"
                 f"- Regression test added covering the reproduction case\n\n"
                 f"## Out of Scope\n- Unrelated refactoring\n\n"
-                f"## Verification\nRepro before fix: `{defect.get('repro')}` (observed: `{defect.get('actual')}`).\n"
+                f"## Verification\nRepro before fix: `{repro}` (observed: `{actual}`).\n"
             )
-            fb = agile.rpc("propose_feedback_story", observation_id=obs["id"], title=str(defect.get("title") or "Fix Oracle defect")[:120], body=body)
+            fb = agile.rpc("propose_feedback_story", observation_id=obs["id"], title=title, body=body)
             filed_stories.append(fb["id"])
 
     return {
