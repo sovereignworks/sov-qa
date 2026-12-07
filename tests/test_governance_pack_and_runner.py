@@ -647,7 +647,7 @@ class GovernanceSecurityTests(unittest.TestCase):
                 elif required is None:
                     rules["tier3_mark"][field] = []
                 else:
-                    rules["tier3_mark"][field].remove(required)
+                    rules["tier3_mark"][field] = [item for item in rules["tier3_mark"].get(field, []) if item != required]
                 self.assertTrue(runner.validate_governance_pack(pack))
                 with patch.object(runner, "load_governance_pack", return_value=pack):
                     self.assert_error(lambda: self.evaluate(), "invalid_governance_pack")
@@ -659,6 +659,7 @@ class GovernanceSecurityTests(unittest.TestCase):
     def test_classify_tier_python_floor_holds_against_stripped_rules(self):
         stripped = {
             "default_tier": "tier1_auto",
+            "tier1_auto": {"patterns": []},
             "tier3_mark": {"patterns": [], "basenames": [], "contains": []},
         }
         for path in (
@@ -678,7 +679,7 @@ class GovernanceSecurityTests(unittest.TestCase):
         tier, _ = runner.classify_tier(["unlisted.file"], stripped)
         self.assertEqual(tier, "tier2_governance")
         tier, reasons = runner.classify_tier(
-            ["unlisted.file"], {"default_tier": "tier3_mark"}
+            ["unlisted.file"], {"default_tier": "tier3_mark", "tier1_auto": {"patterns": []}}
         )
         self.assertEqual(tier, "tier3_mark")
         self.assertIn("default_deny", reasons)
@@ -686,12 +687,14 @@ class GovernanceSecurityTests(unittest.TestCase):
     def test_classify_one_normalizes_paths_before_tier3_floor(self):
         stripped = {
             "default_tier": "tier1_auto",
+            "tier1_auto": {"patterns": []},
             "tier3_mark": {"patterns": [], "basenames": [], "contains": []},
         }
         valid = (".GITHUB/workflows/ci.yml", "./.github/workflows/ci.yml", "CODEOWNERS.", "CODEOWNERS ")
         invalid = r".github\workflows\ci.yml"
         for variant in (*valid, ".GITHUB/ACTIONS/deploy/action.yml",
-                        "./.github/actions/deploy/action.yml", invalid, ".github/CODEOWNERS. "):
+                        "./.github/actions/deploy/action.yml", invalid, ".github/CODEOWNERS. ",
+                        "docs/RULESET.json", "./docs/branch-protection.md", "docs/branch_protection.md "):
             with self.subTest(variant=variant):
                 self.assertEqual(runner._classify_one(variant, stripped), ("tier3_mark", "tier3_protected_path"))
         for variant in valid:
