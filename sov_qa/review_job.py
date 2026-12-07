@@ -65,6 +65,7 @@ _SAFE_ERROR_CODES = frozenset({
     "service_request_failed",
     "review_timeout",
     "opposite_family_required",
+    "reviewer_family_changed",
     "review_configuration_missing",
     "invalid_review_result",
     "forbidden_repo",
@@ -73,6 +74,7 @@ _SAFE_ERROR_CODES = frozenset({
     "read_token_failed",
     "review_token_failed",
     "invalid_arguments",
+    "invalid_selection",
     "invalid_token",
     "invalid_target",
     "pr_fetch_failed",
@@ -780,6 +782,8 @@ def _second_review_families(agent_url, token, *, opener=None):
     try:
         status, capacity = _broker_get(f"{_validate_agent_url(agent_url)}/v1/capacity", token, opener=opener)
         lanes = capacity.get("lanes") if isinstance(capacity, dict) else capacity
+        if isinstance(lanes, dict):
+            lanes = list(lanes.values())
         if status == 200 and isinstance(lanes, list):
             return tuple(dict.fromkeys(
                 _text(lane.get("family")).casefold() for lane in lanes
@@ -804,7 +808,9 @@ def _extract_step4_error(result):
         if raw_err.startswith(code):
             return code, raw_err
     prefix = raw_err.split(":", 1)[0].strip()
-    return (prefix if prefix in _SAFE_ERROR_CODES else "review_failed"), raw_err
+    if prefix in _SAFE_ERROR_CODES and prefix != "opposite_family_required":
+        return prefix, raw_err
+    return "review_failed", raw_err
 
 
 def run_review_job_for_pr(owner: str, repo: str, pr: int, *, read_token: str, review_app_token: str, sov_agent_token: str, review_fn=None, expected_head_sha: str | None = None, check_name=REVIEW_CHECK_NAME, opener=None, api_base="https://api.github.com", allowed_hosts=None, mirror_root=DEFAULT_MIRROR_ROOT, timeout_s=600.0, dry_run: bool = False, agent_url: str | None = None, agent_opener=None, author_attestation_fn=None, require_author_binding: bool = True, author_ledger_path=None, seen_calls_path=None, label_fn=None) -> dict:

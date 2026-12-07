@@ -754,7 +754,6 @@ def run_pr_autopilot(
         "files": snap["files"],
         "author_family": author_family,
         "diff_summary": snap["title"],
-        "diff_excerpt": snap["diff_excerpt"],
     }
     try:
         gov_res = evaluate_governance(

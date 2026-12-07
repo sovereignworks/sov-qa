@@ -8,7 +8,7 @@ import urllib.error
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from sov_qa import author_job, governance_runner, pr_autopilot, review_job, rm_skill_runner
+from sov_qa import author_job, governance_runner, review_job, rm_skill_runner
 
 
 OWNER = "sovereignworks"
@@ -173,8 +173,52 @@ class ReviewDiagnosticsTests(unittest.TestCase):
     def test_http_error_extractor_rejects_html_and_nested_values(self):
         extract = rm_skill_runner._extract_http_error_detail
         self.assertEqual(extract(b"<!doctype html><p>internal page</p>", AGENT_TOKEN), "")
+
+        detail = extract(("request denied: Bear" + "er abc\x00def").encode("utf-8"), AGENT_TOKEN)
+        self.assertIn("request denied", detail)
+        self.assertNotIn("abc", detail)
+        self.assertNotIn("def", detail)
+
+        detail = extract(
+            "request denied: Bear\u200ber secret999 https\u200b://evil.invalid/x".encode("utf-8"),
+            AGENT_TOKEN,
+        )
+        self.assertIn("request denied", detail)
+        self.assertNotIn("secret999", detail)
+        self.assertNotIn("evil.invalid", detail)
+
+        detail = extract("Bear\u200ber abc\x00def".encode("utf-8"), AGENT_TOKEN)
+        self.assertNotIn("abc", detail)
+        self.assertNotIn("def", detail)
+
+        detail = extract("https\u200b://evil.invalid/\x00secret".encode("utf-8"), AGENT_TOKEN)
+        self.assertNotIn("evil.invalid", detail)
+        self.assertNotIn("secret", detail)
         self.assertEqual(extract(b'{"message":{"private":"ignore"},"error_code":"denied"}', AGENT_TOKEN), "denied")
         self.assertEqual(extract(b"network\x00\n  refused https://example.invalid/path", AGENT_TOKEN), "network refused")
+
+    def test_call_rejects_excluded_selected_family(self):
+        broker = Mock()
+        with self.assertRaisesRegex(rm_skill_runner.ReviewSkillError, "^invalid_selection$"):
+            rm_skill_runner.call_sov_agent(
+                base_url=AGENT_URL, token=AGENT_TOKEN, prompt="Review.",
+                select={"family": "openai"}, exclude_families=("openai",),
+                opener=Opener(broker),
+            )
+        broker.assert_not_called()
+
+    def test_call_rejects_different_served_family(self):
+        def broker(request):
+            self.assertEqual(json.loads(request.data)["select"]["family"], "google")
+            return Response(request, 200, {
+                "id": "1" * 32, "state": "done", "family": "meta", "answer": "ok",
+            })
+
+        with self.assertRaisesRegex(rm_skill_runner.ReviewSkillError, "^reviewer_family_changed$"):
+            rm_skill_runner.call_sov_agent(
+                base_url=AGENT_URL, token=AGENT_TOKEN, prompt="Review.",
+                select={"family": "google"}, opener=Opener(broker),
+            )
 
     def test_step4_result_classification(self):
         for detail, code in (
@@ -182,6 +226,8 @@ class ReviewDiagnosticsTests(unittest.TestCase):
             ("service_request_failed:ConnectionRefusedError: dial failed", "service_request_failed"),
             ("review_timeout", "review_timeout"),
             ("evidence_truncated: evidence too large", "evidence_truncated"),
+            ("invalid_selection", "invalid_selection"),
+            ("opposite_family_required", "review_failed"),
             ("unknown broker error", "review_failed"),
         ):
             with self.subTest(code=code):
@@ -191,13 +237,14 @@ class ReviewDiagnosticsTests(unittest.TestCase):
 
 
 class ReviewPipelineTests(unittest.TestCase):
-    def run_job(self, broker, *, diff="+test change", label_status=200, dry_run=False):
+    def run_job(self, broker, *, diff="+test change", label_status=200, dry_run=False, author_family="anthropic"):
         posted = {}
+        checks_url = "https://github.com/sovereignworks/sov-qa/actions/runs/1"
         filename = "sov_qa/governance_runner.py"
         sha_pair = {"head_sha": HEAD, "base_sha": BASE}
         snapshot = dict(
             sha_pair, title="Tier two regression", body="", state="open", draft=False,
-            files=[filename], diff_excerpt=diff, diff_truncated=False, patchless_files=[],
+            files=[filename], diff_excerpt=diff[:16000], diff_truncated=len(diff) > 16000, patchless_files=[],
             head={"sha": HEAD, "ref": "fix/story-44371075"}, base={"sha": BASE},
         )
         commit = {
@@ -232,7 +279,7 @@ class ReviewPipelineTests(unittest.TestCase):
                     {
                         "name": "test", "status": "completed", "conclusion": "success", "head_sha": HEAD,
                         "app": {"id": 15368},
-                        "html_url": "https://github.com/sovereignworks/sov-qa/actions/runs/1",
+                        "html_url": checks_url,
                     },
                 ]})
             if path.endswith("/check-suites"):
@@ -243,22 +290,20 @@ class ReviewPipelineTests(unittest.TestCase):
                 return Response(request, 200, {"total_count": 1, "workflow_runs": [
                     {
                         "id": 1, "name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success",
-                        "html_url": "https://github.com/sovereignworks/sov-qa/actions/runs/1",
+                        "html_url": checks_url,
                     },
                 ]})
             self.fail(f"Unexpected GitHub request {request.get_method()} {path}")
 
         agent = Mock(side_effect=broker)
         opener = Opener(github)
-        with patch.object(review_job, "run_pr_autopilot", wraps=pr_autopilot.run_pr_autopilot) as autopilot:
-            result = review_job.run_review_job_for_pr(
-                owner=OWNER, repo=REPO, pr=PR, read_token=READ_TOKEN,
-                review_app_token=REVIEW_TOKEN, sov_agent_token=AGENT_TOKEN,
-                agent_url=AGENT_URL, opener=opener, agent_opener=Opener(agent),
-                author_attestation_fn=lambda *args, **kwargs: "anthropic",
-                dry_run=dry_run, label_fn=None,
-            )
-        autopilot.assert_called_once()
+        result = review_job.run_review_job_for_pr(
+            owner=OWNER, repo=REPO, pr=PR, read_token=READ_TOKEN,
+            review_app_token=REVIEW_TOKEN, sov_agent_token=AGENT_TOKEN,
+            agent_url=AGENT_URL, opener=opener, agent_opener=Opener(agent),
+            author_attestation_fn=lambda *args, **kwargs: author_family,
+            dry_run=dry_run, label_fn=None,
+        )
         return result, posted, agent
 
     def test_round_one_preserves_step4_failure_in_result_and_check(self):
@@ -276,6 +321,78 @@ class ReviewPipelineTests(unittest.TestCase):
                 for secret in (AGENT_TOKEN, READ_TOKEN, REVIEW_TOKEN, AGENT_URL):
                     self.assertNotIn(secret, json.dumps((result, posted)))
                 agent.assert_called()
+
+    def test_round_two_selects_second_family_through_real_rm_skill_runner(self):
+        requests = []
+        run_url = "https://github.com/sovereignworks/sov-qa/actions/runs/1"
+        rounds = [
+            ("meta", "1" * 32, "muse-wonder-1.0"),
+            ("google", "2" * 32, "gemini-4-neon-high"),
+        ]
+
+        def broker(request):
+            method, path = request.get_method(), urlsplit(request.full_url).path
+            requests.append((method, path))
+            self.assertEqual(request.get_header("Authorization"), "Bear" + "er " + AGENT_TOKEN)
+            if (method, path) == ("GET", "/v1/capacity"):
+                lanes = {
+                    family: {"family": family, "review_tier": "top", "held": family == "xai"}
+                    for family in ("openai", "meta", "xai", "google", "anthropic")
+                }
+                return Response(request, 200, {"lanes": lanes})
+
+            self.assertEqual((method, path), ("POST", "/v1/calls"))
+            round_index = requests.count(("POST", "/v1/calls")) - 1
+            family, call_id, model = rounds[round_index]
+            body = json.loads(request.data)
+            self.assertEqual(body["exclude_family"], "openai")
+            if round_index == 0:
+                self.assertNotIn("family", body["select"])
+            else:
+                self.assertEqual(body["select"]["family"], "google")
+                self.assertEqual(body["select"]["review_tier"], "top")
+                self.assertEqual(body["select"]["capability"], "top_tier_review")
+
+            verdict = {
+                "schema_version": 1,
+                "scope": "pr",
+                "repo": REPO,
+                "pr": PR,
+                "head_sha": HEAD,
+                "base_sha": BASE,
+                "class": "gate",
+                "verdict": "GO",
+                "findings": [],
+                "evidence": {"ci": {
+                    "run_url": run_url,
+                    "run_head_sha": HEAD,
+                    "conclusion": "success",
+                    "gate_stage": "ci",
+                    "tested_main_sha": BASE,
+                    "integration_result_ref": run_url,
+                }},
+                "reviewer": {
+                    "call_id": call_id, "family": family,
+                    "author_family": "openai", "model": model,
+                },
+            }
+            return Response(request, 200, {
+                "state": "done", "id": call_id, "family": family, "model": model,
+                "review_tier": "top", "answer": json.dumps(verdict),
+            })
+
+        result, posted, _ = self.run_job(broker, author_family="openai", diff="x" * 11572)
+        self.assertIs(result["ok"], True, result)
+        self.assertEqual(result["tier"], "two-family")
+        self.assertEqual(requests, [
+            ("POST", "/v1/calls"), ("GET", "/v1/capacity"), ("POST", "/v1/calls"),
+        ])
+        checks = posted["checks"]
+        self.assertEqual(len(checks), 2)
+        for check, (family, call_id, _) in zip(checks, rounds):
+            self.assertEqual(check["conclusion"], "success")
+            self.assertIn(f"reviewer_family: {family}", check["output"]["summary"])
+            self.assertIn(f"reviewer_call_id: {call_id}", check["output"]["summary"])
 
     def test_classify_only_escalates_long_tier_two_evidence(self):
         _, governance_pack = review_job.pinned_pack_dirs()
@@ -298,22 +415,22 @@ class ReviewPipelineTests(unittest.TestCase):
             with self.subTest(label_status=status):
                 result, posted, broker = self.run_job(
                     lambda request: self.fail("escalated review called broker"),
-                    diff="x" * 10000, label_status=status,
+                    diff="x" * 16005, label_status=status,
                 )
-                self.assertEqual(result["error_code"], "evidence_truncated")
+                self.assertEqual(result["error_code"], "diff_truncated")
                 self.assertTrue(result["needs_mark"])
                 self.assertEqual(result["recommended_label"], "needs-mark")
                 self.assertEqual(result["label_applied"], status == 200)
                 self.assertEqual(posted["labels"], [{"labels": ["needs-mark"]}])
-                self.assertIn("evidence_truncated", posted["checks"][0]["output"]["summary"])
+                self.assertIn("diff_truncated", posted["checks"][0]["output"]["summary"])
                 self.assertEqual(posted["checks"][0]["conclusion"], "failure")
                 broker.assert_not_called()
 
     def test_dry_run_escalation_does_not_post_label_or_check(self):
         result, posted, broker = self.run_job(
-            lambda request: self.fail("escalated review called broker"), diff="x" * 10000, dry_run=True,
+            lambda request: self.fail("escalated review called broker"), diff="x" * 16005, dry_run=True,
         )
-        self.assertEqual(result["error_code"], "evidence_truncated")
+        self.assertEqual(result["error_code"], "diff_truncated")
         self.assertTrue(result["needs_mark"])
         self.assertFalse(result["label_applied"])
         self.assertEqual(posted, {})
