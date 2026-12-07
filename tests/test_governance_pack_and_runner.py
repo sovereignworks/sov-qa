@@ -683,6 +683,23 @@ class GovernanceSecurityTests(unittest.TestCase):
         self.assertEqual(tier, "tier3_mark")
         self.assertIn("default_deny", reasons)
 
+    def test_classify_one_normalizes_paths_before_tier3_floor(self):
+        stripped = {
+            "default_tier": "tier1_auto",
+            "tier3_mark": {"patterns": [], "basenames": [], "contains": []},
+        }
+        valid = (".GITHUB/workflows/ci.yml", "./.github/workflows/ci.yml", "CODEOWNERS.", "CODEOWNERS ")
+        invalid = r".github\workflows\ci.yml"
+        for variant in (*valid, ".GITHUB/ACTIONS/deploy/action.yml",
+                        "./.github/actions/deploy/action.yml", invalid, ".github/CODEOWNERS. "):
+            with self.subTest(variant=variant):
+                self.assertEqual(runner._classify_one(variant, stripped), ("tier3_mark", "tier3_protected_path"))
+        for variant in valid:
+            with self.subTest(variant=variant):
+                self.assertEqual(runner.classify_tier([variant], stripped)[0], "tier3_mark")
+        with self.assertRaisesRegex(runner.GovernanceError, r"^invalid_path$"):
+            runner.classify_tier([invalid], stripped)
+
     def test_repo_relative_allowlist_and_protected_precedence(self):
         expected = {
             "docs/readme.md": "tier1_auto",

@@ -501,6 +501,10 @@ def _is_gate_or_test_path(path: str) -> bool:
 
 
 def _classify_one(path: str, tier_rules: Any) -> tuple[str, str]:
+    try:
+        path = normalize_path(path)
+    except GovernanceError:
+        return "tier3_mark", "tier3_protected_path"
     if any(path == p.rstrip("/") or path.startswith(p) for p in _PROTECTED_PREFIXES):
         return "tier3_mark", "tier3_protected_path"
     if path.rsplit("/", 1)[-1].casefold() in _PROTECTED_BASENAMES:
