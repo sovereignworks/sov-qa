@@ -95,6 +95,7 @@ def ship_pr(
     review_id: str | None = None,
     merge_cmd: list[str] | None = None,
     deploy_config_override: dict | None = None,
+    require_review_status: bool = False,
 ) -> dict:
     """Gate, merge, deploy, smoke-verify live SHA, and ONLY THEN mark delivered in sov-agile."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -107,11 +108,16 @@ def ship_pr(
     pr_files = gh.list_pr_files(owner, short, pr_number)
     check_changed_paths(pr_files)
 
-    # 2. App-ID-pinned CI + cross-family review check verification.
+    # 2. App-ID-pinned CI (+ optional commit-status review check when using fine-grained PAT).
     check_runs = gh.list_check_runs(owner, short, head_sha)
     checks_ok, bad = verify_required_checks(check_runs, required_checks=required_checks)
     if not checks_ok:
         return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": head_sha}
+    if require_review_status:
+        statuses = gh.get_combined_status(owner, short, head_sha)
+        review_ok = any(s.get("context") == REVIEW_CHECK_NAME and s.get("state") == "success" for s in statuses)
+        if not review_ok:
+            return {"ok": False, "reason": "review_status_not_success", "head_sha": head_sha}
 
     # 3. Merge PR (direct GitHub API or optional merge wrapper handling exit-5 revoke cleanly).
     if merge_cmd:
@@ -231,17 +237,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-id")
     parser.add_argument("--ci-check", action="append", default=["test"])
     parser.add_argument("--ci-app-id", type=int, default=GITHUB_ACTIONS_APP_ID)
-    parser.add_argument("--review-app-id", type=int, required=True)
+    parser.add_argument("--review-app-id", type=int, default=0)
+    parser.add_argument("--review-status-mode", choices=("check-run", "commit-status"), default="commit-status")
     parser.add_argument("--merge-cmd", nargs="+")
     args = parser.parse_args(argv)
 
-    if args.ci_app_id <= 0 or args.review_app_id <= 0:
-        raise ValueError("positive_app_ids_required")
+    if args.ci_app_id <= 0:
+        raise ValueError("positive_ci_app_id_required")
     enrolled = load_enrolled_repos(args.enrolled_repos)
     gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in args.ci_check}
-    req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
+    require_review_status = args.review_status_mode == "commit-status"
+    if not require_review_status:
+        if args.review_app_id <= 0:
+            raise ValueError("positive_review_app_id_required")
+        req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
     result = ship_pr(
         repo_slug=args.repo,
         pr_number=args.pr,
@@ -253,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         story_id=args.story_id,
         review_id=args.review_id,
         merge_cmd=args.merge_cmd,
+        require_review_status=require_review_status,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
