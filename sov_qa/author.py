@@ -42,7 +42,7 @@ def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeo
         "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
     }
     proc = subprocess.run(
-        ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", *args],
+        ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
         cwd=str(cwd),
         env=env,
         input=input_text,
@@ -57,10 +57,12 @@ def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeo
     return proc.stdout
 
 
-def _sandbox_cmd(cmd: list[str], repo_dir: Path) -> list[str]:
-    """Wrap untrusted test commands inside bwrap when available (hiding /etc/sovworks)."""
+def _sandbox_cmd(cmd: list[str], test_dir: Path, *, require_bwrap: bool = True) -> list[str]:
+    """Wrap untrusted test commands inside bwrap (hiding /etc/sovworks); fail closed if missing."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
+        if require_bwrap:
+            raise RuntimeError("bwrap_required_for_local_tests")
         return cmd
     wrapped = [
         bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent",
@@ -71,7 +73,7 @@ def _sandbox_cmd(cmd: list[str], repo_dir: Path) -> list[str]:
         wrapped.extend(["--ro-bind-try", sys_dir, sys_dir])
     if os.path.isdir("/etc/sovworks"):
         wrapped.extend(["--tmpfs", "/etc/sovworks"])
-    wrapped.extend(["--bind", str(repo_dir), str(repo_dir), "--chdir", str(repo_dir), "--", *cmd])
+    wrapped.extend(["--bind", str(test_dir), str(test_dir), "--chdir", str(test_dir), "--", *cmd])
     return wrapped
 
 
@@ -98,23 +100,33 @@ def _actual_changed_files(work: Path) -> list[str]:
     return paths
 
 
-def _run_local_tests(repo_dir: Path, cfg: dict, *, timeout_s: float = 180.0) -> tuple[int, str]:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "LANG": "C.UTF-8",
-        "HOME": str(repo_dir),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-    setup_cmd = cfg["commands"].get("setup")
-    if setup_cmd:
-        proc = subprocess.run(_sandbox_cmd(setup_cmd, repo_dir), cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s)
-        if proc.returncode != 0:
-            return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
-    proc = subprocess.run(
-        _sandbox_cmd(cfg["commands"]["test"], repo_dir), cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
-    )
-    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    return proc.returncode, out[-2000:]
+def _run_local_tests(
+    repo_dir: Path, cfg: dict, *, timeout_s: float = 180.0, require_bwrap: bool = True,
+) -> tuple[int, str]:
+    """Run repo tests inside bwrap on a .git-free copy so tests cannot poison .git/config or mutate the commit."""
+    with tempfile.TemporaryDirectory(prefix="sov-author-test-") as td:
+        test_copy = Path(td) / "tree"
+        shutil.copytree(repo_dir, test_copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "HOME": str(test_copy),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        setup_cmd = cfg["commands"].get("setup")
+        if setup_cmd:
+            proc = subprocess.run(
+                _sandbox_cmd(setup_cmd, test_copy, require_bwrap=require_bwrap),
+                cwd=str(test_copy), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
+            )
+            if proc.returncode != 0:
+                return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
+        proc = subprocess.run(
+            _sandbox_cmd(cfg["commands"]["test"], test_copy, require_bwrap=require_bwrap),
+            cwd=str(test_copy), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, out[-2000:]
 
 
 def _author_prompt(story: dict, repo_slug: str, skill_text: str, feedback: str = "") -> str:
@@ -148,6 +160,7 @@ def author_story(
     max_rounds: int = 2,
     pr_number: int | None = None,
     select: dict | None = None,
+    require_bwrap: bool = True,
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run tests locally, then commit/push/PR."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -204,7 +217,7 @@ def author_story(
             _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
             actual_files = check_changed_paths(_actual_changed_files(work))
 
-            rc, test_out = _run_local_tests(work, cfg)
+            rc, test_out = _run_local_tests(work, cfg, require_bwrap=require_bwrap)
             patch_sha = hashlib.sha256(patch.encode("utf-8")).hexdigest()
             if agile is not None:
                 agile.rpc(
@@ -221,10 +234,9 @@ def author_story(
                 feedback = test_out
                 continue
 
-            # Re-verify clean working tree paths after test run, then stage literal paths only.
             safe_files = check_changed_paths(_actual_changed_files(work))
             if set(safe_files) != set(actual_files):
-                raise PermissionError("test_run_mutated_tracked_files")
+                raise PermissionError("working_tree_changed_unexpectedly")
             _run_git(work, ["add", "--", *safe_files])
             msg = (
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
@@ -233,8 +245,7 @@ def author_story(
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
-            _run_git(work, ["remote", "set-url", "origin", push_url])
-            _run_git(work, ["push", "--force-with-lease", "origin", f"HEAD:refs/heads/{branch}"])
+            _run_git(work, ["push", "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"])
 
         pr_url = ""
         if gh is not None and pr_number is None:

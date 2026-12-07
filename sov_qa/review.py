@@ -152,7 +152,8 @@ def review_pr(
     if (
         att.get("state") != "done"
         or att.get("target_repo") not in (full_repo, short)
-        or (att_branch and head_branch and att_branch != head_branch)
+        or not att_branch
+        or (head_branch and att_branch != head_branch)
     ):
         raise PermissionError("invalid_author_attestation")
     author_family = str(att.get("family") or "").strip().lower()

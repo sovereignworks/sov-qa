@@ -164,8 +164,8 @@ class GitHubClient:
                 if item.get("previous_filename"):
                     files.append(str(item["previous_filename"]))
             if len(batch) < 100:
-                break
-        return files
+                return files
+        raise PermissionError("pr_files_truncated_over_3000")
 
     def create_pr(self, owner: str, repo: str, *, title: str, body: str, head: str, base: str = "main") -> dict:
         validate_branch(head)

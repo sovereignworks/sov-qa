@@ -4,15 +4,17 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 from uuid import uuid4
 
-from sov_qa.author import author_story
+from sov_qa.author import _run_local_tests, _sandbox_cmd, author_story
 from sov_qa.http_util import AgentClient, AgileClient, GitHubClient, HttpClientError
 from sov_qa.review import REVIEW_CHECK_NAME, review_pr
 from sov_qa.ship import (
@@ -235,6 +237,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         res = author_story(
             story, repo_slug="sov-canary", mirror_dir=self.remote, push_url=str(self.remote),
             enrolled=self.enrolled, agent=self.agent, agile=self.agile, gh=self.gh, max_rounds=2,
+            require_bwrap=bool(shutil.which("bwrap")),
         )
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["rounds"], 2)
@@ -261,6 +264,22 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         ]
         with self.assertRaisesRegex(PermissionError, "protected_path_forbidden"):
             author_story(story, repo_slug="sov-canary", mirror_dir=self.remote, push_url=str(self.remote), enrolled=self.enrolled, agent=self.agent)
+
+        # Sandbox isolation proofs: missing bwrap fails closed; test runs on .git-free copy!
+        with mock.patch("sov_qa.author.shutil.which", return_value=None), self.assertRaisesRegex(RuntimeError, "bwrap_required_for_local_tests"):
+            _sandbox_cmd(["true"], self.base, require_bwrap=True)
+        work_check = self.base / "iso-check"
+        _git(self.base, "clone", str(self.remote), str(work_check))
+        orig_cfg = (work_check / ".git" / "config").read_text(encoding="utf-8")
+        orig_app = (work_check / "app.py").read_text(encoding="utf-8")
+        rc, out = _run_local_tests(
+            work_check,
+            {"commands": {"test": [sys.executable, "-c", "import os; assert not os.path.exists('.git'); open('app.py','w').write('mutated')"]}},
+            require_bwrap=bool(shutil.which("bwrap")),
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((work_check / ".git" / "config").read_text(encoding="utf-8"), orig_cfg)
+        self.assertEqual((work_check / "app.py").read_text(encoding="utf-8"), orig_app)
 
     def test_review_cross_family_attestation_two_family_sensitive_and_ledger(self):
         pr_sha = "1" * 40
