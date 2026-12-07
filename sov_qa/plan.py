@@ -1,0 +1,134 @@
+"""Batch top-model product lifecycle orchestrator (backlog, breakdown, audit, sprint-review)."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .http_util import AgentClient, AgileClient, load_token_file
+from .policy import (
+    DEFAULT_ENROLLED_REPOS_PATH,
+    assert_external_product_repo,
+    load_enrolled_repos,
+)
+
+SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+STAGE_SKILLS = {
+    "backlog": "backlog.md",
+    "breakdown": "decompose.md",
+    "audit": "spec_audit.md",
+    "sprint-review": "sprint_review.md",
+}
+
+
+def run_plan_stage(
+    stage: str,
+    *,
+    program_code: str,
+    repo_slug: str,
+    enrolled: dict,
+    agent: AgentClient,
+    agile: AgileClient,
+    sprint_id: str | None = None,
+    select: dict | None = None,
+    timeout_s: float = 600.0,
+) -> dict:
+    """Run one top-model planning/audit stage using real read-only repo checkout + sov-agile MCP."""
+    if stage not in STAGE_SKILLS:
+        raise ValueError(f"unknown_plan_stage:{stage}")
+    owner, short = assert_external_product_repo(repo_slug, enrolled)
+    full_repo = f"{owner}/{short}"
+
+    lint_failures: list[dict] = []
+    if stage == "audit":
+        stories = agile.rpc("query_backlog", program_code=program_code)
+        for st in stories:
+            if st.get("status") in ("backlog", "ready"):
+                rep = agile.rpc("lint_story", story_id=st["id"])
+                if not rep.get("ok"):
+                    lint_failures.append({"story_id": st["id"], "title": st.get("title"), "findings": rep.get("findings", [])})
+
+    skill_path = SKILLS_DIR / STAGE_SKILLS[stage]
+    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    parts = [
+        skill_text.strip(),
+        f"\nProgram: {program_code}",
+        f"Product repo (mounted read-only on disk): {full_repo}",
+        f"Stage: {stage}",
+    ]
+    if sprint_id:
+        parts.append(f"Sprint ID: {sprint_id}")
+    if lint_failures:
+        parts.append(f"Current deterministic lint_story failures ({len(lint_failures)}):\n{json.dumps(lint_failures, indent=2)}")
+    parts.append("\nUse your sov-agile MCP tools and real repo files on disk. Summarize actions and outputs clearly.")
+
+    payload: dict = {
+        "prompt": "\n".join(parts),
+        "input_tiers": ["external_ok"],
+        "writable_workspace": False,
+        "workspace_repo": short,
+        "workspace_ref": "main",
+        "target_repo": full_repo,
+        "select": select or {"review_tier": "top"},
+        "timeout_s": timeout_s,
+        "wait_s": 60,
+    }
+    run = agent.call_and_wait(payload, max_wait_s=timeout_s + 30.0)
+    ok = run.get("state") == "done" and (stage != "audit" or not lint_failures)
+    return {
+        "ok": ok,
+        "stage": stage,
+        "program_code": program_code,
+        "repo": full_repo,
+        "call_id": run.get("id"),
+        "lane_key": run.get("lane_key"),
+        "family": run.get("family"),
+        "state": run.get("state"),
+        "lint_failures": lint_failures,
+        "answer": run.get("answer", ""),
+        "error": run.get("error", ""),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sov-qa-plan")
+    parser.add_argument("stage", choices=tuple(STAGE_SKILLS.keys()))
+    parser.add_argument("--program", required=True)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--sprint-id")
+    parser.add_argument("--select-model")
+    parser.add_argument("--select-family")
+    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
+    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
+    parser.add_argument("--agent-token-file", required=True)
+    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
+    parser.add_argument("--agile-token-file", required=True)
+    parser.add_argument("--timeout-s", type=float, default=600.0)
+    args = parser.parse_args(argv)
+
+    enrolled = load_enrolled_repos(args.enrolled_repos)
+    agent = AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url)
+    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)
+    select: dict[str, str] = {"review_tier": "top"}
+    if args.select_model:
+        select["model"] = args.select_model
+    if args.select_family:
+        select["family"] = args.select_family
+    res = run_plan_stage(
+        args.stage,
+        program_code=args.program,
+        repo_slug=args.repo,
+        enrolled=enrolled,
+        agent=agent,
+        agile=agile,
+        sprint_id=args.sprint_id,
+        select=select,
+        timeout_s=args.timeout_s,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
