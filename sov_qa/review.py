@@ -142,10 +142,18 @@ def review_pr(
             "head_sha": head_sha,
         }
 
-    # Verify trusted broker attestation for author_family (never trust PR text!).
-    author_call_id = extract_author_call_id(str(pr.get("body") or ""))
+    # Verify trusted broker attestation from head commit message first (prevents stale PR body on rework).
+    head_commit = gh.get_commit(owner, short, head_sha)
+    commit_msg = str((head_commit.get("commit") or {}).get("message") or "")
+    author_call_id = extract_author_call_id(commit_msg or str(pr.get("body") or ""))
     att = agent.get_attestation(author_call_id)
-    if att.get("state") != "done" or att.get("target_repo") not in (full_repo, short):
+    head_branch = str((pr.get("head") or {}).get("ref") or "")
+    att_branch = att.get("target_branch")
+    if (
+        att.get("state") != "done"
+        or att.get("target_repo") not in (full_repo, short)
+        or (att_branch and head_branch and att_branch != head_branch)
+    ):
         raise PermissionError("invalid_author_attestation")
     author_family = str(att.get("family") or "").strip().lower()
     if not author_family:
@@ -258,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agile-token-file")
     parser.add_argument("--review-id")
     parser.add_argument("--reviewer-id")
-    parser.add_argument("--ledger-file")
+    parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)

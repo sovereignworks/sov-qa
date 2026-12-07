@@ -148,9 +148,24 @@ class GitHubClient:
         _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")
         return dict(data or {})
 
+    def get_commit(self, owner: str, repo: str, sha: str) -> dict:
+        validate_sha(sha)
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}")
+        return dict(data or {})
+
     def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/files?per_page=100")
-        return [str(item["filename"]) for item in (data or [])]
+        files: list[str] = []
+        for page in range(1, 31):
+            _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/files?per_page=100&page={page}")
+            batch = list(data or [])
+            for item in batch:
+                if item.get("filename"):
+                    files.append(str(item["filename"]))
+                if item.get("previous_filename"):
+                    files.append(str(item["previous_filename"]))
+            if len(batch) < 100:
+                break
+        return files
 
     def create_pr(self, owner: str, repo: str, *, title: str, body: str, head: str, base: str = "main") -> dict:
         validate_branch(head)
@@ -170,10 +185,12 @@ class GitHubClient:
         for item in (data or {}).get("check_runs", []):
             app = item.get("app") or {}
             runs.append({
+                "id": int(item.get("id") or 0),
                 "name": str(item.get("name") or ""),
                 "status": str(item.get("status") or ""),
                 "conclusion": item.get("conclusion"),
                 "app_id": app.get("id"),
+                "completed_at": str(item.get("completed_at") or ""),
                 "output_summary": str((item.get("output") or {}).get("summary") or ""),
             })
         return runs

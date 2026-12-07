@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from .policy import (
     check_changed_paths,
     load_enrolled_repos,
     load_program_config,
+    validate_push_target,
 )
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
@@ -40,7 +42,7 @@ def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeo
         "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
     }
     proc = subprocess.run(
-        ["git", "-c", f"core.hooksPath={os.devnull}", *args],
+        ["git", "--literal-pathspecs", "-c", f"core.hooksPath={os.devnull}", *args],
         cwd=str(cwd),
         env=env,
         input=input_text,
@@ -55,6 +57,47 @@ def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None, timeo
     return proc.stdout
 
 
+def _sandbox_cmd(cmd: list[str], repo_dir: Path) -> list[str]:
+    """Wrap untrusted test commands inside bwrap when available (hiding /etc/sovworks)."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return cmd
+    wrapped = [
+        bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--ro-bind", "/usr", "/usr",
+    ]
+    for sys_dir in ("/bin", "/lib", "/lib64", "/etc", "/opt", "/run/systemd/resolve"):
+        wrapped.extend(["--ro-bind-try", sys_dir, sys_dir])
+    if os.path.isdir("/etc/sovworks"):
+        wrapped.extend(["--tmpfs", "/etc/sovworks"])
+    wrapped.extend(["--bind", str(repo_dir), str(repo_dir), "--chdir", str(repo_dir), "--", *cmd])
+    return wrapped
+
+
+def _actual_changed_files(work: Path) -> list[str]:
+    """Compute actual modified/added/deleted/untracked paths from git (never trusting broker lists)."""
+    raw = _run_git(work, ["status", "--porcelain=v1", "-z", "-uall"])
+    tokens = [t for t in raw.split("\x00") if t]
+    paths: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        status = entry[:2]
+        rel = entry[3:]
+        if rel:
+            cand = work / rel
+            if cand.is_symlink():
+                raise PermissionError(f"symlink_in_patch_forbidden:{rel}")
+            paths.append(rel)
+        if "R" in status or "C" in status:
+            idx += 1
+            if idx < len(tokens) and tokens[idx]:
+                paths.append(tokens[idx])
+        idx += 1
+    return paths
+
+
 def _run_local_tests(repo_dir: Path, cfg: dict, *, timeout_s: float = 180.0) -> tuple[int, str]:
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -64,11 +107,11 @@ def _run_local_tests(repo_dir: Path, cfg: dict, *, timeout_s: float = 180.0) -> 
     }
     setup_cmd = cfg["commands"].get("setup")
     if setup_cmd:
-        proc = subprocess.run(setup_cmd, cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s)
+        proc = subprocess.run(_sandbox_cmd(setup_cmd, repo_dir), cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s)
         if proc.returncode != 0:
             return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
     proc = subprocess.run(
-        cfg["commands"]["test"], cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
+        _sandbox_cmd(cfg["commands"]["test"], repo_dir), cwd=str(repo_dir), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
     )
     out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     return proc.returncode, out[-2000:]
@@ -108,6 +151,7 @@ def author_story(
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run tests locally, then commit/push/PR."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
+    validate_push_target(push_url, owner, short)
     full_repo = f"{owner}/{short}"
     validate_branch(base_branch)
     story_id = str(story["id"])
@@ -148,16 +192,18 @@ def author_story(
             feedback = "No file changes were produced. Implement the story and add tests."
             continue
 
-        # Policy gate BEFORE touching git checkout or pushing.
-        safe_files = check_changed_paths(changed_files)
+        # Validate broker-reported list first, then verify ACTUAL git diff after patch apply.
+        check_changed_paths(changed_files)
 
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
             work = Path(tmp) / short
             _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
             _run_git(work, ["checkout", "-B", branch, f"origin/{base_branch}"])
-            _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
-
+            # Load sov-program.toml from UNPATCHED base tree so patches cannot hijack test commands.
             cfg = load_program_config(work)
+            _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
+            actual_files = check_changed_paths(_actual_changed_files(work))
+
             rc, test_out = _run_local_tests(work, cfg)
             patch_sha = hashlib.sha256(patch.encode("utf-8")).hexdigest()
             if agile is not None:
@@ -175,6 +221,10 @@ def author_story(
                 feedback = test_out
                 continue
 
+            # Re-verify clean working tree paths after test run, then stage literal paths only.
+            safe_files = check_changed_paths(_actual_changed_files(work))
+            if set(safe_files) != set(actual_files):
+                raise PermissionError("test_run_mutated_tracked_files")
             _run_git(work, ["add", "--", *safe_files])
             msg = (
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"

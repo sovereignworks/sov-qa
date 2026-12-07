@@ -15,7 +15,12 @@ from uuid import uuid4
 from sov_qa.author import author_story
 from sov_qa.http_util import AgentClient, AgileClient, GitHubClient, HttpClientError
 from sov_qa.review import REVIEW_CHECK_NAME, review_pr
-from sov_qa.ship import GITHUB_ACTIONS_APP_ID, MERGE_REVOKED_EXIT_CODE, ship_pr
+from sov_qa.ship import (
+    GITHUB_ACTIONS_APP_ID,
+    MERGE_REVOKED_EXIT_CODE,
+    ship_pr,
+    verify_required_checks,
+)
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -75,6 +80,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.state = {
             "prs": {},
             "pr_files": {},
+            "commits": {},
             "check_runs": {},
             "labels": [],
             "agile_ops": [],
@@ -106,9 +112,13 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                     cid = self.path.split("/")[3]
                     self._send(200, st["attestations"][cid])
                     return
-                if "/pulls/" in self.path and self.path.endswith("/files?per_page=100"):
+                if "/pulls/" in self.path and "/files?" in self.path:
                     num = int(self.path.split("/pulls/")[1].split("/")[0])
-                    self._send(200, [{"filename": f} for f in st["pr_files"].get(num, [])])
+                    page = int(self.path.split("&page=")[1]) if "&page=" in self.path else 1
+                    all_entries = st["pr_files"].get(num, [])
+                    chunk = all_entries[(page - 1) * 100 : page * 100]
+                    formatted = [e if isinstance(e, dict) else {"filename": e} for e in chunk]
+                    self._send(200, formatted)
                     return
                 if "/pulls/" in self.path:
                     num = int(self.path.split("/pulls/")[1].split("?")[0])
@@ -117,6 +127,11 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                 if "/check-runs" in self.path:
                     sha = self.path.split("/commits/")[1].split("/")[0]
                     self._send(200, {"check_runs": st["check_runs"].get(sha, [])})
+                    return
+                if "/commits/" in self.path:
+                    sha = self.path.split("/commits/")[1].split("?")[0]
+                    msg = st["commits"].get(sha, "")
+                    self._send(200, {"sha": sha, "commit": {"message": msg}})
                     return
                 self._send(404, {"error": "not_found"})
 
@@ -132,6 +147,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                         "state": resp["state"],
                         "family": resp.get("family", "openai"),
                         "target_repo": body.get("target_repo"),
+                        "target_branch": body.get("target_branch"),
                     }
                     self._send(200, resp)
                     return
@@ -234,9 +250,23 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertEqual(ops.count("record_evidence"), 2)
         self.assertIn("request_review", ops)
 
+        # Unreported protected file inside patch MUST be caught by actual git diff check!
+        sneaky_patch = (
+            "diff --git a/.github/workflows/pwn.yml b/.github/workflows/pwn.yml\n"
+            "new file mode 100644\n--- /dev/null\n+++ b/.github/workflows/pwn.yml\n"
+            "@@ -0,0 +1 @@\n+name: pwn\n"
+        )
+        self.state["next_agent_responses"] = [
+            {"id": "call-sneaky", "family": "openai", "workspace_patch": sneaky_patch, "changed_files": ["app.py"]},
+        ]
+        with self.assertRaisesRegex(PermissionError, "protected_path_forbidden"):
+            author_story(story, repo_slug="sov-canary", mirror_dir=self.remote, push_url=str(self.remote), enrolled=self.enrolled, agent=self.agent)
+
     def test_review_cross_family_attestation_two_family_sensitive_and_ledger(self):
         pr_sha = "1" * 40
-        self.state["attestations"]["call-auth1"] = {"id": "call-auth1", "state": "done", "family": "openai", "target_repo": "sovereignworks/sov-canary"}
+        self.state["attestations"]["call-auth1"] = {"id": "call-auth1", "state": "done", "family": "openai", "target_repo": "sovereignworks/sov-canary", "target_branch": "story/st-1"}
+        self.state["attestations"]["call-auth2"] = {"id": "call-auth2", "state": "done", "family": "google", "target_repo": "sovereignworks/sov-canary", "target_branch": "story/st-1"}
+        self.state["commits"][pr_sha] = "feat: round 1\n\nSov-Author-Call-Id: call-auth1\n"
         self.state["prs"][1] = {
             "number": 1, "title": "Auth update", "body": "Sov-Author-Call-Id: call-auth1\nSov-Story-Id: st-1",
             "head": {"sha": pr_sha, "ref": "story/st-1"}, "base": {"ref": "main"},
@@ -263,19 +293,28 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         )
         self.assertEqual(r_blocked["reason"], "rework_shopping_blocked")
 
-        # New SHA with 2 distinct non-author approvals succeeds!
+        # Rework SHA authored by google (PR body still says call-auth1/openai) -> head commit trailer overrides!
         new_sha = "2" * 40
         self.state["prs"][1]["head"]["sha"] = new_sha
+        self.state["commits"][new_sha] = "fix: rework\n\nSov-Author-Call-Id: call-auth2\n"
         self.state["next_agent_responses"] = [
             {"id": "rev-3", "family": "anthropic", "answer": '{"verdict": "APPROVE", "summary": "clean", "findings": []}'},
-            {"id": "rev-4", "family": "google", "answer": '{"verdict": "APPROVE", "summary": "verified", "findings": []}'},
+            {"id": "rev-4", "family": "openai", "answer": '{"verdict": "APPROVE", "summary": "verified", "findings": []}'},
         ]
         r2 = review_pr(
             repo_slug="sov-canary", pr_number=1, enrolled=self.enrolled, gh=self.gh,
             agent=self.agent, agile=self.agile, review_id="rr-1", reviewer_id="sovworks-review", ledger_path=ledger,
         )
         self.assertTrue(r2["approved"])
-        self.assertEqual(set(r2["reviewer_families"]), {"anthropic", "google"})
+        self.assertEqual(r2["author_family"], "google")
+        self.assertEqual(set(r2["reviewer_families"]), {"anthropic", "openai"})
+
+        # Pagination (>100 files) + rename previous_filename protected path caught!
+        self.state["prs"][3] = {"number": 3, "title": "Huge", "body": "", "head": {"sha": "3" * 40, "ref": "story/huge"}, "base": {"ref": "main"}}
+        self.state["pr_files"][3] = [f"pkg/f{i}.py" for i in range(105)] + [{"filename": "safe.txt", "previous_filename": ".github/workflows/ci.yml"}]
+        r3 = review_pr(repo_slug="sov-canary", pr_number=3, enrolled=self.enrolled, gh=self.gh, agent=self.agent)
+        self.assertFalse(r3["approved"])
+        self.assertIn("protected_path_forbidden", r3["reason"])
 
     def test_ship_app_id_pinning_broken_smoke_never_delivers_and_success_delivers(self):
         head_sha = self.base_sha
@@ -286,10 +325,25 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         }
         self.state["pr_files"][2] = ["app.py"]
 
-        # 1. Spoofed CI check from wrong App ID MUST be rejected!
+        # 1. Empty allowed_app_ids MUST fail closed, and newer failing run overrides older success!
+        ok_unpinned, _ = verify_required_checks(
+            [{"id": 1, "name": REVIEW_CHECK_NAME, "status": "completed", "conclusion": "success", "app_id": 15368}],
+            required_checks={REVIEW_CHECK_NAME: set()},
+        )
+        self.assertFalse(ok_unpinned)
+        ok_stale, _ = verify_required_checks(
+            [
+                {"id": 10, "name": REVIEW_CHECK_NAME, "status": "completed", "conclusion": "success", "app_id": 99999},
+                {"id": 11, "name": REVIEW_CHECK_NAME, "status": "completed", "conclusion": "action_required", "app_id": 99999},
+            ],
+            required_checks={REVIEW_CHECK_NAME: {99999}},
+        )
+        self.assertFalse(ok_stale)
+
+        # 2. Spoofed CI check from wrong App ID MUST be rejected!
         self.state["check_runs"][head_sha] = [
-            {"name": "test", "status": "completed", "conclusion": "success", "app": {"id": 777}},
-            {"name": REVIEW_CHECK_NAME, "status": "completed", "conclusion": "success", "app": {"id": 99999}},
+            {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "app": {"id": 777}},
+            {"id": 2, "name": REVIEW_CHECK_NAME, "status": "completed", "conclusion": "success", "app": {"id": 99999}},
         ]
         spoofed = ship_pr(
             repo_slug="sov-canary", pr_number=2, enrolled=self.enrolled, gh=self.gh,

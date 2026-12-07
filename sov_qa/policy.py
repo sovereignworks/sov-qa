@@ -94,8 +94,11 @@ def load_enrolled_repos(path: str | Path = DEFAULT_ENROLLED_REPOS_PATH) -> dict:
 
 
 def assert_external_product_repo(repo: str, enrolled: dict) -> tuple[str, str]:
-    """Enforce that repo is an enrolled external product and NEVER an internal SovWorks repo."""
-    owner, short = parse_repo_slug(repo, default_owner=enrolled.get("owner", "sovereignworks"))
+    """Enforce that repo is an enrolled external product under the enrolled owner, never internal."""
+    expected_owner = str(enrolled.get("owner") or "sovereignworks").strip()
+    owner, short = parse_repo_slug(repo, default_owner=expected_owner)
+    if owner.lower() != expected_owner.lower():
+        raise PermissionError(f"owner_mismatch:{owner}")
     if short.lower() in INTERNAL_FORBIDDEN_REPOS:
         raise PermissionError(f"internal_repo_forbidden:{short}")
     allowed = {r.lower() for r in enrolled.get("external_product_repos", ())}
@@ -104,9 +107,28 @@ def assert_external_product_repo(repo: str, enrolled: dict) -> tuple[str, str]:
     return owner, short
 
 
+def validate_push_target(push_url: str, owner: str, short: str) -> str:
+    """Bind push_url to the validated external product repo (blocks pushing to internal repos)."""
+    if not isinstance(push_url, str) or not push_url.strip():
+        raise ValueError("invalid_push_url")
+    cleaned = push_url.strip().rstrip("/")
+    low = cleaned.lower().removesuffix(".git")
+    tail = low.rsplit("/", 1)[-1]
+    if tail in INTERNAL_FORBIDDEN_REPOS:
+        raise PermissionError(f"internal_push_target_forbidden:{tail}")
+    if low.startswith(("http://", "https://", "ssh://", "git@")):
+        expected_suffix = f"/{owner.lower()}/{short.lower()}"
+        colon_suffix = f":{owner.lower()}/{short.lower()}"
+        if not low.endswith((expected_suffix, colon_suffix)):
+            raise PermissionError(f"push_url_repo_mismatch:{owner}/{short}")
+    return push_url
+
+
 def normalize_rel_path(path: str) -> str:
     if not isinstance(path, str) or not path or "\x00" in path:
         raise ValueError("invalid_path")
+    if path.startswith(":"):
+        raise PermissionError(f"git_magic_pathspec_forbidden:{path}")
     norm = path.replace("\\", "/")
     if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
         raise PermissionError(f"absolute_path_forbidden:{path}")
@@ -200,11 +222,27 @@ def _count_lines(path: Path) -> int:
         return sum(1 for _ in handle)
 
 
-def check_size_gate(repo_dir: str | Path) -> dict:
-    """Enforce sov-program.toml file, src, and test LOC caps as a blocking gate."""
+def check_size_gate(
+    repo_dir: str | Path,
+    *,
+    hard_max_file: int | None = None,
+    hard_max_src: int | None = None,
+    hard_max_test: int | None = None,
+) -> dict:
+    """Enforce sov-program.toml file, src, and test LOC caps (bounded by hard ceilings)."""
     root = Path(repo_dir).resolve()
     cfg = load_program_config(root)
-    limits = cfg["limits"]
+    limits = dict(cfg["limits"])
+    if cfg["name"] == "sov-qa":
+        hard_max_file = 500 if hard_max_file is None else hard_max_file
+        hard_max_src = 2500 if hard_max_src is None else hard_max_src
+        hard_max_test = 1500 if hard_max_test is None else hard_max_test
+    if hard_max_file is not None:
+        limits["max_file_lines"] = min(limits["max_file_lines"], hard_max_file)
+    if hard_max_src is not None:
+        limits["max_src_lines"] = min(limits["max_src_lines"], hard_max_src)
+    if hard_max_test is not None:
+        limits["max_test_lines"] = min(limits["max_test_lines"], hard_max_test)
     src_lines, test_lines = 0, 0
     violations: list[str] = []
     skip_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".ruff_cache", "build", "dist"}

@@ -29,18 +29,21 @@ def verify_required_checks(
     *,
     required_checks: dict[str, set[int]],
 ) -> tuple[bool, list[str]]:
-    """Verify every required check completed successfully AND came from an expected GitHub App ID."""
+    """Verify the LATEST run of every required check succeeded from a pinned GitHub App ID (fail closed)."""
+    if not required_checks:
+        return False, ["no_required_checks_configured"]
     missing_or_bad: list[str] = []
     for name, allowed_app_ids in required_checks.items():
-        matching = [
-            c for c in check_runs
-            if c.get("name") == name
-            and c.get("status") == "completed"
-            and c.get("conclusion") == "success"
-            and (not allowed_app_ids or c.get("app_id") in allowed_app_ids)
-        ]
-        if not matching:
-            missing_or_bad.append(f"check_failed_or_untrusted_app:{name}")
+        if not allowed_app_ids:
+            missing_or_bad.append(f"unpinned_check_app_id:{name}")
+            continue
+        trusted = [c for c in check_runs if c.get("name") == name and c.get("app_id") in allowed_app_ids]
+        if not trusted:
+            missing_or_bad.append(f"check_missing_or_untrusted_app:{name}")
+            continue
+        latest = max(trusted, key=lambda c: (int(c.get("id") or 0), str(c.get("completed_at") or "")))
+        if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+            missing_or_bad.append(f"latest_check_not_success:{name}:{latest.get('conclusion')}")
     return (not missing_or_bad), missing_or_bad
 
 
@@ -228,14 +231,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-id")
     parser.add_argument("--ci-check", action="append", default=["test"])
     parser.add_argument("--ci-app-id", type=int, default=GITHUB_ACTIONS_APP_ID)
-    parser.add_argument("--review-app-id", type=int, default=0)
+    parser.add_argument("--review-app-id", type=int, required=True)
+    parser.add_argument("--merge-cmd", nargs="+")
     args = parser.parse_args(argv)
 
+    if args.ci_app_id <= 0 or args.review_app_id <= 0:
+        raise ValueError("positive_app_ids_required")
     enrolled = load_enrolled_repos(args.enrolled_repos)
     gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in args.ci_check}
-    req_checks[REVIEW_CHECK_NAME] = {args.review_app_id} if args.review_app_id else set()
+    req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
     result = ship_pr(
         repo_slug=args.repo,
         pr_number=args.pr,
@@ -246,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         agile=agile,
         story_id=args.story_id,
         review_id=args.review_id,
+        merge_cmd=args.merge_cmd,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1

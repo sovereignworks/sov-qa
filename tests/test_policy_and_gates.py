@@ -18,6 +18,7 @@ from sov_qa.policy import (
     load_enrolled_repos,
     load_program_config,
     required_reviewer_families,
+    validate_push_target,
 )
 from sov_qa.red_green import check_red_green
 from sov_qa.test_gate import check_test_file
@@ -53,6 +54,16 @@ class TestPolicyAndGates(unittest.TestCase):
                     assert_external_product_repo(internal, {"owner": "sovereignworks", "external_product_repos": (internal,)})
             with self.assertRaisesRegex(PermissionError, "repo_not_enrolled"):
                 assert_external_product_repo("unknown-repo", enrolled)
+            with self.assertRaisesRegex(PermissionError, "owner_mismatch"):
+                assert_external_product_repo("evilorg/sov-canary", enrolled)
+            with self.assertRaisesRegex(PermissionError, "internal_push_target_forbidden"):
+                validate_push_target("https://github.com/sovereignworks/sov-qa.git", "sovereignworks", "sov-canary")
+            with self.assertRaisesRegex(PermissionError, "push_url_repo_mismatch"):
+                validate_push_target("https://github.com/evilorg/sov-canary.git", "sovereignworks", "sov-canary")
+            self.assertEqual(
+                validate_push_target("https://github.com/sovereignworks/sov-canary.git", "sovereignworks", "sov-canary"),
+                "https://github.com/sovereignworks/sov-canary.git",
+            )
 
     def test_protected_paths_and_sensitive_family_count(self):
         self.assertEqual(check_changed_paths(["app/main.py", "tests/test_main.py"]), ["app/main.py", "tests/test_main.py"])
@@ -68,6 +79,8 @@ class TestPolicyAndGates(unittest.TestCase):
             "../escape.py",
             "/etc/passwd",
             r".github\workflows\ci.yml",
+            ":(glob)**",
+            ":(top).github/workflows/ci.yml",
         ):
             with self.assertRaises(PermissionError):
                 check_changed_paths([bad])
@@ -95,6 +108,16 @@ class TestPolicyAndGates(unittest.TestCase):
             joined = "\n".join(bad_rep["violations"])
             self.assertIn("file_cap_exceeded: pkg/b.py", joined)
             self.assertIn("src_cap_exceeded", joined)
+
+            # Hard upper ceiling cannot be raised via sov-program.toml for sov-qa
+            (root / "sov-program.toml").write_text(
+                '[program]\nname = "sov-qa"\n[limits]\nmax_file_lines = 99999\nmax_src_lines = 99999\nmax_test_lines = 99999\n',
+                encoding="utf-8",
+            )
+            capped = check_size_gate(root)
+            self.assertEqual(capped["limits"]["max_file_lines"], 500)
+            self.assertEqual(capped["limits"]["max_src_lines"], 2500)
+            self.assertEqual(capped["limits"]["max_test_lines"], 1500)
 
     def test_program_and_deploy_config_loaders(self):
         with tempfile.TemporaryDirectory() as td:
