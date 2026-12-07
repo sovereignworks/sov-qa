@@ -475,8 +475,14 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         )
         self.assertTrue(res2["approved"], res2)
 
-        # 3. Mismatched patch SHA in broker attestation fails closed.
+        # 3. Mismatched or missing patch SHA when attestation has one fails closed.
         self.state["attestations"]["call-auth5"]["workspace_patch_sha256"] = "d" * 64
+        with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
+            review_pr(
+                repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
+                agent=self.agent, ledger_path=ledger,
+            )
+        self.state["prs"][5]["body"] = f"Sov-Author-Call-Id: call-auth5\nSov-Base-Sha: {self.base_sha}\n"
         with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
             review_pr(
                 repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,

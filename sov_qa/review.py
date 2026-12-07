@@ -165,10 +165,10 @@ def review_pr(
     ):
         raise PermissionError("invalid_author_attestation")
     base_match = _BASE_SHA_TRAILER_RE.search(trailer_src)
-    if att.get("workspace_base_sha") and base_match and att["workspace_base_sha"] != base_match.group(1):
+    if att.get("workspace_base_sha") and (not base_match or att["workspace_base_sha"] != base_match.group(1)):
         raise PermissionError("author_attestation_base_sha_mismatch")
     patch_match = _PATCH_SHA_TRAILER_RE.search(trailer_src)
-    if att.get("workspace_patch_sha256") and patch_match and att["workspace_patch_sha256"] != patch_match.group(1):
+    if att.get("workspace_patch_sha256") and (not patch_match or att["workspace_patch_sha256"] != patch_match.group(1)):
         raise PermissionError("author_attestation_patch_sha_mismatch")
     author_family = str(att.get("family") or "").strip().lower()
     if not author_family:
@@ -211,6 +211,8 @@ def review_pr(
                 "summary": f"reviewer_infra_failed:{run.get('error') or run.get('state')}",
                 "findings": [f"Reviewer seat {seat_idx + 1} infra failure: state={run.get('state')} error={run.get('error')}"],
             }
+            seats.append({"call_id": run.get("id"), "family": fam, **verdict})
+            break
         elif fam in used_families:
             verdict = {
                 "verdict": "CHANGES_REQUESTED",
@@ -334,7 +336,9 @@ def main(argv: list[str] | None = None) -> int:
         status_mode=args.status_mode,
     )
     print(json.dumps(result, indent=2))
-    return 0 if result.get("approved") else 1
+    if result.get("approved"):
+        return 0
+    return 2 if result.get("retryable") else 1
 
 
 if __name__ == "__main__":
