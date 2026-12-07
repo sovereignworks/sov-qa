@@ -43,19 +43,19 @@ def _run_git(
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "LANG": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": "*",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "SovWorks Author",
         "GIT_AUTHOR_EMAIL": "author@sovereignworks.local",
         "GIT_COMMITTER_NAME": "SovWorks Author",
         "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
     }
-    askpass_dir = None
+    tmp_dir = tempfile.TemporaryDirectory(prefix="sov-gitcfg-")
     try:
+        gitconfig = Path(tmp_dir.name) / "gitconfig"
+        gitconfig.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+        env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         if git_token:
-            askpass_dir = tempfile.TemporaryDirectory(prefix="sov-askpass-")
-            askpass = Path(askpass_dir.name) / "askpass.sh"
+            askpass = Path(tmp_dir.name) / "askpass.sh"
             askpass.write_text(
                 "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n"
                 "  *) printf '%s\\n' \"$SOV_GIT_TOKEN\" ;;\nesac\n",
@@ -67,7 +67,6 @@ def _run_git(
         proc = subprocess.run(
             [
                 "git", "--literal-pathspecs",
-                "-c", "safe.directory=*",
                 "-c", f"core.hooksPath={os.devnull}",
                 "-c", "core.fsmonitor=false",
                 *args,
@@ -81,8 +80,7 @@ def _run_git(
             timeout=timeout_s,
         )
     finally:
-        if askpass_dir is not None:
-            askpass_dir.cleanup()
+        tmp_dir.cleanup()
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
         if git_token:

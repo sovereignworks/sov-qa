@@ -62,31 +62,33 @@ def _run_hook(cmd: list[str], *, sha: str, repo: str, cwd: Path, timeout_s: floa
 
 
 def _checkout_sha(mirror_dir: Path, sha: str, dest: Path) -> None:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "LANG": "C.UTF-8",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": "*",
-    }
-    subprocess.run(
-        ["git", "-c", "safe.directory=*", "-c", f"core.hooksPath={os.devnull}", "clone", "--no-hardlinks", str(mirror_dir), str(dest)],
-        env=env, check=True, capture_output=True, text=True, timeout=60,
-    )
-    res = subprocess.run(
-        ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", sha],
-        cwd=str(dest), env=env, capture_output=True, text=True, check=False, timeout=60,
-    )
-    if res.returncode != 0:
+    with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
+        gitconfig = Path(cfg_dir) / "gitconfig"
+        gitconfig.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": str(gitconfig),
+        }
         subprocess.run(
-            ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", "origin", sha],
-            cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
+            ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--no-hardlinks", str(mirror_dir), str(dest)],
+            env=env, check=True, capture_output=True, text=True, timeout=60,
         )
-        subprocess.run(
-            ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", "FETCH_HEAD"],
-            cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
+        res = subprocess.run(
+            ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", sha],
+            cwd=str(dest), env=env, capture_output=True, text=True, check=False, timeout=60,
         )
+        if res.returncode != 0:
+            subprocess.run(
+                ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", "origin", sha],
+                cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
+            )
+            subprocess.run(
+                ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", "FETCH_HEAD"],
+                cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
+            )
 
 
 def ship_pr(
