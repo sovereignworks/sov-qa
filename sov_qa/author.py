@@ -244,7 +244,9 @@ def author_story(
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
             work = Path(tmp) / short
             _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-            _run_git(work, ["checkout", "-B", branch, f"origin/{base_branch}"])
+            checkout_ref = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else f"origin/{base_branch}"
+            _run_git(work, ["checkout", "-B", branch, checkout_ref])
+            base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
             # Load sov-program.toml from UNPATCHED base tree so patches cannot hijack test commands.
             cfg = load_program_config(work)
             _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
@@ -275,6 +277,8 @@ def author_story(
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
                 f"Sov-Story-Id: {story_id}\n"
                 f"Sov-Author-Call-Id: {call_id}\n"
+                f"Sov-Base-Sha: {base_sha}\n"
+                f"Sov-Patch-Sha256: {patch_sha}\n"
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
@@ -290,6 +294,8 @@ def author_story(
                 f"Automated external-product change for story `{story_id}`.\n\n"
                 f"Sov-Story-Id: {story_id}\n"
                 f"Sov-Author-Call-Id: {call_id}\n"
+                f"Sov-Base-Sha: {base_sha}\n"
+                f"Sov-Patch-Sha256: {patch_sha}\n"
                 f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
             )
             pr = gh.create_pr(

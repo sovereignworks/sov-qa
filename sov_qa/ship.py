@@ -71,7 +71,10 @@ def _checkout_sha(
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
         gitconfig = Path(cfg_dir) / "gitconfig"
-        gitconfig.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
+        gitconfig.write_text(
+            f"[safe]\n\tdirectory = {mirror_dir.resolve()}\n\tdirectory = {dest.resolve()}\n",
+            encoding="utf-8",
+        )
         env = {
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "LANG": "C.UTF-8",
@@ -268,10 +271,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agile-token-file")
     parser.add_argument("--story-id")
     parser.add_argument("--review-id")
-    parser.add_argument("--ci-check", action="append", default=["test"])
+    parser.add_argument("--ci-check", action="append", default=None)
     parser.add_argument("--ci-app-id", type=int, default=GITHUB_ACTIONS_APP_ID)
     parser.add_argument("--review-app-id", type=int, default=0)
-    parser.add_argument("--review-status-mode", choices=("check-run", "commit-status"), default="commit-status")
+    parser.add_argument("--review-status-mode", choices=("check-run", "commit-status"), default="check-run")
     parser.add_argument("--merge-cmd", nargs="+")
     args = parser.parse_args(argv)
 
@@ -280,7 +283,8 @@ def main(argv: list[str] | None = None) -> int:
     enrolled = load_enrolled_repos(args.enrolled_repos)
     gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
-    req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in args.ci_check}
+    ci_checks = args.ci_check or ["test"]
+    req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in ci_checks}
     require_review_status = args.review_status_mode == "commit-status"
     if not require_review_status:
         if args.review_app_id <= 0:
