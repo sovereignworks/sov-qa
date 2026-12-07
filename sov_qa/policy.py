@@ -121,6 +121,8 @@ def validate_push_target(push_url: str, owner: str, short: str) -> str:
         colon_suffix = f":{owner.lower()}/{short.lower()}"
         if not low.endswith((expected_suffix, colon_suffix)):
             raise PermissionError(f"push_url_repo_mismatch:{owner}/{short}")
+    elif not os.path.isabs(cleaned):
+        raise PermissionError("push_url_must_be_explicit_url_or_abs_path")
     return push_url
 
 
