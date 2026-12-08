@@ -22,17 +22,19 @@ STAGE_SKILLS = {
 }
 
 
+def _collect_lint_failures(agile: AgileClient, program_code: str) -> list[dict]:
+    out: list[dict] = []
+    for st in agile.rpc("query_backlog", program_code=program_code):
+        if st.get("status") in ("backlog", "ready"):
+            rep = agile.rpc("lint_story", story_id=st["id"])
+            if not rep.get("ok"):
+                out.append({"story_id": st["id"], "title": st.get("title"), "findings": rep.get("findings", [])})
+    return out
+
+
 def run_plan_stage(
-    stage: str,
-    *,
-    program_code: str,
-    repo_slug: str,
-    enrolled: dict,
-    agent: AgentClient,
-    agile: AgileClient,
-    sprint_id: str | None = None,
-    select: dict | None = None,
-    timeout_s: float = 600.0,
+    stage: str, *, program_code: str, repo_slug: str, enrolled: dict, agent: AgentClient,
+    agile: AgileClient, sprint_id: str | None = None, select: dict | None = None, timeout_s: float = 600.0,
 ) -> dict:
     """Run one top-model planning/audit stage using real read-only repo checkout + sov-agile MCP."""
     if stage not in STAGE_SKILLS:
@@ -40,14 +42,7 @@ def run_plan_stage(
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo = f"{owner}/{short}"
 
-    lint_failures: list[dict] = []
-    if stage == "audit":
-        stories = agile.rpc("query_backlog", program_code=program_code)
-        for st in stories:
-            if st.get("status") in ("backlog", "ready"):
-                rep = agile.rpc("lint_story", story_id=st["id"])
-                if not rep.get("ok"):
-                    lint_failures.append({"story_id": st["id"], "title": st.get("title"), "findings": rep.get("findings", [])})
+    lint_failures = _collect_lint_failures(agile, program_code) if stage == "audit" else []
 
     skill_path = SKILLS_DIR / STAGE_SKILLS[stage]
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
@@ -75,19 +70,13 @@ def run_plan_stage(
         "wait_s": 60,
     }
     run = agent.call_and_wait(payload, max_wait_s=timeout_s + 30.0)
+    if stage == "audit" and run.get("state") == "done":
+        lint_failures = _collect_lint_failures(agile, program_code)
     ok = run.get("state") == "done" and (stage != "audit" or not lint_failures)
     return {
-        "ok": ok,
-        "stage": stage,
-        "program_code": program_code,
-        "repo": full_repo,
-        "call_id": run.get("id"),
-        "lane_key": run.get("lane_key"),
-        "family": run.get("family"),
-        "state": run.get("state"),
-        "lint_failures": lint_failures,
-        "answer": run.get("answer", ""),
-        "error": run.get("error", ""),
+        "ok": ok, "stage": stage, "program_code": program_code, "repo": full_repo,
+        "call_id": run.get("id"), "lane_key": run.get("lane_key"), "family": run.get("family"),
+        "state": run.get("state"), "lint_failures": lint_failures, "answer": run.get("answer", ""), "error": run.get("error", ""),
     }
 
 
