@@ -66,16 +66,20 @@ def run_plan_stage(
         if latest_raw is not None:
             raw_res = latest_raw.get("results")
             res_list = raw_res if isinstance(raw_res, list) else []
+            def _opt_int(v: object) -> int | None:
+                return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+            def _opt_errs(v: object) -> list[str]:
+                return [sanitize_prompt_str(e, 120) for e in v[:2]] if isinstance(v, list) else []
             latest_eval = {
-                "contract_version": latest_raw.get("contract_version"),
+                "contract_version": _opt_int(latest_raw.get("contract_version")),
                 "ok": bool(latest_raw.get("ok")),
-                "total": int(latest_raw.get("total") or len(res_list)),
+                "total": _opt_int(latest_raw.get("total")) if _opt_int(latest_raw.get("total")) is not None else len(res_list),
                 "results": [
                     {
                         "oracle_id": sanitize_prompt_str(r.get("oracle_id") or r.get("name"), 40),
                         "ok": bool(r.get("ok")),
-                        "status": r.get("status"),
-                        "errors": [sanitize_prompt_str(e, 120) for e in (r.get("errors") or [])[:2]],
+                        "status": _opt_int(r.get("status")),
+                        "errors": _opt_errs(r.get("errors")),
                     }
                     for r in res_list[:25]
                     if isinstance(r, dict)

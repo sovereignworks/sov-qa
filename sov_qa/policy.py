@@ -288,8 +288,11 @@ def check_size_gate(
 
 def sanitize_prompt_str(val: object, max_len: int) -> str:
     """Collapse whitespace/newlines, neutralize fence markers, and cap length for prompt safety."""
-    text = " ".join(str(val or "").split())
-    text = text.replace("```", "'''").replace("<<<", "< < <").replace(">>>", "> > >")
+    text = " ".join(str(val or "").split()).replace("```", "'''")
+    while "<<" in text:
+        text = text.replace("<<", "< <")
+    while ">>" in text:
+        text = text.replace(">>", "> >")
     return text[:max_len]
 
 
@@ -351,33 +354,32 @@ def apply_contract_amendments(
             after_snap = {k: new_o[k] for k in snap_keys}
             needs_review = False
         elif act == "amend":
-            if existing is None or existing.get("status") == "deprecated" or after is None or not any(k in after for k in mut_keys):
+            if existing is None or str(existing.get("status") or "").lower() == "deprecated" or after is None or not any(k in after for k in mut_keys):
                 continue
             before_snap = {k: existing.get(k) for k in snap_keys}
+            after_snap = dict(before_snap)
             for k in mut_keys:
                 if k in after:
-                    existing[k] = (after[k] if isinstance(after[k], dict) else None) if k == "check" else sanitize_prompt_str(after[k], caps[k])
-            after_snap = {k: existing.get(k) for k in snap_keys}
+                    after_snap[k] = (after[k] if isinstance(after[k], dict) else None) if k == "check" else sanitize_prompt_str(after[k], caps[k])
             if after_snap == before_snap:
                 continue
-            existing["last_modified_version"] = to_ver
             needs_review = True
         else:
-            if existing is None or existing.get("status") == "deprecated":
+            if existing is None or str(existing.get("status") or "").lower() == "deprecated":
                 continue
             before_snap = {k: existing.get(k) for k in snap_keys}
-            existing["status"] = "deprecated"
-            existing["last_modified_version"] = to_ver
-            after_snap = {k: existing.get(k) for k in snap_keys}
+            after_snap = {**before_snap, "status": "deprecated"}
             needs_review = True
         am_log.append({
             "amendment_id": f"AMD-{len(am_log) + 1:03d}", "oracle_id": oid, "action": act,
             "direction": dirn, "from_version": from_ver, "to_version": to_ver,
+            "status": "pending_human_review" if needs_review else "applied",
             "before": before_snap, "after": after_snap, "reason": reason,
             "evidence": evidence, "proposed_by": "oracle", "call_id": call_id,
             "needs_human_review": needs_review, "timestamp_utc": datetime.now(UTC).isoformat(),
         })
-        contract["version"] = to_ver
+        if not needs_review:
+            contract["version"] = to_ver
         applied += 1
         needs_review_applied = needs_review_applied or needs_review
     return applied, needs_review_applied

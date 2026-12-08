@@ -203,29 +203,21 @@ def freeze_qa_plan(
 
 
 def _extract_contract_http_checks(oracles: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Build normalized HTTP checks from pre-amendment active oracles; fail closed on invalid/empty HTTP checks."""
+    """Build normalized HTTP checks from active oracles; fail closed on missing/empty HTTP checks."""
     valid_checks: list[dict] = []
     bad_results: list[dict] = []
     for o in oracles:
-        if not isinstance(o, dict) or o.get("status") != "active":
+        if not isinstance(o, dict) or str(o.get("status") or "").strip().lower() != "active":
             continue
         oid = sanitize_prompt_str(o.get("id") or "unknown", 40)
         raw_chk = o.get("check")
         is_http = str(o.get("kind") or "http").strip().lower() == "http"
         if not is_http and not isinstance(raw_chk, dict):
             continue
-        if not isinstance(raw_chk, dict):
-            bad_results.append({"oracle_id": oid, "name": oid, "ok": False, "status": 0, "errors": ["missing_http_check"]})
+        if not isinstance(raw_chk, dict) or not isinstance(raw_chk.get("path"), str) or not raw_chk["path"].strip():
+            bad_results.append({"oracle_id": oid, "name": oid, "ok": False, "status": 0, "errors": ["invalid_or_missing_http_check"]})
             continue
-        try:
-            norm = _normalize_checks([{**raw_chk, "name": oid}])
-        except (TypeError, ValueError) as exc:
-            bad_results.append({"oracle_id": oid, "name": oid, "ok": False, "status": 0, "errors": [f"invalid_http_check:{exc}"]})
-            continue
-        if not norm:
-            bad_results.append({"oracle_id": oid, "name": oid, "ok": False, "status": 0, "errors": ["empty_http_check_path"]})
-            continue
-        valid_checks.append(norm[0])
+        valid_checks.append(_normalize_checks([{**raw_chk, "name": oid}])[0])
     return valid_checks, bad_results
 
 
@@ -262,6 +254,10 @@ def _apply_living_oracle_updates(
         try:
             contract = load_validated_contract(contract_path)
             applied, needs_review_applied = apply_contract_amendments(contract, amendments, call_id=call_id)
+            has_unreviewed = needs_review_applied or any(
+                isinstance(a, dict) and a.get("needs_human_review") and not a.get("reviewed_at")
+                for a in (contract.get("amendments") or [])
+            )
             if http_results:
                 contract.setdefault("evaluations", []).append({
                     "evaluated_at": datetime.now(UTC).isoformat(),
@@ -285,7 +281,7 @@ def _apply_living_oracle_updates(
                 raise
             return {
                 "updated": True, "applied": applied, "version": contract["version"],
-                "eval_ok": eval_ok, "needs_human_review": needs_review_applied, "http_checks": len(http_results),
+                "eval_ok": eval_ok, "needs_human_review": has_unreviewed, "http_checks": len(http_results),
             }
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
