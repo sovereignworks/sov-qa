@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.
@@ -283,6 +284,105 @@ def check_size_gate(
         "limits": limits,
         "violations": violations,
     }
+
+
+def sanitize_prompt_str(val: object, max_len: int) -> str:
+    """Collapse whitespace/newlines, neutralize fence markers, and cap length for prompt safety."""
+    text = " ".join(str(val or "").split()).replace("```", "'''")
+    while "<<" in text:
+        text = text.replace("<<", "< <")
+    while ">>" in text:
+        text = text.replace(">>", "> >")
+    return text[:max_len]
+
+
+def load_validated_contract(contract_path: Path) -> dict:
+    """Fail-closed loader for Living Oracle contracts shared by oracle, plan, and loop."""
+    if not contract_path.is_file():
+        raise FileNotFoundError(f"oracle_contract_not_found:{contract_path}")
+    data = json.loads(contract_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("oracles"), list):
+        raise ValueError(f"invalid_oracle_contract:{contract_path}")  # noqa: TRY004
+    if data.get("amendments") is not None and not isinstance(data.get("amendments"), list):
+        raise ValueError(f"invalid_oracle_contract_amendments:{contract_path}")
+    if data.get("evaluations") is not None and not isinstance(data.get("evaluations"), list):
+        raise ValueError(f"invalid_oracle_contract_evaluations:{contract_path}")
+    int(data.get("version") or 1)
+    return data
+
+
+def apply_contract_amendments(
+    contract: dict, amendments: list[dict], *, call_id: str = "",
+) -> tuple[int, bool]:
+    """Apply auditable anti-gaming Living Oracle amendments in place; returns (applied_count, needs_human_review)."""
+    oracles: list[dict] = contract["oracles"]
+    am_log: list[dict] = contract.setdefault("amendments", [])
+    mut_keys = ("name", "detail", "check", "kind", "story_code")
+    snap_keys = (*mut_keys, "status")
+    caps = {"name": 120, "detail": 300, "kind": 24, "story_code": 40}
+    applied = 0
+    needs_review_applied = False
+    for item in amendments:
+        act = str(item.get("action") or "").strip().lower()
+        oid = sanitize_prompt_str(item.get("oracle_id"), 40)
+        reason = sanitize_prompt_str(item.get("reason"), 500)
+        evidence = sanitize_prompt_str(item.get("evidence"), 500)
+        dirn = str(item.get("direction") or "").strip().lower()
+        if act not in ("add", "amend", "deprecate") or not oid or not reason or not evidence:
+            continue
+        if act == "amend" and dirn == "added":
+            continue
+        dirn = "added" if act == "add" else ("deprecated" if act == "deprecate" else (dirn if dirn in ("tightened", "relaxed") else "relaxed"))
+        existing = next((o for o in oracles if o.get("id") == oid), None)
+        from_ver = int(contract.get("version") or 1)
+        to_ver = from_ver + 1
+        after = item.get("after") if isinstance(item.get("after"), dict) else None
+        before_snap: dict | None = None
+        if act == "add":
+            if existing is not None or after is None:
+                continue
+            chk = after.get("check") if isinstance(after.get("check"), dict) else None
+            new_o = {
+                "id": oid, "story_code": sanitize_prompt_str(after.get("story_code"), 40),
+                "name": sanitize_prompt_str(after.get("name") or oid, 120),
+                "kind": sanitize_prompt_str(after.get("kind") or ("http" if chk is not None else "manual"), 24),
+                "detail": sanitize_prompt_str(after.get("detail"), 300),
+                "check": chk,
+                "status": "active", "introduced_version": to_ver, "last_modified_version": to_ver,
+            }
+            oracles.append(new_o)
+            after_snap = {k: new_o[k] for k in snap_keys}
+            needs_review = False
+        elif act == "amend":
+            if existing is None or str(existing.get("status") or "").lower() == "deprecated" or after is None or not any(k in after for k in mut_keys):
+                continue
+            before_snap = {k: existing.get(k) for k in snap_keys}
+            after_snap = dict(before_snap)
+            for k in mut_keys:
+                if k in after:
+                    after_snap[k] = (after[k] if isinstance(after[k], dict) else None) if k == "check" else sanitize_prompt_str(after[k], caps[k])
+            if after_snap == before_snap:
+                continue
+            needs_review = True
+        else:
+            if existing is None or str(existing.get("status") or "").lower() == "deprecated":
+                continue
+            before_snap = {k: existing.get(k) for k in snap_keys}
+            after_snap = {**before_snap, "status": "deprecated"}
+            needs_review = True
+        am_log.append({
+            "amendment_id": f"AMD-{len(am_log) + 1:03d}", "oracle_id": oid, "action": act,
+            "direction": dirn, "from_version": from_ver, "to_version": to_ver,
+            "status": "pending_human_review" if needs_review else "applied",
+            "before": before_snap, "after": after_snap, "reason": reason,
+            "evidence": evidence, "proposed_by": "oracle", "call_id": call_id,
+            "needs_human_review": needs_review, "timestamp_utc": datetime.now(UTC).isoformat(),
+        })
+        if not needs_review:
+            contract["version"] = to_ver
+        applied += 1
+        needs_review_applied = needs_review_applied or needs_review
+    return applied, needs_review_applied
 
 
 def main(argv: list[str] | None = None) -> int:

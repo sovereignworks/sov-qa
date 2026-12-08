@@ -16,6 +16,7 @@ from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
     load_enrolled_repos,
+    load_validated_contract,
 )
 from .review import REVIEW_CHECK_NAME, review_pr
 from .ship import GITHUB_ACTIONS_APP_ID, ship_pr, verify_required_checks
@@ -113,6 +114,7 @@ def run_active_sprint(
     ci_check: str = "test",
     uat_url: str | None = None,
     uat_auth_file: str | Path | None = None,
+    oracle_contract_path: str | Path | None = None,
     plan_out: str | Path | None = None,
     ledger_path: str | Path | None = None,
     provenance_dir: str | Path | None = None,
@@ -125,6 +127,8 @@ def run_active_sprint(
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     rev_agile = agile_reviewer or agile
     uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
+    if oracle_contract_path:
+        load_validated_contract(Path(oracle_contract_path))
     sprints = agile.rpc("list_sprints", program_code=program_code)
     active = [s for s in sprints if s.get("status") == "active"]
     if not active:
@@ -240,7 +244,7 @@ def run_active_sprint(
                 oracle_res = run_oracle(
                     repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=rev_agile,
                     story_id=sid, delivery_id=delivery_id, author_family=author_family,
-                    plan_out=plan_out, uat_auth=uat_auth,
+                    plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
                 )
                 if not oracle_res.get("ok") or not oracle_res.get("passed"):
                     return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
@@ -271,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mirror-sync-cmd")
     parser.add_argument("--uat-url")
     parser.add_argument("--uat-auth-file")
+    parser.add_argument("--oracle-contract")
     parser.add_argument("--plan-out")
     parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
     parser.add_argument("--provenance-dir", default="/var/lib/sovworks/qa/provenance")
@@ -288,7 +293,8 @@ def main(argv: list[str] | None = None) -> int:
         mirror_sync_cmd=shlex.split(args.mirror_sync_cmd) if args.mirror_sync_cmd else None,
         gh_builder=GitHubClient(load_token_file(args.builder_github_token_file)),
         gh_reviewer=GitHubClient(load_token_file(args.reviewer_github_token_file)),
-        review_app_id=args.review_app_id, uat_url=args.uat_url, uat_auth_file=args.uat_auth_file, plan_out=args.plan_out,
+        review_app_id=args.review_app_id, uat_url=args.uat_url, uat_auth_file=args.uat_auth_file,
+        oracle_contract_path=args.oracle_contract, plan_out=args.plan_out,
         ledger_path=args.ledger_file, provenance_dir=args.provenance_dir, max_story_attempts=args.max_story_attempts,
         select={"model": args.select_model} if args.select_model else None, ci_check=args.ci_check,
     )
