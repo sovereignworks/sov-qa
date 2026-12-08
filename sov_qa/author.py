@@ -268,17 +268,17 @@ def author_story(
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
             work = Path(tmp) / short
             _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-            main_base_sha = validate_sha(_run_git(work, ["rev-parse", f"origin/{base_branch}"]).strip())
             if pr_number is not None:
                 _run_git(
                     work,
-                    ["fetch", push_url, f"refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                    ["fetch", push_url, f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
                     git_token=gh.token if gh is not None else None,
                 )
             default_ref = f"origin/{branch}" if pr_number is not None else f"origin/{base_branch}"
             checkout_ref = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else default_ref
             _run_git(work, ["checkout", "-B", branch, checkout_ref])
             base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
+            main_base_sha = validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
             # Load sov-program.toml from UNPATCHED base tree so patches cannot hijack test commands.
             cfg = load_program_config(work)
             _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)

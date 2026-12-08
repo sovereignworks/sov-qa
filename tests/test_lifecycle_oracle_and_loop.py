@@ -206,11 +206,13 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
     def test_scoped_rereview_rejects_out_of_scope_findings_and_allows_incremental_or_test_failures(self):
         changed = _changed_lines_by_file([
             {"filename": "app.py", "patch": "@@ -10,3 +10,5 @@ def f():\n+    return 1\n"},
+            {"filename": ".eslintrc.js", "patch": "@@ -1,2 +1,3 @@\n+module.exports = {}\n"},
         ])
         self.assertTrue(_finding_in_rereview_scope("app.py:12 wrong return", changed_lines=changed, prior_files=set()))
+        self.assertTrue(_finding_in_rereview_scope(".eslintrc.js:2 bad rule", changed_lines=changed, prior_files=set()))
         self.assertTrue(_finding_in_rereview_scope("old.py:5 still broken", changed_lines=changed, prior_files={"old.py"}))
         self.assertTrue(_finding_in_rereview_scope("AssertionError in test_x", changed_lines=changed, prior_files=set()))
-        self.assertFalse(_finding_in_rereview_scope("other.py:99 nitpick", changed_lines=changed, prior_files=set()))
+        self.assertFalse(_finding_in_rereview_scope("other.py:99 this failed to validate", changed_lines=changed, prior_files=set()))
         self.assertFalse(_finding_in_rereview_scope("app.py:90 untouched line", changed_lines=changed, prior_files=set()))
 
         with tempfile.TemporaryDirectory() as td:

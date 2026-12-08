@@ -47,16 +47,20 @@ _EVIDENCE_RE = re.compile(
     r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+|AssertionError|Traceback|FAILED|\brc=\d+|exit[ _]code|status \d{3})",
     re.IGNORECASE,
 )
-_RUNTIME_FAIL_RE = re.compile(r"(AssertionError|Traceback|FAILED|\brc=\d+|exit[ _]code|status \d{3})", re.IGNORECASE)
+_RUNTIME_FAIL_RE = re.compile(r"(AssertionError|Traceback \(most recent call last\)|\bFAILED\s*\(|\bERROR:\s+test_|\brc=[1-9]\d*)")
 _FILE_LINE_RE = re.compile(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)")
 _HUNK_NEW_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def _norm_ref_path(path: str) -> str:
+    return path.removeprefix("./")
 
 
 def _changed_lines_by_file(compare_files: list[dict]) -> dict[str, set[int]]:
     """Parse modified new-file line numbers from GitHub compare file patches."""
     by_file: dict[str, set[int]] = {}
     for item in compare_files:
-        fname = str(item.get("filename") or "").strip()
+        fname = _norm_ref_path(str(item.get("filename") or "").strip())
         if not fname:
             continue
         lines: set[int] = set()
@@ -79,7 +83,7 @@ def _finding_in_rereview_scope(
     if not refs:
         return False
     for path, raw_ln in refs:
-        norm = path.lstrip("./")
+        norm = _norm_ref_path(path)
         ln = int(raw_ln)
         if norm in prior_files:
             return True
@@ -287,7 +291,7 @@ def review_pr(
     prior_sha = str(prev.get("rejected_sha") or "") or None
     prior_findings = [str(f) for f in (prev.get("findings") or [])]
     changed_lines: dict[str, set[int]] | None = None
-    prior_files = {p.lstrip("./") for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
+    prior_files = {_norm_ref_path(p) for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
     if prior_sha:
         try:
             comp = gh.compare_commits(owner, short, prior_sha, head_sha)
@@ -351,15 +355,18 @@ def review_pr(
         return _retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, author_family, seats)
     if any(s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True) for s in seats):
         return _retryable_result("ungrounded_review_findings", full_repo, pr_number, head_sha, author_family, seats)
-    if changed_lines is not None and any(
-        s["verdict"] == "CHANGES_REQUESTED"
-        and not any(
-            _finding_in_rereview_scope(f, changed_lines=changed_lines, prior_files=prior_files)
-            for f in (s.get("grounded_findings") or [])
-        )
-        for s in seats
-    ):
-        return _retryable_result("out_of_scope_rereview_findings", full_repo, pr_number, head_sha, author_family, seats)
+    if changed_lines is not None:
+        for seat in seats:
+            if seat["verdict"] != "CHANGES_REQUESTED" or str(seat.get("summary") or "").startswith("reviewer_same_family:"):
+                continue
+            in_scope = [
+                f for f in (seat.get("grounded_findings") or [])
+                if _finding_in_rereview_scope(f, changed_lines=changed_lines, prior_files=prior_files)
+            ]
+            if not in_scope:
+                return _retryable_result("out_of_scope_rereview_findings", full_repo, pr_number, head_sha, author_family, seats)
+            seat["grounded_findings"] = in_scope
+            seat["findings"] = in_scope
 
     reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != author_family]
     distinct_ok = len(set(reviewer_families)) >= needed
