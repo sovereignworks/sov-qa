@@ -125,15 +125,26 @@ def _enqueue_and_wait(gh: GitHubClient, owner: str, short: str, pr_number: int, 
     if not node_id:
         return None
     gh.enqueue_pr(node_id, expected_head_oid=head_sha)
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        cur = gh.get_pr(owner, short, pr_number)
-        if cur.get("merged") and cur.get("merge_commit_sha"):
-            return validate_sha(str(cur["merge_commit_sha"]))
-        if cur.get("state") == "closed":
-            return None
-        time.sleep(poll_s)
-    return None
+    merged_sha: str | None = None
+    try:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            cur = gh.get_pr(owner, short, pr_number)
+            if str((cur.get("head") or {}).get("sha") or "") != head_sha:
+                return None
+            if cur.get("merged") and cur.get("merge_commit_sha"):
+                merged_sha = validate_sha(str(cur["merge_commit_sha"]))
+                return merged_sha
+            if cur.get("state") == "closed":
+                return None
+            time.sleep(poll_s)
+        return None
+    finally:
+        if merged_sha is None:
+            try:
+                gh.dequeue_pr(node_id)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[sov-qa] dequeue_pr warning: {exc}", file=sys.stderr)
 
 
 def ship_pr(
@@ -209,80 +220,43 @@ def ship_pr(
             return {"ok": False, "reason": "missing_deploy_toml", "merge_sha": merge_sha}
 
         # 5. Deploy merged SHA.
-        dep_rc, dep_out = _run_hook(
-            deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo,
-            cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"],
-        )
+        dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"])
         if dep_rc != 0:
-            return {
-                "ok": False, "delivered": False, "reason": "deploy_failed",
-                "merge_sha": merge_sha, "exit_code": dep_rc, "output": dep_out,
-            }
+            return {"ok": False, "delivered": False, "reason": "deploy_failed", "merge_sha": merge_sha, "exit_code": dep_rc, "output": dep_out}
 
         # 6. Run live SHA + E2E smoke check. Broken smoke NEVER marks delivered!
-        smoke_rc, smoke_out = _run_hook(
-            deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo,
-            cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"],
-        )
+        smoke_rc, smoke_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
         smoke_hash = hashlib.sha256(f"{merge_sha}:{smoke_out}".encode()).hexdigest()
         ev_id = None
         if agile is not None and resolved_story:
             ev = agile.rpc(
-                "record_evidence",
-                story_id=resolved_story,
-                kind="smoke",
-                environment=deploy_cfg["environment"],
-                passed=(smoke_rc == 0),
-                summary=f"live smoke sha={merge_sha[:12]} rc={smoke_rc}",
-                exit_code=smoke_rc,
-                artifact_sha256=smoke_hash,
+                "record_evidence", story_id=resolved_story, kind="smoke", environment=deploy_cfg["environment"],
+                passed=(smoke_rc == 0), summary=f"live smoke sha={merge_sha[:12]} rc={smoke_rc}",
+                exit_code=smoke_rc, artifact_sha256=smoke_hash,
             )
             ev_id = ev["id"]
 
         if smoke_rc != 0:
-            return {
-                "ok": False, "delivered": False, "reason": "smoke_failed",
-                "merge_sha": merge_sha, "exit_code": smoke_rc, "output": smoke_out,
-            }
+            return {"ok": False, "delivered": False, "reason": "smoke_failed", "merge_sha": merge_sha, "exit_code": smoke_rc, "output": smoke_out}
 
         # 7. Smoke passed -> record delivery in sov-agile FIRST, then write best-effort provenance receipt!
         provenance = {
-            "schema_version": 1,
-            "repo": full_repo,
-            "pr_number": pr_number,
-            "head_sha": head_sha,
-            "merge_sha": merge_sha,
-            "story_id": resolved_story,
-            "review_id": review_id,
-            "environment": deploy_cfg["environment"],
-            "required_checks": {k: sorted(v) for k, v in required_checks.items()},
-            "smoke_sha256": smoke_hash,
-            "deployed_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+            "schema_version": 1, "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
+            "merge_sha": merge_sha, "story_id": resolved_story, "review_id": review_id,
+            "environment": deploy_cfg["environment"], "required_checks": {k: sorted(v) for k, v in required_checks.items()},
+            "smoke_sha256": smoke_hash, "deployed_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         }
         delivery_id = None
         if agile is not None and resolved_story and ev_id:
             delivery = agile.rpc(
-                "record_delivery",
-                story_id=resolved_story,
-                repo=full_repo,
-                commit_sha=merge_sha,
-                environment=deploy_cfg["environment"],
-                status="verified",
-                evidence_ids=[ev_id],
+                "record_delivery", story_id=resolved_story, repo=full_repo, commit_sha=merge_sha,
+                environment=deploy_cfg["environment"], status="verified", evidence_ids=[ev_id],
             )
             delivery_id = delivery["id"]
             if review_id:
-                agile.rpc(
-                    "record_review_merge",
-                    review_id=review_id,
-                    merge_sha=merge_sha,
-                    current_target_sha=head_sha,
-                )
+                agile.rpc("record_review_merge", review_id=review_id, merge_sha=merge_sha, current_target_sha=head_sha)
             agile.rpc(
-                "record_observation",
-                delivery_id=delivery_id,
-                kind="observation",
-                severity="info",
+                "record_observation", delivery_id=delivery_id, kind="observation", severity="info",
                 summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]} smoke={smoke_hash[:12]}",
             )
 

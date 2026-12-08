@@ -143,7 +143,7 @@ class TestE2ERegressions(unittest.TestCase):
 
         head_sha = "1" * 40
         merge_sha = "2" * 40
-        mq = {"enqueued": 0, "polls": 0, "close_unmerged": False}
+        mq = {"enqueued": 0, "dequeued": 0, "polls": 0, "close_unmerged": False, "mutate_head": False, "never_merge": False}
 
         class GhHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -152,12 +152,13 @@ class TestE2ERegressions(unittest.TestCase):
             def do_GET(self):
                 if self.path.endswith("/pulls/7"):
                     mq["polls"] += 1
-                    merged = (not mq["close_unmerged"]) and mq["polls"] >= 2
+                    merged = (not mq["close_unmerged"]) and (not mq["never_merge"]) and mq["polls"] >= 2
                     state = "closed" if (merged or mq["close_unmerged"]) else "open"
+                    cur_head = ("3" * 40) if (mq["mutate_head"] and mq["polls"] >= 2) else head_sha
                     body = json.dumps({
                         "number": 7, "node_id": "PR_kwDO123", "state": state,
                         "merged": merged, "merge_commit_sha": merge_sha if merged else None,
-                        "head": {"sha": head_sha}, "body": "",
+                        "head": {"sha": cur_head}, "body": "",
                     }).encode()
                 elif self.path.endswith("/pulls/7/files?per_page=100&page=1"):
                     body = json.dumps([{"filename": "sov_canary/server.py"}]).encode()
@@ -185,9 +186,13 @@ class TestE2ERegressions(unittest.TestCase):
 
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or b"{}")
-                if self.path == "/graphql" and "enqueuePullRequest" in req.get("query", ""):
+                q = req.get("query", "")
+                if self.path == "/graphql" and "enqueuePullRequest" in q:
                     mq["enqueued"] += 1
                     body = json.dumps({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1", "state": "QUEUED"}}}}).encode()
+                elif self.path == "/graphql" and "dequeuePullRequest" in q:
+                    mq["dequeued"] += 1
+                    body = json.dumps({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}}).encode()
                 else:
                     body = b"{}"
                 self.send_response(200)
@@ -205,24 +210,33 @@ class TestE2ERegressions(unittest.TestCase):
         req_checks = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
 
         with tempfile.TemporaryDirectory() as td:
-            # 1. Auto-fallback from 405 "merge queue" -> GraphQL enqueuePullRequest -> merged!
             res = ship_pr(
                 repo_slug="sov-canary", pr_number=7, enrolled=enrolled, gh=gh, mirror_dir=td,
                 required_checks=req_checks, deploy_config_override=dep, merge_queue_poll_s=0.01,
             )
             self.assertTrue(res["delivered"], res)
             self.assertEqual(res["merge_sha"], merge_sha)
-            self.assertEqual(mq["enqueued"], 1)
+            self.assertEqual((mq["enqueued"], mq["dequeued"]), (1, 0))
 
-            # 2. Explicit use_merge_queue=True when PR closes unmerged fails closed!
-            mq["polls"] = 0
-            mq["close_unmerged"] = True
-            res_fail = ship_pr(
+            # Timeout dequeues the PR and fails closed.
+            mq.update(polls=0, never_merge=True, close_unmerged=False, mutate_head=False)
+            res_to = ship_pr(
+                repo_slug="sov-canary", pr_number=7, enrolled=enrolled, gh=gh, mirror_dir=td,
+                required_checks=req_checks, deploy_config_override=dep, use_merge_queue=True,
+                merge_queue_timeout_s=0.03, merge_queue_poll_s=0.01,
+            )
+            self.assertFalse(res_to["ok"])
+            self.assertEqual(res_to["reason"], "merge_queue_failed")
+            self.assertEqual(mq["dequeued"], 1)
+
+            # Head SHA mutation during poll fails closed and dequeues.
+            mq.update(polls=0, never_merge=False, close_unmerged=False, mutate_head=True)
+            res_mut = ship_pr(
                 repo_slug="sov-canary", pr_number=7, enrolled=enrolled, gh=gh, mirror_dir=td,
                 required_checks=req_checks, deploy_config_override=dep, use_merge_queue=True, merge_queue_poll_s=0.01,
             )
-            self.assertFalse(res_fail["ok"])
-            self.assertEqual(res_fail["reason"], "merge_queue_failed")
+            self.assertFalse(res_mut["ok"])
+            self.assertEqual(mq["dequeued"], 2)
 
 
 if __name__ == "__main__":
