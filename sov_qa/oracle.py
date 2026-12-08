@@ -127,6 +127,9 @@ def replay_qa_plan(
     root = base_url.rstrip("/")
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
     for idx, chk in enumerate(checks):
+        if not isinstance(chk, dict):
+            results.append({"name": f"check_{idx + 1}", "ok": False, "error": "invalid_check_object"})
+            continue
         name = str(chk.get("name") or f"check_{idx + 1}")
         method = str(chk.get("method") or "GET").upper()
         raw_path = chk.get("path")
@@ -163,8 +166,19 @@ def replay_qa_plan(
         want_status = chk.get("expect_status")
         if want_status is not None and status != int(want_status):
             errs.append(f"status {status} != {want_status}")
-        for needle in chk.get("expect_contains") or []:
-            if str(needle) not in raw:
+        contains: list[str] = []
+        for field, allow_str in (("expect_contains", False), ("expect_body_contains", True)):
+            val = chk.get(field)
+            if val is None:
+                continue
+            if allow_str and isinstance(val, str) and val:
+                contains.append(val)
+            elif isinstance(val, list) and all(isinstance(x, str) and x for x in val):
+                contains.extend(val)
+            else:
+                errs.append(f"invalid {field}")
+        for needle in contains:
+            if needle not in raw:
                 errs.append(f"missing substring {needle!r}")
         if chk.get("expect_json_keys") or chk.get("expect_json_subset"):
             parsed_ok = True
@@ -202,14 +216,34 @@ def freeze_qa_plan(
     return {"frozen": True, "path": str(out_path), "checks": r1["total"]}
 
 
-def _extract_contract_http_checks(oracles: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Build normalized HTTP checks from active oracles; fail closed on missing/empty HTTP checks."""
+def _norm_deferred(codes: set[str] | frozenset[str] | None) -> frozenset[str]:
+    if codes is None:
+        return frozenset()
+    if not isinstance(codes, (set, frozenset)):
+        raise TypeError("deferred_story_codes must be a set of story codes")
+    return frozenset(c.strip().lower() for c in codes if c and c.strip())
+
+
+def _is_deferred(o: dict, deferred_lower: frozenset[str]) -> bool:
+    code = str(o.get("story_code") or "").strip().lower()
+    return bool(code) and code != "sprint" and code in deferred_lower
+
+
+def _extract_contract_http_checks(
+    oracles: list[dict], *, deferred_story_codes: set[str] | frozenset[str] | None = None,
+) -> tuple[list[dict], list[dict], list[str]]:
+    """Build normalized HTTP checks from non-deferred active oracles; fail closed on missing/empty checks."""
+    deferred_lower = _norm_deferred(deferred_story_codes)
     valid_checks: list[dict] = []
     bad_results: list[dict] = []
+    deferred_ids: list[str] = []
     for o in oracles:
         if not isinstance(o, dict) or str(o.get("status") or "").strip().lower() != "active":
             continue
         oid = sanitize_prompt_str(o.get("id") or "unknown", 40)
+        if _is_deferred(o, deferred_lower):
+            deferred_ids.append(oid)
+            continue
         raw_chk = o.get("check")
         is_http = str(o.get("kind") or "http").strip().lower() == "http"
         if not is_http and not isinstance(raw_chk, dict):
@@ -218,16 +252,13 @@ def _extract_contract_http_checks(oracles: list[dict]) -> tuple[list[dict], list
             bad_results.append({"oracle_id": oid, "name": oid, "ok": False, "status": 0, "errors": ["invalid_or_missing_http_check"]})
             continue
         valid_checks.append(_normalize_checks([{**raw_chk, "name": oid}])[0])
-    return valid_checks, bad_results
+    return valid_checks, bad_results, deferred_ids
 
 
 def _apply_living_oracle_updates(
-    contract_path: Path,
-    amendments: list[dict],
-    *,
-    uat_url: str,
-    uat_auth: dict[str, str] | None = None,
-    call_id: str = "",
+    contract_path: Path, amendments: list[dict], *, uat_url: str,
+    uat_auth: dict[str, str] | None = None, call_id: str = "",
+    deferred_story_codes: set[str] | frozenset[str] | None = None,
 ) -> dict:
     """Evaluate pre-amendment contract HTTP checks outside lock, then atomically record amendments & evaluation."""
     lock_path = contract_path.with_suffix(contract_path.suffix + ".lock")
@@ -236,7 +267,9 @@ def _apply_living_oracle_updates(
         try:
             pre_contract = load_validated_contract(contract_path)
             pre_version = int(pre_contract.get("version") or 1)
-            valid_checks, bad_results = _extract_contract_http_checks(pre_contract["oracles"])
+            valid_checks, bad_results, deferred_ids = _extract_contract_http_checks(
+                pre_contract["oracles"], deferred_story_codes=deferred_story_codes,
+            )
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
@@ -280,27 +313,19 @@ def _apply_living_oracle_updates(
                 tmp_p.unlink(missing_ok=True)
                 raise
             return {
-                "updated": True, "applied": applied, "version": contract["version"],
-                "eval_ok": eval_ok, "needs_human_review": has_unreviewed, "http_checks": len(http_results),
+                "updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok,
+                "needs_human_review": has_unreviewed, "http_checks": len(http_results), "deferred_oracles": deferred_ids,
             }
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def run_oracle(
-    *,
-    repo_slug: str,
-    uat_url: str,
-    enrolled: dict,
-    agent: AgentClient,
-    agile: AgileClient | None = None,
-    story_id: str | None = None,
-    delivery_id: str | None = None,
-    author_family: str | None = None,
-    plan_out: str | Path | None = None,
-    uat_auth: dict[str, str] | None = None,
-    oracle_contract_path: str | Path | None = None,
-    timeout_s: float = 300.0,
+    *, repo_slug: str, uat_url: str, enrolled: dict, agent: AgentClient,
+    agile: AgileClient | None = None, story_id: str | None = None, delivery_id: str | None = None,
+    author_family: str | None = None, plan_out: str | Path | None = None,
+    uat_auth: dict[str, str] | None = None, oracle_contract_path: str | Path | None = None,
+    deferred_story_codes: set[str] | frozenset[str] | None = None, timeout_s: float = 300.0,
 ) -> dict:
     """Explore live deployed app, freeze flake-checked deterministic QA plan, file Lunduke defects."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -329,7 +354,11 @@ def run_oracle(
     cpath = Path(oracle_contract_path) if oracle_contract_path else None
     if cpath is not None:
         cdata = load_validated_contract(cpath)
-        active_orcs = [o for o in cdata["oracles"] if isinstance(o, dict) and o.get("status") == "active"]
+        deferred_lower = _norm_deferred(deferred_story_codes)
+        active_orcs = [
+            o for o in cdata["oracles"]
+            if isinstance(o, dict) and str(o.get("status") or "").strip().lower() == "active" and not _is_deferred(o, deferred_lower)
+        ]
         if active_orcs:
             brief_lines = [
                 f"- {sanitize_prompt_str(o.get('id'), 40)} [{sanitize_prompt_str(o.get('story_code') or 'sprint', 40)}] "
@@ -387,7 +416,8 @@ def run_oracle(
     contract_update = None
     if cpath is not None:
         contract_update = _apply_living_oracle_updates(
-            cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth, call_id=str(run.get("id") or ""),
+            cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth,
+            call_id=str(run.get("id") or ""), deferred_story_codes=deferred_story_codes,
         )
 
     replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True
@@ -399,13 +429,9 @@ def run_oracle(
     if agile is not None and story_id:
         digest = hashlib.sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest()
         agile.rpc(
-            "record_evidence",
-            story_id=story_id,
-            kind="oracle",
-            passed=overall_pass,
+            "record_evidence", story_id=story_id, kind="oracle", passed=overall_pass,
             summary=f"oracle ({run.get('family')}) passed={overall_pass}: {parsed['summary'][:160]}",
-            exit_code=0 if overall_pass else 1,
-            artifact_sha256=digest,
+            exit_code=0 if overall_pass else 1, artifact_sha256=digest,
         )
     if agile is not None and delivery_id and parsed["defects"]:
         for defect in parsed["defects"][:MAX_FEEDBACK_DEFECTS]:
@@ -431,15 +457,9 @@ def run_oracle(
             filed_stories.append(fb["id"])
 
     return {
-        "ok": True,
-        "passed": overall_pass,
-        "call_id": run.get("id"),
-        "family": run.get("family"),
-        "summary": parsed["summary"],
-        "freeze": freeze_res,
-        "defects": parsed["defects"],
-        "oracle_amendments": parsed["oracle_amendments"],
-        "contract_update": contract_update,
+        "ok": True, "passed": overall_pass, "call_id": run.get("id"), "family": run.get("family"),
+        "summary": parsed["summary"], "freeze": freeze_res, "defects": parsed["defects"],
+        "oracle_amendments": parsed["oracle_amendments"], "contract_update": contract_update,
         "filed_feedback_stories": filed_stories,
     }
 

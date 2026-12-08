@@ -177,6 +177,45 @@ class TestLivingOracleIntegration(unittest.TestCase):
             self.assertNotIn("```json", plan_inner)
             self.assertIn("Keep login simple", plan_agent.prompts[-1])
 
+    def test_deferred_story_codes_denylist_and_expect_body_contains_enforcement(self):
+        with tempfile.TemporaryDirectory() as td:
+            cpath = self._write_contract(td, "scoped.json", [
+                {"id": "ORC-PRIOR", "story_code": "CODEX-01a", "name": "Prior sprint regression", "kind": "http", "detail": "ok", "check": {"method": "GET", "path": "/healthz", "expect_status": 200}, "status": "active"},
+                {"id": "ORC-1", "story_code": "CODEX-02c", "name": "Health", "kind": "http", "detail": "ok", "check": {"method": "GET", "path": "/healthz", "expect_status": 200, "expect_body_contains": "ok"}, "status": "active"},
+                {"id": "ORC-SPRINT", "story_code": "sprint", "name": "Sprint-wide", "kind": "http", "detail": "ok", "check": {"method": "GET", "path": "/healthz", "expect_status": 200}, "status": "active"},
+                {"id": "ORC-2", "story_code": "CODEX-03a", "name": "Future stories API", "kind": "http", "detail": "future", "check": {"method": "GET", "path": "/broken", "expect_status": 200}, "status": "active"},
+            ])
+            agent = _StaticAgent({"passed": True, "summary": "story 1 ok", "qa_plan": {"checks": []}, "defects": []})
+            # Deny-list defers ONLY CODEX-03a (case-insensitive); prior-sprint CODEX-01a, sprint-wide, and CODEX-02c all run.
+            res1 = run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=cpath, deferred_story_codes={"codex-03a"})  # type: ignore[arg-type]
+            self.assertTrue(res1["passed"], res1)
+            self.assertEqual(res1["contract_update"]["http_checks"], 3)
+            self.assertEqual(res1["contract_update"]["deferred_oracles"], ["ORC-2"])
+            self.assertNotIn("ORC-2", agent.prompts[-1])
+            self.assertIn("ORC-PRIOR", agent.prompts[-1])
+
+            # With deferred_story_codes=None (full-sprint / final story), ORC-2 runs and fails closed.
+            res2 = run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=cpath, deferred_story_codes=None)  # type: ignore[arg-type]
+            self.assertFalse(res2["passed"])
+            self.assertEqual(res2["contract_update"]["http_checks"], 4)
+            self.assertEqual(res2["contract_update"]["deferred_oracles"], [])
+
+            # Negative & malformed expect_body_contains MUST fail closed (never ignored or crashing).
+            bad_sub = self._write_contract(td, "bad_sub.json", [
+                {"id": "ORC-NEG", "story_code": "S1", "name": "Missing needle", "kind": "http", "detail": "neg", "check": {"method": "GET", "path": "/healthz", "expect_status": 200, "expect_body_contains": "not-in-body"}, "status": "active"},
+            ])
+            res_neg = run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=bad_sub)  # type: ignore[arg-type]
+            self.assertFalse(res_neg["passed"])
+
+            bad_type = self._write_contract(td, "bad_type.json", [
+                {"id": "ORC-INT", "story_code": "S1", "name": "Bad type", "kind": "http", "detail": "int", "check": {"method": "GET", "path": "/healthz", "expect_status": 200, "expect_body_contains": 5}, "status": "active"},
+            ])
+            res_int = run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=bad_type)  # type: ignore[arg-type]
+            self.assertFalse(res_int["passed"])
+
+            with self.assertRaises(TypeError):
+                run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=cpath, deferred_story_codes="CODEX-03a")  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()
