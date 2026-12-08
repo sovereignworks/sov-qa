@@ -47,6 +47,47 @@ _EVIDENCE_RE = re.compile(
     r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+|AssertionError|Traceback|FAILED|\brc=\d+|exit[ _]code|status \d{3})",
     re.IGNORECASE,
 )
+_RUNTIME_FAIL_RE = re.compile(r"(AssertionError|Traceback|FAILED|\brc=\d+|exit[ _]code|status \d{3})", re.IGNORECASE)
+_FILE_LINE_RE = re.compile(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)")
+_HUNK_NEW_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def _changed_lines_by_file(compare_files: list[dict]) -> dict[str, set[int]]:
+    """Parse modified new-file line numbers from GitHub compare file patches."""
+    by_file: dict[str, set[int]] = {}
+    for item in compare_files:
+        fname = str(item.get("filename") or "").strip()
+        if not fname:
+            continue
+        lines: set[int] = set()
+        for m in _HUNK_NEW_RE.finditer(str(item.get("patch") or "")):
+            start = int(m.group(1))
+            count = int(m.group(2)) if m.group(2) is not None else 1
+            for ln in range(start, start + max(1, count)):
+                lines.add(ln)
+        by_file[fname] = lines
+    return by_file
+
+
+def _finding_in_rereview_scope(
+    finding: str, *, changed_lines: dict[str, set[int]], prior_files: set[str],
+) -> bool:
+    """Allow re-review blocking findings ONLY on failing tests, prior findings, or lines touched since prior_sha."""
+    if _RUNTIME_FAIL_RE.search(finding):
+        return True
+    refs = _FILE_LINE_RE.findall(finding)
+    if not refs:
+        return False
+    for path, raw_ln in refs:
+        norm = path.lstrip("./")
+        ln = int(raw_ln)
+        if norm in prior_files:
+            return True
+        if norm in changed_lines:
+            touched = changed_lines[norm]
+            if not touched or any(abs(ln - t) <= 3 for t in touched):
+                return True
+    return False
 
 
 def _normalize_finding(item: object) -> tuple[str, bool]:
@@ -111,6 +152,16 @@ def parse_verdict_json(raw_answer: str) -> dict:
     }
 
 
+def _retryable_result(
+    reason: str, full_repo: str, pr_number: int, head_sha: str, author_family: str, seats: list[dict],
+) -> dict:
+    return {
+        "ok": False, "approved": False, "retryable": True, "reason": reason,
+        "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
+        "author_family": author_family, "seats": seats,
+    }
+
+
 def _load_ledger(path: Path | None) -> dict:
     if path is None or not path.is_file():
         return {}
@@ -126,20 +177,39 @@ def _save_ledger(path: Path | None, data: dict) -> None:
     tmp.replace(path)
 
 
-def _review_prompt(repo_slug: str, pr: dict, changed_files: list[str], skill_text: str) -> str:
-    return "\n".join([
+def _review_prompt(
+    repo_slug: str,
+    pr: dict,
+    changed_files: list[str],
+    skill_text: str,
+    *,
+    prior_sha: str | None = None,
+    prior_findings: list[str] | None = None,
+    incremental_files: list[str] | None = None,
+) -> str:
+    parts = [
         skill_text.strip(),
         f"\nRepository: {repo_slug}",
         f"PR #{pr['number']}: {pr.get('title', '')}",
         f"Head SHA: {pr['head']['sha']}",
         f"Changed files ({len(changed_files)}): {', '.join(changed_files)}",
         f"PR Description:\n{pr.get('body', '')}",
-        (
-            "\nInspect the real files on disk and run the repo test suite. "
-            'Reply ONLY with JSON: {"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", '
-            '"findings": [{"issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
-        ),
-    ])
+    ]
+    if prior_sha and incremental_files is not None:
+        prior_txt = "\n".join(f"- {f}" for f in (prior_findings or [])) or "- (none recorded)"
+        parts.append(
+            f"\nSCOPED RE-REVIEW MODE (prior rejected SHA: {prior_sha}):\n"
+            f"Inspect ONLY the incremental diff (`git diff {prior_sha}..{pr['head']['sha']}`) "
+            f"covering: {', '.join(incremental_files) or '(none)'}.\n"
+            f"Verify these prior blocking findings are resolved:\n{prior_txt}\n"
+            "Do NOT raise new findings on lines untouched since the prior SHA unless a test fails."
+        )
+    parts.append(
+        "\nInspect the real files on disk and run the repo test suite. "
+        'Reply ONLY with JSON: {"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", '
+        '"findings": [{"issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
+    )
+    return "\n".join(parts)
 
 
 def review_pr(
@@ -214,7 +284,23 @@ def review_pr(
     needed = required_reviewer_families(safe_files)
     skill_path = SKILLS_DIR / "review.md"
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
-    prompt = _review_prompt(full_repo, pr, safe_files, skill_text)
+    prior_sha = str(prev.get("rejected_sha") or "") or None
+    prior_findings = [str(f) for f in (prev.get("findings") or [])]
+    changed_lines: dict[str, set[int]] | None = None
+    prior_files = {p.lstrip("./") for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
+    if prior_sha:
+        try:
+            comp = gh.compare_commits(owner, short, prior_sha, head_sha)
+            if comp:
+                changed_lines = _changed_lines_by_file(comp)
+        except Exception:  # noqa: BLE001
+            changed_lines = None
+    prompt = _review_prompt(
+        full_repo, pr, safe_files, skill_text,
+        prior_sha=prior_sha if changed_lines is not None else None,
+        prior_findings=prior_findings,
+        incremental_files=sorted(changed_lines) if changed_lines is not None else None,
+    )
 
     seats: list[dict] = []
     used_families: set[str] = {author_family}
@@ -262,35 +348,18 @@ def review_pr(
         seats.append({"call_id": run.get("id"), "family": fam, **verdict})
 
     if infra_error:
-        # Never poison the rework-shopping ledger or Agile verdict on transient reviewer infra errors.
-        return {
-            "ok": False,
-            "approved": False,
-            "retryable": True,
-            "reason": "reviewer_infra_failure",
-            "repo": full_repo,
-            "pr_number": pr_number,
-            "head_sha": head_sha,
-            "author_family": author_family,
-            "seats": seats,
-        }
-
-    ungrounded_seats = [
-        s for s in seats
-        if s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True)
-    ]
-    if ungrounded_seats:
-        return {
-            "ok": False,
-            "approved": False,
-            "retryable": True,
-            "reason": "ungrounded_review_findings",
-            "repo": full_repo,
-            "pr_number": pr_number,
-            "head_sha": head_sha,
-            "author_family": author_family,
-            "seats": seats,
-        }
+        return _retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, author_family, seats)
+    if any(s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True) for s in seats):
+        return _retryable_result("ungrounded_review_findings", full_repo, pr_number, head_sha, author_family, seats)
+    if changed_lines is not None and any(
+        s["verdict"] == "CHANGES_REQUESTED"
+        and not any(
+            _finding_in_rereview_scope(f, changed_lines=changed_lines, prior_files=prior_files)
+            for f in (s.get("grounded_findings") or [])
+        )
+        for s in seats
+    ):
+        return _retryable_result("out_of_scope_rereview_findings", full_repo, pr_number, head_sha, author_family, seats)
 
     reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != author_family]
     distinct_ok = len(set(reviewer_families)) >= needed
@@ -316,7 +385,11 @@ def review_pr(
     )
 
     if not approved:
-        ledger[pr_key] = {"rejected_sha": head_sha, "attempts": int(prev.get("attempts", 0)) + 1}
+        ledger[pr_key] = {
+            "rejected_sha": head_sha,
+            "attempts": int(prev.get("attempts", 0)) + 1,
+            "findings": all_findings[:25],
+        }
         _save_ledger(ledger_file, ledger)
     elif pr_key in ledger:
         ledger.pop(pr_key, None)
