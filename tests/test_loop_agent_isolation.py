@@ -134,6 +134,42 @@ class TestLoopAgentIsolation(unittest.TestCase):
                 self.assertEqual(loop_mod.main(base_argv), 0)
             self.assertIsNone(captured["reviewer_agent"])
 
+    def test_loop_passes_progressive_eligible_story_codes_to_oracle(self):
+        author_agent = AgentClient("author-tok", base_url="http://127.0.0.1:18790")
+        reviewer_agent = AgentClient("review-tok", base_url="http://127.0.0.1:18790")
+        seen_eligible: list[set[str] | None] = []
+
+        class TwoStoryAgile:
+            def rpc(self, op, **kwargs):
+                if op == "list_sprints":
+                    return [{"id": "sp-prog", "status": "active"}]
+                if op == "list_sprint_stories":
+                    return [
+                        {"id": "st-1", "title": "CODEX-02c Login page", "status": "ready"},
+                        {"id": "st-2", "title": "CODEX-03a Story tables", "status": "backlog"},
+                    ]
+                if op == "lint_story":
+                    return {"ok": True, "findings": []}
+                return {"ok": True}
+
+        with (
+            mock.patch("sov_qa.loop.author_story", return_value={"ok": True, "pr_number": 9, "commit_sha": "e" * 40}),
+            mock.patch("sov_qa.loop._wait_for_ci", return_value=(True, "ci_passed")),
+            mock.patch("sov_qa.loop.review_pr", return_value={"ok": True, "approved": True, "author_family": "openai", "seats": [{"verdict": "APPROVE"}]}),
+            mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "f" * 40, "delivery_id": "del-9"}),
+            mock.patch("sov_qa.loop.run_oracle", side_effect=lambda **kw: seen_eligible.append(kw.get("eligible_story_codes")) or {"ok": True, "passed": True}),
+        ):
+            res = run_active_sprint(
+                program_code="CODEX", repo_slug="sov-canary", mirror_dir="/tmp",
+                push_url="https://github.com/sovereignworks/sov-canary.git", enrolled=ENROLLED,
+                agent=author_agent, reviewer_agent=reviewer_agent, agile=TwoStoryAgile(),
+                gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
+                uat_url="http://sov-apps:8091",
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["reviewer_agent_isolated"])
+        self.assertEqual(seen_eligible, [{"CODEX-02c"}, {"CODEX-02c", "CODEX-03a"}])
+
 
 if __name__ == "__main__":
     unittest.main()

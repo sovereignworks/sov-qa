@@ -177,6 +177,24 @@ class TestLivingOracleIntegration(unittest.TestCase):
             self.assertNotIn("```json", plan_inner)
             self.assertIn("Keep login simple", plan_agent.prompts[-1])
 
+    def test_eligible_story_codes_defers_future_oracles_and_normalizes_expect_body_contains(self):
+        with tempfile.TemporaryDirectory() as td:
+            cpath = self._write_contract(td, "scoped.json", [
+                {"id": "ORC-1", "story_code": "CODEX-02c", "name": "Health", "kind": "http", "detail": "ok", "check": {"method": "GET", "path": "/healthz", "expect_status": 200, "expect_body_contains": "ok"}, "status": "active"},
+                {"id": "ORC-2", "story_code": "CODEX-03a", "name": "Future stories API", "kind": "http", "detail": "future", "check": {"method": "GET", "path": "/broken", "expect_status": 200}, "status": "active"},
+            ])
+            agent = _StaticAgent({"passed": True, "summary": "story 1 ok", "qa_plan": {"checks": []}, "defects": []})
+            # During CODEX-02c, CODEX-03a's /broken check is deferred; expect_body_contains passes on /healthz.
+            res1 = run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=cpath, eligible_story_codes={"CODEX-02c"})  # type: ignore[arg-type]
+            self.assertTrue(res1["passed"], res1)
+            self.assertEqual(res1["contract_update"]["http_checks"], 1)
+            self.assertNotIn("ORC-2", agent.prompts[-1])
+
+            # Once CODEX-03a is eligible (or full-sprint None), /broken fails closed.
+            res2 = run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=cpath, eligible_story_codes={"CODEX-02c", "CODEX-03a"})  # type: ignore[arg-type]
+            self.assertFalse(res2["passed"])
+            self.assertEqual(res2["contract_update"]["http_checks"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

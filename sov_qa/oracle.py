@@ -46,6 +46,9 @@ def _normalize_checks(raw_checks: list) -> list[dict]:
                 if isinstance(norm.get(alias), dict):
                     norm["expect_json_subset"] = norm[alias]
                     break
+        if "expect_contains" not in norm and norm.get("expect_body_contains"):
+            raw_bc = norm["expect_body_contains"]
+            norm["expect_contains"] = [raw_bc] if isinstance(raw_bc, str) else list(raw_bc)
         out.append(norm)
         if len(out) >= 50:
             break
@@ -122,7 +125,7 @@ def replay_qa_plan(
     plan: dict, base_url: str, *, timeout_s: float = 15.0, uat_auth: dict[str, str] | None = None,
 ) -> dict:
     """Deterministically execute a frozen HTTP/JSON QA plan against a live UAT URL (0 LLM tokens)."""
-    checks = plan.get("checks") or []
+    checks = _normalize_checks(plan.get("checks") or [])
     results: list[dict] = []
     root = base_url.rstrip("/")
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
@@ -202,12 +205,21 @@ def freeze_qa_plan(
     return {"frozen": True, "path": str(out_path), "checks": r1["total"]}
 
 
-def _extract_contract_http_checks(oracles: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Build normalized HTTP checks from active oracles; fail closed on missing/empty HTTP checks."""
+def _oracle_eligible(o: dict, eligible_story_codes: set[str] | None) -> bool:
+    if eligible_story_codes is None:
+        return True
+    code = str(o.get("story_code") or "").strip().lower()
+    return code in ("", "sprint") or code in {c.strip().lower() for c in eligible_story_codes}
+
+
+def _extract_contract_http_checks(
+    oracles: list[dict], *, eligible_story_codes: set[str] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Build normalized HTTP checks from eligible active oracles; fail closed on missing/empty HTTP checks."""
     valid_checks: list[dict] = []
     bad_results: list[dict] = []
     for o in oracles:
-        if not isinstance(o, dict) or str(o.get("status") or "").strip().lower() != "active":
+        if not isinstance(o, dict) or str(o.get("status") or "").strip().lower() != "active" or not _oracle_eligible(o, eligible_story_codes):
             continue
         oid = sanitize_prompt_str(o.get("id") or "unknown", 40)
         raw_chk = o.get("check")
@@ -228,6 +240,7 @@ def _apply_living_oracle_updates(
     uat_url: str,
     uat_auth: dict[str, str] | None = None,
     call_id: str = "",
+    eligible_story_codes: set[str] | None = None,
 ) -> dict:
     """Evaluate pre-amendment contract HTTP checks outside lock, then atomically record amendments & evaluation."""
     lock_path = contract_path.with_suffix(contract_path.suffix + ".lock")
@@ -236,7 +249,9 @@ def _apply_living_oracle_updates(
         try:
             pre_contract = load_validated_contract(contract_path)
             pre_version = int(pre_contract.get("version") or 1)
-            valid_checks, bad_results = _extract_contract_http_checks(pre_contract["oracles"])
+            valid_checks, bad_results = _extract_contract_http_checks(
+                pre_contract["oracles"], eligible_story_codes=eligible_story_codes,
+            )
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
@@ -300,6 +315,7 @@ def run_oracle(
     plan_out: str | Path | None = None,
     uat_auth: dict[str, str] | None = None,
     oracle_contract_path: str | Path | None = None,
+    eligible_story_codes: set[str] | None = None,
     timeout_s: float = 300.0,
 ) -> dict:
     """Explore live deployed app, freeze flake-checked deterministic QA plan, file Lunduke defects."""
@@ -329,7 +345,10 @@ def run_oracle(
     cpath = Path(oracle_contract_path) if oracle_contract_path else None
     if cpath is not None:
         cdata = load_validated_contract(cpath)
-        active_orcs = [o for o in cdata["oracles"] if isinstance(o, dict) and o.get("status") == "active"]
+        active_orcs = [
+            o for o in cdata["oracles"]
+            if isinstance(o, dict) and o.get("status") == "active" and _oracle_eligible(o, eligible_story_codes)
+        ]
         if active_orcs:
             brief_lines = [
                 f"- {sanitize_prompt_str(o.get('id'), 40)} [{sanitize_prompt_str(o.get('story_code') or 'sprint', 40)}] "
@@ -387,7 +406,8 @@ def run_oracle(
     contract_update = None
     if cpath is not None:
         contract_update = _apply_living_oracle_updates(
-            cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth, call_id=str(run.get("id") or ""),
+            cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth,
+            call_id=str(run.get("id") or ""), eligible_story_codes=eligible_story_codes,
         )
 
     replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True

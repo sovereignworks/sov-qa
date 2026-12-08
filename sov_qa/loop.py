@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -20,6 +21,13 @@ from .policy import (
 )
 from .review import REVIEW_CHECK_NAME, review_pr
 from .ship import GITHUB_ACTIONS_APP_ID, ship_pr, verify_required_checks
+
+_STORY_CODE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*-[A-Za-z0-9]+)\b")
+
+
+def _story_code(title: object) -> str:
+    m = _STORY_CODE_RE.match(str(title or ""))
+    return m.group(1) if m else ""
 
 
 def _wait_for_ci(
@@ -128,7 +136,7 @@ def run_active_sprint(
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     if reviewer_agent is not None and reviewer_agent.token == agent.token:
         raise ValueError("reviewer_agent_token_must_differ_from_author")
-    rev_agent = reviewer_agent or agent
+    rev_agent = reviewer_agent if reviewer_agent is not None else agent
     rev_agile = agile_reviewer or agile
     uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
     if oracle_contract_path:
@@ -140,6 +148,8 @@ def run_active_sprint(
     sprint = active[0]
     sprint_id = sprint["id"]
     stories = agile.rpc("list_sprint_stories", sprint_id=sprint_id)
+    sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}
+    verified_codes = {_story_code(s.get("title")) for s in stories if s.get("status") in ("verified", "done")} - {""}
     processed: list[dict] = []
 
     for story in stories:
@@ -244,21 +254,29 @@ def run_active_sprint(
                 return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
 
             oracle_res = None
+            cur_code = _story_code(story.get("title"))
             if uat_url:
+                eligible_codes = (verified_codes | ({cur_code} if cur_code else set())) if sprint_codes else None
                 oracle_res = run_oracle(
                     repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=rev_agent, agile=rev_agile,
                     story_id=sid, delivery_id=delivery_id, author_family=author_family,
                     plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
+                    eligible_story_codes=eligible_codes,
                 )
                 if not oracle_res.get("ok") or not oracle_res.get("passed"):
                     return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             agile.rpc("transition_story", story_id=sid, new_status="verified")
+            if cur_code:
+                verified_codes.add(cur_code)
             processed.append({"story_id": sid, "pr_number": pr_number, "merge_sha": merge_sha, "delivery_id": delivery_id, "oracle": oracle_res})
         except Exception as exc:  # noqa: BLE001
             return _pause(agile, sprint_id, sid, f"exception:{type(exc).__name__}", processed, detail=str(exc))
 
-    return {"ok": True, "sprint_id": sprint_id, "completed_count": len(processed), "processed": processed}
+    return {
+        "ok": True, "sprint_id": sprint_id, "completed_count": len(processed),
+        "reviewer_agent_isolated": reviewer_agent is not None, "processed": processed,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -290,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
-    rev_agent = AgentClient(load_token_file(args.reviewer_agent_token_file), base_url=args.agent_url) if args.reviewer_agent_token_file else None
+    rev_agent = AgentClient(load_token_file(args.reviewer_agent_token_file), base_url=args.agent_url) if args.reviewer_agent_token_file is not None else None
     rev_agile = AgileClient(load_token_file(args.reviewer_agile_token_file), base_url=args.agile_url) if args.reviewer_agile_token_file else None
     res = run_active_sprint(
         program_code=args.program, repo_slug=args.repo, mirror_dir=args.mirror_dir, push_url=args.push_url,
