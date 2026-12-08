@@ -49,6 +49,9 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                 elif self.path == "/list":
                     raw = b'[]'
                     self.send_response(200)
+                elif self.path == "/null":
+                    raw = b'null'
+                    self.send_response(200)
                 else:
                     raw = b'{"error":"not_found"}'
                     self.send_response(404)
@@ -76,13 +79,14 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             rep = replay_qa_plan(json.loads((Path(td) / "stable.json").read_text(encoding="utf-8")), uat_url)
             self.assertTrue(rep["ok"])
 
-            # Non-object JSON ([]) MUST FAIL expect_json_keys / expect_json_subset!
-            bad_list = replay_qa_plan(
-                {"checks": [{"name": "list_not_obj", "method": "GET", "path": "/list", "expect_status": 200, "expect_json_keys": ["ok"]}]},
-                uat_url,
-            )
-            self.assertFalse(bad_list["ok"])
-            self.assertIn("not an object", " ".join(bad_list["results"][0]["errors"]))
+            # Non-object JSON ([] and null) MUST FAIL expect_json_keys / expect_json_subset!
+            for bad_path in ("/list", "/null"):
+                bad_non_obj = replay_qa_plan(
+                    {"checks": [{"name": bad_path, "method": "GET", "path": bad_path, "expect_status": 200, "expect_json_keys": ["ok"]}]},
+                    uat_url,
+                )
+                self.assertFalse(bad_non_obj["ok"], bad_path)
+                self.assertIn("not an object", " ".join(bad_non_obj["results"][0]["errors"]))
 
             # Full run_oracle with a live defect files observation + propose_feedback_story
             ops = []
@@ -443,17 +447,32 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             with (
                 mock.patch("sov_qa.loop.author_story", side_effect=single_auth),
                 mock.patch("sov_qa.loop._wait_for_ci", return_value=(True, "ok")),
-                mock.patch("sov_qa.loop.review_pr", side_effect=retry_rev),
-                mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "d-1"}),
+                mock.patch("sov_qa.loop.review_pr", side_effect=retry_rev) as m_rev,
+                mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "d-1"}) as m_ship,
             ):
+                rev_agile_client = mock.Mock()
                 loop_res = run_active_sprint(
                     program_code="CANARY", repo_slug="sov-canary", mirror_dir=remote,
                     push_url=str(remote), enrolled=enrolled, agent=mock.Mock(), agile=fake_agile,
+                    agile_reviewer=rev_agile_client, mirror_sync_cmd=[sys.executable, "-c", "pass"],
                     gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
                 )
             self.assertTrue(loop_res["ok"], loop_res)
             self.assertEqual(auth_calls["n"], 1)
             self.assertEqual(rev_calls["n"], 2)
+            self.assertIs(m_rev.call_args.kwargs["agile"], rev_agile_client)
+            self.assertIs(m_ship.call_args.kwargs["agile"], rev_agile_client)
+
+            # Failing mirror_sync_cmd MUST pause cleanly with mirror_sync_failed!
+            with mock.patch("sov_qa.loop.author_story", side_effect=single_auth):
+                bad_sync = run_active_sprint(
+                    program_code="CANARY", repo_slug="sov-canary", mirror_dir=remote,
+                    push_url=str(remote), enrolled=enrolled, agent=mock.Mock(), agile=fake_agile,
+                    mirror_sync_cmd=[sys.executable, "-c", "raise SystemExit(1)"],
+                    gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
+                )
+            self.assertTrue(bad_sync["paused"])
+            self.assertEqual(bad_sync["reason"], "mirror_sync_failed")
 
             # Ship provenance receipt proof (plus environment passed on smoke record_evidence!)
             head_sha = "e" * 40

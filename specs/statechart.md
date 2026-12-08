@@ -23,3 +23,8 @@ stateDiagram-v2
     verified --> done : human sign_approval (content-bound SHA256)
     done --> [*]
 ```
+
+## Principal Ownership (Anti-Impersonation Split)
+- **`sovworks-author` (`agile`):** `lint_story`, `author_story` (`request_review`, author test evidence), `transition_story`, `pause_sprint`.
+- **`sovworks-review` (`agile_reviewer`, non-author family):** `review_pr` (`claim_review`, `record_review_verdict`), `ship_pr` (smoke `record_evidence`, `record_delivery`, `record_review_merge`), and `run_oracle` (observations, feedback stories).
+

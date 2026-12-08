@@ -71,6 +71,15 @@ def _pause(
     }
 
 
+def _run_mirror_sync(cmd: list[str] | None) -> tuple[bool, str]:
+    if not cmd:
+        return True, ""
+    proc = subprocess.run(cmd, check=False, text=True, capture_output=True, timeout=60)
+    if proc.returncode != 0:
+        return False, ((proc.stderr or proc.stdout or "").strip()[-400:] or f"rc={proc.returncode}")
+    return True, ""
+
+
 def _review_feedback(rev: dict) -> str:
     lines: list[str] = []
     for seat in rev.get("seats") or []:
@@ -160,8 +169,9 @@ def run_active_sprint(
                     last_fail_reason = "missing_pr_number"
                     break
                 story = {**story, "status": "in_review"}
-                if mirror_sync_cmd:
-                    subprocess.run(mirror_sync_cmd, check=False, capture_output=True, timeout=60)
+                sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+                if not sync_ok:
+                    return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
 
                 ci_ok, ci_detail = _wait_for_ci(
                     gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s,
@@ -210,8 +220,9 @@ def run_active_sprint(
 
             oracle_res = None
             if uat_url:
-                if mirror_sync_cmd:
-                    subprocess.run(mirror_sync_cmd, check=False, capture_output=True, timeout=60)
+                sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+                if not sync_ok:
+                    return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
                 oracle_res = run_oracle(
                     repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=rev_agile,
                     story_id=sid, delivery_id=shipped.get("delivery_id"),
