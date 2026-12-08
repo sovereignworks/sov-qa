@@ -15,7 +15,12 @@ from sov_qa.http_util import AgentClient, AgileClient, GitHubClient
 from sov_qa.loop import run_active_sprint
 from sov_qa.oracle import freeze_qa_plan, replay_qa_plan, run_oracle
 from sov_qa.plan import run_plan_stage
-from sov_qa.review import parse_verdict_json
+from sov_qa.review import (
+    _changed_lines_by_file,
+    _finding_in_rereview_scope,
+    parse_verdict_json,
+    review_pr,
+)
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr
 
 
@@ -197,6 +202,47 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
 
         approved = parse_verdict_json('{"verdict": "APPROVE", "summary": "all tests pass", "findings": []}')
         self.assertTrue(approved["evidence_valid"])
+
+    def test_scoped_rereview_rejects_out_of_scope_findings_and_allows_incremental_or_test_failures(self):
+        changed = _changed_lines_by_file([
+            {"filename": "app.py", "patch": "@@ -10,3 +10,5 @@ def f():\n+    return 1\n"},
+            {"filename": ".eslintrc.js", "patch": "@@ -1,2 +1,3 @@\n+module.exports = {}\n"},
+        ])
+        self.assertTrue(_finding_in_rereview_scope("app.py:12 wrong return", changed_lines=changed, prior_files=set()))
+        self.assertTrue(_finding_in_rereview_scope(".eslintrc.js:2 bad rule", changed_lines=changed, prior_files=set()))
+        self.assertTrue(_finding_in_rereview_scope("old.py:5 still broken", changed_lines=changed, prior_files={"old.py"}))
+        self.assertTrue(_finding_in_rereview_scope("AssertionError in test_x", changed_lines=changed, prior_files=set()))
+        self.assertFalse(_finding_in_rereview_scope("other.py:99 this failed to validate", changed_lines=changed, prior_files=set()))
+        self.assertFalse(_finding_in_rereview_scope("app.py:90 untouched line", changed_lines=changed, prior_files=set()))
+
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "ledger.json"
+            sha1, sha2 = "1" * 40, "2" * 40
+            ledger.write_text(json.dumps({
+                "sovereignworks/sov-canary#3": {"rejected_sha": sha1, "attempts": 1, "findings": ["app.py:12 missing return"]},
+            }), encoding="utf-8")
+            gh = mock.Mock()
+            gh.get_pr.return_value = {"number": 3, "title": "Fix", "body": "", "head": {"sha": sha2, "ref": "story/st-3"}}
+            gh.list_pr_files.return_value = ["app.py", "other.py"]
+            gh.get_commit.return_value = {"commit": {"message": "fix\n\nSov-Author-Call-Id: call-r2\n"}}
+            gh.compare_commits.return_value = [{"filename": "app.py", "patch": "@@ -10,2 +10,4 @@\n+    return 1\n"}]
+            agent = mock.Mock()
+            agent.get_attestation.return_value = {
+                "id": "call-r2", "state": "done", "family": "openai",
+                "target_repo": "sovereignworks/sov-canary", "target_branch": "story/st-3",
+            }
+            agent.call_and_wait.return_value = {
+                "id": "rev-oos", "state": "done", "family": "anthropic",
+                "answer": '{"verdict": "CHANGES_REQUESTED", "summary": "nit", "findings": [{"issue": "untouched file", "evidence": "other.py:99"}]}',
+            }
+            enrolled = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}
+            res = review_pr(repo_slug="sov-canary", pr_number=3, enrolled=enrolled, gh=gh, agent=agent, ledger_path=ledger)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["retryable"])
+            self.assertEqual(res["reason"], "out_of_scope_rereview_findings")
+            sent_prompt = agent.call_and_wait.call_args[0][0]["prompt"]
+            self.assertIn("SCOPED RE-REVIEW MODE", sent_prompt)
+            self.assertIn(sha1, sent_prompt)
 
     def _run_loop_trial(self, trial: int, ci_mode: str, rev_mode: str, oracle_ok: bool) -> None:
         enrolled = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}

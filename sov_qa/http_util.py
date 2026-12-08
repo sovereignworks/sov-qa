@@ -179,6 +179,17 @@ class GitHubClient:
     def add_labels(self, owner: str, repo: str, number: int, labels: list[str]) -> None:
         self._req("POST", f"/repos/{owner}/{repo}/issues/{int(number)}/labels", {"labels": labels})
 
+    def compare_commits(self, owner: str, repo: str, base: str, head: str) -> list[dict]:
+        validate_sha(base)
+        validate_sha(head)
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/compare/{base}...{head}")
+        payload = data if isinstance(data, dict) else {}
+        return [
+            {"filename": str(f.get("filename") or ""), "patch": str(f.get("patch") or "")}
+            for f in (payload.get("files") or [])
+            if isinstance(f, dict) and f.get("filename")
+        ]
+
     def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
         validate_sha(sha)
         _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100")

@@ -239,7 +239,7 @@ def author_story(
             "input_tiers": ["external_ok"],
             "writable_workspace": True,
             "workspace_repo": short,
-            "workspace_ref": base_branch,
+            "workspace_ref": branch if pr_number is not None else base_branch,
             "target_repo": full_repo,
             "target_branch": branch,
             "story_id": story_id,
@@ -268,9 +268,17 @@ def author_story(
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
             work = Path(tmp) / short
             _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-            checkout_ref = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else f"origin/{base_branch}"
+            if pr_number is not None:
+                _run_git(
+                    work,
+                    ["fetch", push_url, f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                    git_token=gh.token if gh is not None else None,
+                )
+            default_ref = f"origin/{branch}" if pr_number is not None else f"origin/{base_branch}"
+            checkout_ref = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else default_ref
             _run_git(work, ["checkout", "-B", branch, checkout_ref])
             base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
+            main_base_sha = validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
             # Load sov-program.toml from UNPATCHED base tree so patches cannot hijack test commands.
             cfg = load_program_config(work)
             _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
@@ -320,7 +328,7 @@ def author_story(
             )
             rg = check_red_green(
                 work,
-                base_sha,
+                main_base_sha,
                 cfg["commands"]["test"],
                 head_ref=commit_sha,
                 timeout_s=180.0,
