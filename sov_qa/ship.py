@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -125,9 +126,9 @@ def ship_pr(
     review_id: str | None = None,
     merge_cmd: list[str] | None = None,
     deploy_config_override: dict | None = None,
-    require_review_status: bool = False,
+    provenance_dir: str | Path | None = None,
 ) -> dict:
-    """Gate, merge, deploy, smoke-verify live SHA, and ONLY THEN mark delivered in sov-agile."""
+    """Gate, merge, deploy, smoke-verify live SHA, record provenance, and ONLY THEN mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo = f"{owner}/{short}"
     pr = gh.get_pr(owner, short, pr_number)
@@ -138,16 +139,11 @@ def ship_pr(
     pr_files = gh.list_pr_files(owner, short, pr_number)
     check_changed_paths(pr_files)
 
-    # 2. App-ID-pinned CI (+ optional commit-status review check when using fine-grained PAT).
+    # 2. App-ID-pinned check-runs (fail closed — no unpinned commit-status fallback).
     check_runs = gh.list_check_runs(owner, short, head_sha)
     checks_ok, bad = verify_required_checks(check_runs, required_checks=required_checks)
     if not checks_ok:
         return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": head_sha}
-    if require_review_status:
-        statuses = gh.get_combined_status(owner, short, head_sha)
-        review_ok = any(s.get("context") == REVIEW_CHECK_NAME and s.get("state") == "success" for s in statuses)
-        if not review_ok:
-            return {"ok": False, "reason": "review_status_not_success", "head_sha": head_sha}
 
     # 3. Merge PR (direct GitHub API or optional merge wrapper handling exit-5 revoke cleanly).
     if merge_cmd:
@@ -218,7 +214,28 @@ def ship_pr(
                 "merge_sha": merge_sha, "exit_code": smoke_rc, "output": smoke_out,
             }
 
-        # 7. Smoke passed -> record delivery, merge, and observation in sov-agile!
+        # 7. Smoke passed -> write lightweight provenance receipt and record delivery in sov-agile!
+        provenance = {
+            "schema_version": 1,
+            "repo": full_repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "merge_sha": merge_sha,
+            "story_id": resolved_story,
+            "review_id": review_id,
+            "environment": deploy_cfg["environment"],
+            "required_checks": {k: sorted(v) for k, v in required_checks.items()},
+            "smoke_sha256": smoke_hash,
+            "deployed_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        }
+        provenance_path = None
+        if provenance_dir is not None:
+            pdir = Path(provenance_dir)
+            pdir.mkdir(parents=True, exist_ok=True)
+            pfile = pdir / f"{short}-{merge_sha[:12]}.provenance.json"
+            pfile.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+            provenance_path = str(pfile)
+
         delivery_id = None
         if agile is not None and resolved_story and ev_id:
             delivery = agile.rpc(
@@ -243,7 +260,7 @@ def ship_pr(
                 delivery_id=delivery_id,
                 kind="observation",
                 severity="info",
-                summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]}",
+                summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]} smoke={smoke_hash[:12]}",
             )
 
     return {
@@ -256,6 +273,8 @@ def ship_pr(
         "story_id": resolved_story,
         "delivery_id": delivery_id,
         "smoke_output": smoke_out,
+        "provenance": provenance,
+        "provenance_path": provenance_path,
     }
 
 
@@ -273,23 +292,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-id")
     parser.add_argument("--ci-check", action="append", default=None)
     parser.add_argument("--ci-app-id", type=int, default=GITHUB_ACTIONS_APP_ID)
-    parser.add_argument("--review-app-id", type=int, default=0)
-    parser.add_argument("--review-status-mode", choices=("check-run", "commit-status"), default="check-run")
+    parser.add_argument("--review-app-id", type=int, required=True)
+    parser.add_argument("--provenance-dir", default="/var/lib/sovworks/qa/provenance")
     parser.add_argument("--merge-cmd", nargs="+")
     args = parser.parse_args(argv)
 
     if args.ci_app_id <= 0:
         raise ValueError("positive_ci_app_id_required")
+    if args.review_app_id <= 0:
+        raise ValueError("positive_review_app_id_required")
     enrolled = load_enrolled_repos(args.enrolled_repos)
     gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     ci_checks = args.ci_check or ["test"]
     req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in ci_checks}
-    require_review_status = args.review_status_mode == "commit-status"
-    if not require_review_status:
-        if args.review_app_id <= 0:
-            raise ValueError("positive_review_app_id_required")
-        req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
+    req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
     result = ship_pr(
         repo_slug=args.repo,
         pr_number=args.pr,
@@ -301,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         story_id=args.story_id,
         review_id=args.review_id,
         merge_cmd=args.merge_cmd,
-        require_review_status=require_review_status,
+        provenance_dir=args.provenance_dir,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1

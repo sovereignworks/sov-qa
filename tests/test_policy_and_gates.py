@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,8 @@ class TestPolicyAndGates(unittest.TestCase):
             ".sovworks/deploy.toml",
             "sov_qa/policy.py",
             "sov-program.toml",
+            "AGENTS.md",
+            "agents.md",
             "skills/author.md",
             "../escape.py",
             "/etc/passwd",
@@ -94,8 +97,8 @@ class TestPolicyAndGates(unittest.TestCase):
             )
             (root / "pkg").mkdir()
             (root / "tests").mkdir()
-            (root / "pkg" / "a.py").write_text("x = 1\n" * 8, encoding="utf-8")
-            (root / "tests" / "test_a.py").write_text("y = 1\n" * 8, encoding="utf-8")
+            (root / "pkg" / "a.py").write_text("# comment\n\n" + "x = 1\n" * 8, encoding="utf-8")
+            (root / "tests" / "test_a.py").write_text("# comment\n\n" + "y = 1\n" * 8, encoding="utf-8")
             ok_rep = check_size_gate(root)
             self.assertTrue(ok_rep["ok"])
             self.assertEqual(ok_rep["src_lines"], 8)
@@ -220,6 +223,26 @@ class TestPolicyAndGates(unittest.TestCase):
             bad = check_red_green(repo, base_sha, [sys.executable, "-m", "unittest", "discover", "-s", "tests"])
             self.assertFalse(bad["ok"])
             self.assertEqual(bad["reason"], "tests_passed_on_base_not_red")
+
+    def test_property_policy_invariants_never_escape_or_allow_internal(self):
+        rng = random.Random(20261208)
+        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_-"
+        protected_roots = [".github", ".sovworks", "skills", "rules", "sov_qa"]
+        for _ in range(200):
+            seg = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 10)))
+            root = rng.choice(protected_roots)
+            sep = rng.choice(["/", "\\"])
+            candidate = f"{root}{sep}{seg}.py"
+            with self.assertRaises(PermissionError):
+                check_changed_paths([candidate])
+            traversal = f"{seg}/../{seg}.py"
+            with self.assertRaises(PermissionError):
+                check_changed_paths([traversal])
+            internal = rng.choice(sorted(INTERNAL_FORBIDDEN_REPOS))
+            with self.assertRaises(PermissionError):
+                assert_external_product_repo(internal, {"owner": "sovereignworks", "external_product_repos": (internal,)})
+            with self.assertRaises(PermissionError):
+                validate_push_target(f"https://github.com/sovereignworks/{internal}.git", "sovereignworks", "sov-canary")
 
 
 if __name__ == "__main__":

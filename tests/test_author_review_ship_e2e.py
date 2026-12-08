@@ -243,7 +243,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertEqual(res["rounds"], 2)
         self.assertEqual(res["call_id"], "call-ok02")
         self.assertEqual(self.state["agent_calls"][0]["writable_workspace"], True)
-        self.assertEqual(self.state["agent_calls"][0]["exclude_family"], "anthropic")
+        self.assertNotIn("exclude_family", self.state["agent_calls"][0])
         # Commit trailer verified in real bare git remote
         commit_msg = _git(self.remote, "log", "-1", "--format=%B", res["commit_sha"])
         self.assertIn("Sov-Author-Call-Id: call-ok02", commit_msg)
@@ -265,9 +265,12 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "protected_path_forbidden"):
             author_story(story, repo_slug="sov-canary", mirror_dir=self.remote, push_url=str(self.remote), enrolled=self.enrolled, agent=self.agent)
 
-        # Sandbox isolation proofs: missing bwrap fails closed; test runs on .git-free copy!
+        # Sandbox isolation proofs: missing bwrap fails closed; --unshare-net default; test runs on .git-free copy!
         with mock.patch("sov_qa.author.shutil.which", return_value=None), self.assertRaisesRegex(RuntimeError, "bwrap_required_for_local_tests"):
             _sandbox_cmd(["true"], self.base, require_bwrap=True)
+        if shutil.which("bwrap"):
+            self.assertIn("--unshare-net", _sandbox_cmd(["true"], self.base, require_bwrap=True))
+            self.assertNotIn("--unshare-net", _sandbox_cmd(["true"], self.base, require_bwrap=True, allow_network=True))
         work_check = self.base / "iso-check"
         _git(self.base, "clone", str(self.remote), str(work_check))
         orig_cfg = (work_check / ".git" / "config").read_text(encoding="utf-8")

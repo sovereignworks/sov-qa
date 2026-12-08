@@ -14,6 +14,7 @@ INTERNAL_FORBIDDEN_REPOS = frozenset({
     "sov-qa",
     "sov-agent",
     "sov-agile",
+    "sov-templates",
     "gateway-checks",
     "sov-client",
     "sov-console",
@@ -32,6 +33,7 @@ PROTECTED_PREFIXES = (
 )
 PROTECTED_EXACT = frozenset({
     "sov-program.toml",
+    "AGENTS.md",
     "CODEOWNERS",
     ".gitattributes",
 })
@@ -183,12 +185,16 @@ def load_program_config(repo_dir: str | Path) -> dict:
     setup_cmd = commands.get("setup")
     if setup_cmd is not None and (not isinstance(setup_cmd, list) or not all(isinstance(x, str) for x in setup_cmd)):
         raise ValueError("invalid_program_setup_command")
+    testing = data.get("testing", {})
     return {
         "name": str(data.get("program", {}).get("name") or Path(repo_dir).name),
         "limits": {
             "max_file_lines": int(limits.get("max_file_lines", 500)),
             "max_src_lines": int(limits.get("max_src_lines", 2500)),
             "max_test_lines": int(limits.get("max_test_lines", 1500)),
+        },
+        "testing": {
+            "test_network": bool(testing.get("test_network", False)),
         },
         "commands": {
             "setup": setup_cmd,
@@ -220,8 +226,9 @@ def load_deploy_config(repo_dir: str | Path) -> dict | None:
 
 
 def _count_lines(path: Path) -> int:
+    """Count non-blank, non-comment code lines so readable formatting/comments aren't penalized."""
     with path.open("r", encoding="utf-8") as handle:
-        return sum(1 for _ in handle)
+        return sum(1 for line in handle if (s := line.strip()) and not s.startswith("#"))
 
 
 def check_size_gate(

@@ -57,9 +57,10 @@ def _changed_test_files(repo: Path, base_ref: str, head_ref: str) -> list[str]:
     ]
 
 
-def _run_cmd(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, str]:
+def _run_cmd(cmd: list[str], cwd: Path, timeout_s: float, *, cmd_wrapper=None) -> tuple[int, str]:
+    exec_cmd = cmd_wrapper(cmd, cwd) if cmd_wrapper is not None else cmd
     proc = subprocess.run(
-        cmd,
+        exec_cmd,
         cwd=str(cwd),
         text=True,
         capture_output=True,
@@ -77,6 +78,7 @@ def check_red_green(
     *,
     head_ref: str = "HEAD",
     timeout_s: float = 120.0,
+    cmd_wrapper=None,
 ) -> dict:
     """Verify changed/new tests FAIL on base_ref (red) and PASS on head_ref (green)."""
     repo = Path(repo_dir).resolve()
@@ -97,8 +99,8 @@ def check_red_green(
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-        base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s)
-        head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s)
+        base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s, cmd_wrapper=cmd_wrapper)
+        head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s, cmd_wrapper=cmd_wrapper)
 
     ok = (base_rc != 0) and (head_rc == 0)
     reason = "ok"
