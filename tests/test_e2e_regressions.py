@@ -338,14 +338,17 @@ class TestE2ERegressions(unittest.TestCase):
 
         from sov_qa.oracle import run_oracle
 
+        escaped_pw = 'p"a\\ss-é'
+        escaped_auth = {"login_path": "/api/auth/login", "username": "oracle", "password": escaped_pw}
+
         class LeakingAgent:
             def call_and_wait(self, _payload, **_kw):
-                return {"id": "c1", "state": "done", "family": "anthropic", "answer": json.dumps({"passed": True, "summary": "used uat-secret", "qa_plan": {"checks": [{"name": "bad", "method": "POST", "path": "/api/auth/login", "json": {"username": "oracle", "password": "uat-secret"}, "expect_status": 200}]}, "defects": []})}
+                return {"id": "c1", "state": "done", "family": "anthropic", "answer": json.dumps({"passed": True, "summary": "ok", "qa_plan": {"checks": [{"name": "bad", "method": "POST", "path": "/api/auth/login", "json": {"username": "oracle", "password": escaped_pw}, "expect_status": 200}]}, "defects": []})}
 
         leaked = run_oracle(
             repo_slug="sov-canary", uat_url=url,
             enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
-            agent=LeakingAgent(), uat_auth=uat_auth,  # type: ignore[arg-type]
+            agent=LeakingAgent(), uat_auth=escaped_auth,  # type: ignore[arg-type]
         )
         self.assertFalse(leaked["ok"])
         self.assertEqual(leaked["reason"], "oracle_plan_leaked_uat_password")

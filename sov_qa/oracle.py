@@ -13,7 +13,7 @@ import urllib.request
 from http.cookiejar import CookieJar
 from pathlib import Path
 
-from .http_util import AgentClient, AgileClient, load_token_file, scrub_secrets
+from .http_util import AgentClient, AgileClient, load_token_file
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
@@ -73,11 +73,23 @@ def parse_oracle_json(raw: str) -> dict:
     }
 
 
+def _contains_secret(value: object, needle: str) -> bool:
+    if not needle:
+        return False
+    if isinstance(value, str):
+        return needle in value
+    if isinstance(value, dict):
+        return any(_contains_secret(k, needle) or _contains_secret(v, needle) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_secret(item, needle) for item in value)
+    return False
+
+
 def load_uat_auth(path: str | Path) -> dict[str, str]:
     """Load non-privileged UAT login credentials from a 0400/0600 regular non-symlink JSON file."""
     p = Path(path)
     try:
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise PermissionError(f"uat_auth_must_be_regular_file:{p.name}") from exc
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
@@ -245,15 +257,11 @@ def run_oracle(
         return {"ok": False, "passed": False, "reason": f"oracle_call_failed:{run.get('error') or run.get('state')}"}
 
     parsed = parse_oracle_json(str(run.get("answer") or ""))
-    secret_pw = uat_auth["password"] if uat_auth is not None else ""
-    if secret_pw:
-        parsed["summary"] = scrub_secrets(parsed["summary"], (secret_pw,))
-        for defect in parsed["defects"]:
-            for k in ("title", "expected", "repro", "actual"):
-                if k in defect:
-                    defect[k] = scrub_secrets(str(defect[k]), (secret_pw,))
-        if secret_pw in json.dumps(parsed["qa_plan"]):
+    if uat_auth is not None:
+        if _contains_secret(parsed["qa_plan"], uat_auth["password"]):
             return {"ok": False, "passed": False, "reason": "oracle_plan_leaked_uat_password"}
+        if _contains_secret(parsed["summary"], uat_auth["password"]) or _contains_secret(parsed["defects"], uat_auth["password"]):
+            return {"ok": False, "passed": False, "reason": "oracle_output_leaked_uat_password"}
     freeze_res = None
     if plan_out and parsed["qa_plan"]["checks"]:
         freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out), uat_auth=uat_auth)

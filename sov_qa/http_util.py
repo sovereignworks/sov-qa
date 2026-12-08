@@ -258,7 +258,7 @@ class GitHubClient:
                 buf.extend(chunk)
                 if len(buf) > keep:
                     del buf[:-keep]
-            return scrub_secrets(buf.decode("utf-8", errors="replace")[-max_chars:], (self.token,))
+            return scrub_secrets(buf.decode("utf-8", errors="replace"), (self.token,))[-max_chars:]
 
         url = f"{self.api_base}/repos/{owner}/{repo}/actions/jobs/{int(job_id)}/logs"
         headers = {**self._headers(), "Authorization": f"Bearer {self.token}", "User-Agent": "sov-qa/0.2"}
