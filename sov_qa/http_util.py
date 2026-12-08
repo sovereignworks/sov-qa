@@ -223,6 +223,14 @@ class GitHubClient:
         })
         return dict(data) if isinstance(data, dict) else {}
 
+    def enqueue_pr(self, pr_node_id: str, *, expected_head_oid: str) -> dict:
+        validate_sha(expected_head_oid)
+        q = "mutation($id:ID!,$oid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$oid}){mergeQueueEntry{id state}}}"
+        _, data = self._req("POST", "/graphql", {"query": q, "variables": {"id": pr_node_id, "oid": expected_head_oid}})
+        if not isinstance(data, dict) or data.get("errors"):
+            raise HttpClientError(422, f"graphql_enqueue_failed:{(data or {}).get('errors') if isinstance(data, dict) else data}")
+        return ((data.get("data") or {}).get("enqueuePullRequest") or {}).get("mergeQueueEntry") or {}
+
 
 class AgentClient:
     def __init__(self, token: str, base_url: str = "http://127.0.0.1:18790"):

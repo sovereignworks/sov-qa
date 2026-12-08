@@ -138,6 +138,92 @@ class TestE2ERegressions(unittest.TestCase):
             self.assertEqual(state["transitions"], ["verified"])
             self.assertEqual(res["processed"][0]["delivery_id"], "d1")
 
+    def test_ship_merge_queue_explicit_auto_fallback_and_closed_fail(self):
+        from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr
+
+        head_sha = "1" * 40
+        merge_sha = "2" * 40
+        mq = {"enqueued": 0, "polls": 0, "close_unmerged": False}
+
+        class GhHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.endswith("/pulls/7"):
+                    mq["polls"] += 1
+                    merged = (not mq["close_unmerged"]) and mq["polls"] >= 2
+                    state = "closed" if (merged or mq["close_unmerged"]) else "open"
+                    body = json.dumps({
+                        "number": 7, "node_id": "PR_kwDO123", "state": state,
+                        "merged": merged, "merge_commit_sha": merge_sha if merged else None,
+                        "head": {"sha": head_sha}, "body": "",
+                    }).encode()
+                elif self.path.endswith("/pulls/7/files?per_page=100&page=1"):
+                    body = json.dumps([{"filename": "sov_canary/server.py"}]).encode()
+                elif "/check-runs" in self.path:
+                    body = json.dumps({"check_runs": [
+                        {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "app": {"id": GITHUB_ACTIONS_APP_ID}},
+                        {"id": 2, "name": "sov-qa/review", "status": "completed", "conclusion": "success", "app": {"id": 6105695}},
+                    ]}).encode()
+                else:
+                    body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PUT(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0)
+                body = json.dumps({"message": "Changes must be made through a merge queue."}).encode()
+                self.send_response(405)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or b"{}")
+                if self.path == "/graphql" and "enqueuePullRequest" in req.get("query", ""):
+                    mq["enqueued"] += 1
+                    body = json.dumps({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1", "state": "QUEUED"}}}}).encode()
+                else:
+                    body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        gh_srv, gh_url = _serve(GhHandler)
+        self.addCleanup(gh_srv.server_close)
+        self.addCleanup(gh_srv.shutdown)
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+        gh = GitHubClient("t", api_base=gh_url)
+        dep = {"environment": "uat", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0}
+        req_checks = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Auto-fallback from 405 "merge queue" -> GraphQL enqueuePullRequest -> merged!
+            res = ship_pr(
+                repo_slug="sov-canary", pr_number=7, enrolled=enrolled, gh=gh, mirror_dir=td,
+                required_checks=req_checks, deploy_config_override=dep, merge_queue_poll_s=0.01,
+            )
+            self.assertTrue(res["delivered"], res)
+            self.assertEqual(res["merge_sha"], merge_sha)
+            self.assertEqual(mq["enqueued"], 1)
+
+            # 2. Explicit use_merge_queue=True when PR closes unmerged fails closed!
+            mq["polls"] = 0
+            mq["close_unmerged"] = True
+            res_fail = ship_pr(
+                repo_slug="sov-canary", pr_number=7, enrolled=enrolled, gh=gh, mirror_dir=td,
+                required_checks=req_checks, deploy_config_override=dep, use_merge_queue=True, merge_queue_poll_s=0.01,
+            )
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["reason"], "merge_queue_failed")
+
 
 if __name__ == "__main__":
     unittest.main()
