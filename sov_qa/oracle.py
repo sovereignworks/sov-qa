@@ -199,20 +199,35 @@ def freeze_qa_plan(
     return {"frozen": True, "path": str(out_path), "checks": r1["total"]}
 
 
-def _apply_living_oracle_updates(
-    contract_path: Path, amendments: list[dict], eval_entry: dict | None, *, call_id: str = "",
-) -> dict:
-    """Atomically apply auditable Living Oracle amendments (anti-gaming) and record evaluation."""
+def _load_validated_contract(contract_path: Path) -> dict:
     if not contract_path.is_file():
-        return {"updated": False, "applied": 0}
+        raise FileNotFoundError(f"oracle_contract_not_found:{contract_path}")
+    data = json.loads(contract_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("oracles"), list):
+        raise ValueError(f"invalid_oracle_contract:{contract_path}")  # noqa: TRY004
+    if data.get("amendments") is not None and not isinstance(data.get("amendments"), list):
+        raise ValueError(f"invalid_oracle_contract_amendments:{contract_path}")
+    if data.get("evaluations") is not None and not isinstance(data.get("evaluations"), list):
+        raise ValueError(f"invalid_oracle_contract_evaluations:{contract_path}")
+    int(data.get("version") or 1)
+    return data
+
+
+def _apply_living_oracle_updates(
+    contract_path: Path,
+    amendments: list[dict],
+    *,
+    uat_url: str,
+    uat_auth: dict[str, str] | None = None,
+    call_id: str = "",
+) -> dict:
+    """Atomically apply auditable Living Oracle amendments (anti-gaming), evaluate contract HTTP oracles, and persist."""
     lock_path = contract_path.with_suffix(contract_path.suffix + ".lock")
     applied = 0
     with lock_path.open("a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
-            contract = json.loads(contract_path.read_text(encoding="utf-8"))
-            if not isinstance(contract, dict) or not isinstance(contract.get("oracles"), list):
-                return {"updated": False, "applied": 0}
+            contract = _load_validated_contract(contract_path)
             oracles: list[dict] = contract["oracles"]
             am_log: list[dict] = contract.setdefault("amendments", [])
             mut_keys = ("name", "detail", "check", "kind", "story_code")
@@ -241,22 +256,24 @@ def _apply_living_oracle_updates(
                 if act == "add":
                     if existing is not None or after is None:
                         continue
-                    new_o = {"id": oid, "story_code": str(after.get("story_code") or ""), "name": str(after.get("name") or oid), "kind": str(after.get("kind") or "http"), "detail": str(after.get("detail") or ""), "check": after.get("check"), "status": "active", "introduced_version": to_ver, "last_modified_version": to_ver}
+                    new_o = {"id": oid, "story_code": str(after.get("story_code") or ""), "name": str(after.get("name") or oid), "kind": str(after.get("kind") or "http"), "detail": str(after.get("detail") or ""), "check": after.get("check") if isinstance(after.get("check"), dict) else None, "status": "active", "introduced_version": to_ver, "last_modified_version": to_ver}
                     oracles.append(new_o)
                     after_snap = {k: new_o[k] for k in snap_keys}
                     needs_review = False
                 elif act == "amend":
-                    if existing is None or after is None or not any(k in after for k in mut_keys):
+                    if existing is None or existing.get("status") == "deprecated" or after is None or not any(k in after for k in mut_keys):
                         continue
                     before_snap = {k: existing.get(k) for k in snap_keys}
                     for k in mut_keys:
                         if k in after:
-                            existing[k] = after[k] if k == "check" else str(after[k] or "")
-                    existing["last_modified_version"] = to_ver
+                            existing[k] = (after[k] if isinstance(after[k], dict) else None) if k == "check" else str(after[k] or "")
                     after_snap = {k: existing.get(k) for k in snap_keys}
+                    if after_snap == before_snap:
+                        continue
+                    existing["last_modified_version"] = to_ver
                     needs_review = True
                 else:
-                    if existing is None:
+                    if existing is None or existing.get("status") == "deprecated":
                         continue
                     before_snap = {k: existing.get(k) for k in snap_keys}
                     existing["status"] = "deprecated"
@@ -272,21 +289,40 @@ def _apply_living_oracle_updates(
                 })
                 contract["version"] = to_ver
                 applied += 1
-            if eval_entry is not None:
-                eval_entry["contract_version"] = int(contract.get("version") or 1)
-                contract.setdefault("evaluations", []).append(eval_entry)
+
+            # Evaluate the contract's OWN active HTTP checks (never the model's self-named checks).
+            http_checks = [
+                {**o["check"], "name": str(o["id"])}
+                for o in oracles
+                if o.get("status") == "active" and isinstance(o.get("check"), dict) and o["check"].get("path")
+            ]
+            eval_ok = True
+            if http_checks:
+                rep = replay_qa_plan({"checks": http_checks}, uat_url, uat_auth=uat_auth)
+                for r in rep.get("results") or []:
+                    r["oracle_id"] = str(r.get("name") or "")
+                eval_ok = bool(rep["ok"])
+                contract.setdefault("evaluations", []).append({
+                    "evaluated_at": datetime.now(UTC).isoformat(),
+                    "contract_version": int(contract.get("version") or 1),
+                    "uat_url": uat_url,
+                    "ok": eval_ok,
+                    "total": rep["total"],
+                    "results": rep["results"],
+                })
             fd, tmp_name = tempfile.mkstemp(prefix=f".{contract_path.name}.", suffix=".tmp", dir=str(contract_path.parent))
             tmp_p = Path(tmp_name)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    os.fchmod(fh.fileno(), 0o644)
                     fh.write(json.dumps(contract, indent=2) + "\n")
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp_p, contract_path)
-            except Exception:
+            except BaseException:
                 tmp_p.unlink(missing_ok=True)
                 raise
-            return {"updated": True, "applied": applied, "version": contract["version"]}
+            return {"updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok, "http_checks": len(http_checks)}
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
@@ -331,19 +367,21 @@ def run_oracle(
         )
     contract_lines: list[str] = []
     cpath = Path(oracle_contract_path) if oracle_contract_path else None
-    if cpath is not None and cpath.is_file():
-        try:
-            cdata = json.loads(cpath.read_text(encoding="utf-8"))
-            active_orcs = [o for o in (cdata.get("oracles") or []) if isinstance(o, dict) and o.get("status") == "active"]
-            if active_orcs:
-                brief = [{"id": o.get("id"), "story_code": o.get("story_code"), "name": o.get("name"), "detail": o.get("detail"), "check": o.get("check")} for o in active_orcs[:30]]
-                contract_lines.append(
-                    f"Active Pre-Sprint Living Oracles (v{cdata.get('version', 1)}) — evaluate relevant ones live. "
-                    "If the app is wrong, report a defect; ONLY if a pre-sprint oracle assumption itself proved wrong/incomplete, "
-                    "emit an auditable entry in `oracle_amendments`:\n" + json.dumps(brief, indent=2)[:4000]
-                )
-        except Exception:  # noqa: BLE001
-            contract_lines.clear()
+    if cpath is not None:
+        cdata = _load_validated_contract(cpath)
+        active_orcs = [o for o in cdata["oracles"] if isinstance(o, dict) and o.get("status") == "active"]
+        if active_orcs:
+            brief_lines = [
+                f"- {o.get('id')} [{o.get('story_code') or 'sprint'}] {str(o.get('name') or '')[:80]}: {str(o.get('detail') or '')[:160]}"
+                for o in active_orcs[:25]
+            ]
+            if len(active_orcs) > 25:
+                brief_lines.append(f"- ({len(active_orcs) - 25} more active oracles omitted)")
+            contract_lines.append(
+                f"Active Pre-Sprint Living Oracles (v{cdata.get('version', 1)}) — evaluate relevant ones live. "
+                "If the app is wrong, report a defect; ONLY if a pre-sprint oracle assumption itself proved wrong/incomplete, "
+                "emit an auditable entry in `oracle_amendments`:\n" + "\n".join(brief_lines)
+            )
     prompt = "\n".join([
         skill_text.strip(),
         f"\nTarget external product repo (mounted read-only): {full_repo}",
@@ -385,17 +423,14 @@ def run_oracle(
     if plan_out and parsed["qa_plan"]["checks"]:
         freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out), uat_auth=uat_auth)
     contract_update = None
-    if cpath is not None and cpath.is_file():
-        ev_entry = None
-        if parsed["qa_plan"]["checks"]:
-            rep = replay_qa_plan(parsed["qa_plan"], uat_url, uat_auth=uat_auth)
-            ev_entry = {"evaluated_at": datetime.now(UTC).isoformat(), "uat_url": uat_url, "ok": rep["ok"], "total": rep["total"], "results": rep["results"]}
+    if cpath is not None:
         contract_update = _apply_living_oracle_updates(
-            cpath, parsed["oracle_amendments"], ev_entry, call_id=str(run.get("id") or ""),
+            cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth, call_id=str(run.get("id") or ""),
         )
 
     replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True
-    overall_pass = parsed["passed"] and not parsed["defects"] and replay_ok
+    contract_ok = bool(contract_update["eval_ok"]) if contract_update is not None else True
+    overall_pass = parsed["passed"] and not parsed["defects"] and replay_ok and contract_ok
     filed_stories: list[str] = []
     if agile is not None and story_id:
         digest = hashlib.sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest()

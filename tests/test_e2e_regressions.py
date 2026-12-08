@@ -507,7 +507,8 @@ class TestE2ERegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cpath = Path(td) / "contract.json"
             cpath.write_text(json.dumps({
-                "version": 1, "oracles": [{"id": "ORC-01", "story_code": "S1", "name": "Health", "kind": "http", "detail": "GET /healthz", "check": None, "status": "active"}],
+                "version": 1,
+                "oracles": [{"id": "ORC-01", "story_code": "S1", "name": "Health", "kind": "http", "detail": "GET /healthz", "check": {"method": "GET", "path": "/healthz", "expect_status": 200}, "status": "active"}],
                 "amendments": [], "evaluations": [],
             }))
             enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
@@ -517,10 +518,34 @@ class TestE2ERegressions(unittest.TestCase):
             )
             self.assertTrue(res["passed"], res)
             self.assertEqual(res["contract_update"]["applied"], 2)
+            self.assertTrue(res["contract_update"]["eval_ok"])
+            self.assertEqual(cpath.stat().st_mode & 0o777, 0o644)
             updated = json.loads(cpath.read_text())
             self.assertEqual(updated["version"], 3)
             self.assertTrue(updated["amendments"][0]["needs_human_review"])
             self.assertFalse(updated["amendments"][1]["needs_human_review"])
+            self.assertEqual(updated["evaluations"][-1]["contract_version"], 3)
+            self.assertEqual(updated["evaluations"][-1]["results"][0]["oracle_id"], "ORC-01")
+
+            # Failing contract HTTP check MUST force passed=False even when model claims passed=True.
+            fail_c = Path(td) / "fail_contract.json"
+            fail_c.write_text(json.dumps({
+                "version": 1,
+                "oracles": [{"id": "ORC-99", "story_code": "S1", "name": "Must404", "kind": "http", "detail": "expect 404", "check": {"method": "GET", "path": "/healthz", "expect_status": 404}, "status": "active"}],
+                "amendments": [], "evaluations": [],
+            }))
+            res_fail = run_oracle(
+                repo_slug="sov-canary", uat_url=uat_url, enrolled=enrolled,
+                agent=FakeAgent(), oracle_contract_path=fail_c,  # type: ignore[arg-type]
+            )
+            self.assertFalse(res_fail["passed"])
+            self.assertFalse(res_fail["contract_update"]["eval_ok"])
+
+            # Explicit missing --oracle-contract MUST fail closed.
+            with self.assertRaises(FileNotFoundError):
+                run_oracle(repo_slug="sov-canary", uat_url=uat_url, enrolled=enrolled, agent=FakeAgent(), oracle_contract_path=Path(td) / "missing.json")  # type: ignore[arg-type]
+            with self.assertRaises(FileNotFoundError):
+                run_plan_stage("sprint-review", program_code="CANARY", repo_slug="sov-canary", enrolled=enrolled, agent=FakeAgent(), agile=FakeAgile(), oracle_contract_path=Path(td) / "missing.json")  # type: ignore[arg-type]
 
             plan_res = run_plan_stage(
                 "sprint-review", program_code="CANARY", repo_slug="sov-canary", enrolled=enrolled,
