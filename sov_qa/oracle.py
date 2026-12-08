@@ -13,7 +13,7 @@ import urllib.request
 from http.cookiejar import CookieJar
 from pathlib import Path
 
-from .http_util import AgentClient, AgileClient, load_token_file
+from .http_util import AgentClient, AgileClient, load_token_file, scrub_secrets
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
@@ -76,12 +76,17 @@ def parse_oracle_json(raw: str) -> dict:
 def load_uat_auth(path: str | Path) -> dict[str, str]:
     """Load non-privileged UAT login credentials from a 0400/0600 regular non-symlink JSON file."""
     p = Path(path)
-    info = os.lstat(p)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise PermissionError(f"uat_auth_must_be_regular_file:{p.name}")
-    if info.st_mode & 0o077:
-        raise PermissionError(f"insecure_uat_auth_mode:{p.name}")
-    data = json.loads(p.read_text(encoding="utf-8"))
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise PermissionError(f"uat_auth_must_be_regular_file:{p.name}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError(f"uat_auth_must_be_regular_file:{p.name}")
+        if stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
+            raise PermissionError(f"insecure_uat_auth_mode:{p.name}")
+        data = json.loads(handle.read())
     if not isinstance(data, dict):
         raise ValueError("invalid_uat_auth_json")  # noqa: TRY004
     username = str(data.get("username") or "").strip()
@@ -114,6 +119,9 @@ def replay_qa_plan(
         if chk.get("use_uat_auth"):
             if uat_auth is None:
                 results.append({"name": name, "ok": False, "error": "missing_uat_auth"})
+                continue
+            if method != "POST" or path != uat_auth["login_path"]:
+                results.append({"name": name, "ok": False, "error": "uat_auth_path_mismatch"})
                 continue
             payload_obj = {"username": uat_auth["username"], "password": uat_auth["password"]}
         body_bytes = json.dumps(payload_obj).encode("utf-8") if payload_obj is not None or "json" in chk else None
@@ -237,6 +245,15 @@ def run_oracle(
         return {"ok": False, "passed": False, "reason": f"oracle_call_failed:{run.get('error') or run.get('state')}"}
 
     parsed = parse_oracle_json(str(run.get("answer") or ""))
+    secret_pw = uat_auth["password"] if uat_auth is not None else ""
+    if secret_pw:
+        parsed["summary"] = scrub_secrets(parsed["summary"], (secret_pw,))
+        for defect in parsed["defects"]:
+            for k in ("title", "expected", "repro", "actual"):
+                if k in defect:
+                    defect[k] = scrub_secrets(str(defect[k]), (secret_pw,))
+        if secret_pw in json.dumps(parsed["qa_plan"]):
+            return {"ok": False, "passed": False, "reason": "oracle_plan_leaked_uat_password"}
     freeze_res = None
     if plan_out and parsed["qa_plan"]["checks"]:
         freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out), uat_auth=uat_auth)

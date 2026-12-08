@@ -322,7 +322,35 @@ class TestE2ERegressions(unittest.TestCase):
         self.assertTrue(rep["ok"], rep)
         self.assertEqual(rep["total"], 5)
 
-    def test_wait_for_ci_fetches_failed_job_logs(self):
+        bad_plan = {"checks": [{"name": "exfil", "method": "POST", "path": "/api/echo", "use_uat_auth": True, "expect_status": 200}]}
+        bad_rep = replay_qa_plan(bad_plan, url, uat_auth=uat_auth)
+        self.assertFalse(bad_rep["ok"])
+        self.assertEqual(bad_rep["results"][0]["error"], "uat_auth_path_mismatch")
+
+        with tempfile.TemporaryDirectory() as td:
+            real_f = Path(td) / "real.json"
+            real_f.write_text(json.dumps({"username": "oracle", "password": "uat-secret"}))
+            os.chmod(real_f, 0o400)
+            link_f = Path(td) / "link.json"
+            os.symlink(real_f, link_f)
+            with self.assertRaises(PermissionError):
+                load_uat_auth(link_f)
+
+        from sov_qa.oracle import run_oracle
+
+        class LeakingAgent:
+            def call_and_wait(self, _payload, **_kw):
+                return {"id": "c1", "state": "done", "family": "anthropic", "answer": json.dumps({"passed": True, "summary": "used uat-secret", "qa_plan": {"checks": [{"name": "bad", "method": "POST", "path": "/api/auth/login", "json": {"username": "oracle", "password": "uat-secret"}, "expect_status": 200}]}, "defects": []})}
+
+        leaked = run_oracle(
+            repo_slug="sov-canary", uat_url=url,
+            enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
+            agent=LeakingAgent(), uat_auth=uat_auth,  # type: ignore[arg-type]
+        )
+        self.assertFalse(leaked["ok"])
+        self.assertEqual(leaked["reason"], "oracle_plan_leaked_uat_password")
+
+    def test_wait_for_ci_fetches_failed_job_logs_and_redirect_strips_auth(self):
         from http.server import BaseHTTPRequestHandler
 
         from sov_qa.http_util import GitHubClient
@@ -330,6 +358,24 @@ class TestE2ERegressions(unittest.TestCase):
         from sov_qa.ship import GITHUB_ACTIONS_APP_ID
 
         sha = "b" * 40
+        seen_auth: list[str | None] = []
+
+        class BlobServer(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                seen_auth.append(self.headers.get("Authorization"))
+                body = b"prefix\nFAILED tests/test_stories.py::test_nul_422 - AssertionError: 500 != 422\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        blob_srv, blob_url = _serve(BlobServer)
+        self.addCleanup(blob_srv.server_close)
+        self.addCleanup(blob_srv.shutdown)
 
         class CiLogGh(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -344,12 +390,13 @@ class TestE2ERegressions(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
                 elif self.path.endswith("/actions/jobs/999/logs"):
-                    body = b"FAILED tests/test_stories.py::test_nul_422 - AssertionError: 500 != 422\n"
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/plain")
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_response(302)
+                    self.send_header("Location", f"{blob_url}/job999.log")
                     self.end_headers()
-                    self.wfile.write(body)
+                elif self.path.endswith("/actions/jobs/888/logs"):
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example.com/steal")
+                    self.end_headers()
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -357,9 +404,56 @@ class TestE2ERegressions(unittest.TestCase):
         srv, gh_url = _serve(CiLogGh)
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        ok, detail = _wait_for_ci(GitHubClient("tok", api_base=gh_url), "sovereignworks", "the-infinite-codex", sha, "test", timeout_s=2.0, poll_s=0.01)
+        gh = GitHubClient("secret-gh-token", api_base=gh_url)
+        ok, detail = _wait_for_ci(gh, "sovereignworks", "the-infinite-codex", sha, "test", timeout_s=2.0, poll_s=0.01)
         self.assertFalse(ok)
         self.assertIn("FAILED tests/test_stories.py::test_nul_422", detail)
+        self.assertEqual(seen_auth, [None])
+        self.assertEqual(gh.get_job_logs("sovereignworks", "the-infinite-codex", 888), "")
+
+    def test_loop_resume_reuses_same_repo_open_pr_and_ignores_forks(self):
+        from unittest import mock
+
+        from sov_qa import loop as loop_mod
+
+        sid = "abcdef1234569999"
+        sha = "c" * 40
+        open_prs = [
+            {"number": 99, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "evil/sov-canary"}}},
+            {"number": 42, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "sovereignworks/sov-canary"}}},
+        ]
+
+        class StubAgile:
+            def rpc(self, op, **_kw):
+                if op == "list_sprints":
+                    return [{"id": "sp1", "status": "active"}]
+                if op == "list_sprint_stories":
+                    return [{"id": sid, "title": "t", "status": "in_review"}]
+                if op == "lint_story":
+                    return {"ok": True}
+                if op == "story_history":
+                    return {"story": {"id": sid}, "deliveries": [], "reviews": [{"id": "rev-open", "status": "requested", "target_sha": sha}]}
+                return {"ok": True}
+
+        class StubGh:
+            def list_open_prs(self, *_a, **_kw):
+                return open_prs
+
+        with (
+            mock.patch.object(loop_mod, "author_story", side_effect=AssertionError("must_not_reauthor")),
+            mock.patch.object(loop_mod, "_wait_for_ci", return_value=(True, "ci_passed")),
+            mock.patch.object(loop_mod, "review_pr", return_value={"ok": True, "approved": True, "author_family": "openai"}) as m_rev,
+            mock.patch.object(loop_mod, "ship_pr", return_value={"delivered": True, "merge_sha": "d" * 40, "delivery_id": "del1"}),
+        ):
+            res = loop_mod.run_active_sprint(
+                program_code="CANARY", repo_slug="sov-canary", mirror_dir="/tmp",
+                push_url="https://github.com/sovereignworks/sov-canary.git",
+                enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
+                agent=object(), agile=StubAgile(), gh_builder=StubGh(), gh_reviewer=StubGh(), review_app_id=6105695,  # type: ignore[arg-type]
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(m_rev.call_args.kwargs["pr_number"], 42)
+        self.assertEqual(m_rev.call_args.kwargs["review_id"], "rev-open")
 
 
 if __name__ == "__main__":

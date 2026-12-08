@@ -244,15 +244,29 @@ class GitHubClient:
         self._graphql(q, {"id": pr_node_id})
 
     def get_job_logs(self, owner: str, repo: str, job_id: int, *, max_chars: int = 2500) -> str:
-        """Fetch tail of a GitHub Actions job log (follows only trusted HTTPS log redirects without auth)."""
+        """Fetch tail of a GitHub Actions job log (follows only trusted HTTPS redirects without auth)."""
+        def _read_tail(resp) -> str:
+            buf = bytearray()
+            total = 0
+            limit = 4 * 1024 * 1024
+            keep = max(max_chars * 4, 8192)
+            while total < limit:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                buf.extend(chunk)
+                if len(buf) > keep:
+                    del buf[:-keep]
+            return scrub_secrets(buf.decode("utf-8", errors="replace")[-max_chars:], (self.token,))
+
         url = f"{self.api_base}/repos/{owner}/{repo}/actions/jobs/{int(job_id)}/logs"
         headers = {**self._headers(), "Authorization": f"Bearer {self.token}", "User-Agent": "sov-qa/0.2"}
         req = urllib.request.Request(url, headers=headers, method="GET")
         target_url = ""
         try:
             with _OPENER.open(req, timeout=20.0) as resp:
-                raw = resp.read(524288).decode("utf-8", errors="replace")
-                return scrub_secrets(raw[-max_chars:], (self.token,))
+                return _read_tail(resp)
         except urllib.error.HTTPError as exc:
             if exc.code in (301, 302, 303, 307, 308) and exc.headers:
                 target_url = str(exc.headers.get("Location") or "")
@@ -262,14 +276,15 @@ class GitHubClient:
             return ""
         parsed = urllib.parse.urlparse(target_url)
         host = (parsed.hostname or "").lower()
-        trusted = host.endswith((".githubusercontent.com", ".blob.core.windows.net")) or host in ("127.0.0.1", "localhost")
-        if parsed.scheme not in ("https", "http") or not trusted or (parsed.scheme == "http" and host not in ("127.0.0.1", "localhost")):
+        api_host = (urllib.parse.urlparse(self.api_base).hostname or "").lower()
+        loopback_ok = api_host in ("127.0.0.1", "localhost") and host in ("127.0.0.1", "localhost")
+        https_trusted = parsed.scheme == "https" and host.endswith((".githubusercontent.com", ".blob.core.windows.net"))
+        if not (https_trusted or (loopback_ok and parsed.scheme in ("http", "https"))):
             return ""
         try:
             dl_req = urllib.request.Request(target_url, headers={"User-Agent": "sov-qa/0.2"}, method="GET")
             with _OPENER.open(dl_req, timeout=20.0) as resp:
-                raw = resp.read(524288).decode("utf-8", errors="replace")
-                return scrub_secrets(raw[-max_chars:], (self.token,))
+                return _read_tail(resp)
         except (urllib.error.URLError, OSError):
             return ""
 

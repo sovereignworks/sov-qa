@@ -156,10 +156,14 @@ def run_active_sprint(
                     agile.rpc("transition_story", story_id=sid, new_status="ready")
                     story = {**story, "status": "ready"}
                 branch_ref = f"story/{sid[:12]}"
+                full_repo = f"{owner}/{short}"
                 open_pr = None
                 if story.get("status") == "in_review" and hasattr(gh_builder, "list_open_prs"):
                     for cand in gh_builder.list_open_prs(owner, short, use_etag=False) or []:
-                        if str((cand.get("head") or {}).get("ref") or "") == branch_ref:
+                        head = cand.get("head") or {}
+                        head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
+                        head_sha_cand = str(head.get("sha") or "")
+                        if str(head.get("ref") or "") == branch_ref and head_repo == full_repo.lower() and head_sha_cand:
                             open_pr = cand
                             break
                 feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
@@ -167,9 +171,16 @@ def run_active_sprint(
                     if attempt == 1 and open_pr is not None:
                         pr_number = int(open_pr["number"])
                         head_sha = str((open_pr.get("head") or {}).get("sha") or "")
-                        hist = agile.rpc("story_history", story_id=sid)
-                        revs = (hist.get("reviews") or []) if isinstance(hist, dict) else []
-                        auth = {"ok": True, "pr_number": pr_number, "commit_sha": head_sha, "review_id": revs[-1]["id"] if revs else None}
+                        open_rev_id = None
+                        try:
+                            hist = agile.rpc("story_history", story_id=sid)
+                            for r in reversed((hist.get("reviews") or []) if isinstance(hist, dict) else []):
+                                if isinstance(r, dict) and r.get("status") in ("requested", "claimed") and r.get("target_sha") in (None, "", head_sha):
+                                    open_rev_id = r.get("id")
+                                    break
+                        except Exception:  # noqa: BLE001
+                            open_rev_id = None
+                        auth = {"ok": True, "pr_number": pr_number, "commit_sha": head_sha, "review_id": open_rev_id}
                     else:
                         auth = author_story(
                             story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
