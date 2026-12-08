@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
@@ -181,8 +182,9 @@ class GitHubClient:
     def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
         validate_sha(sha)
         _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100")
+        payload = data if isinstance(data, dict) else {}
         runs = []
-        for item in (data or {}).get("check_runs", []):
+        for item in payload.get("check_runs", []):
             app = item.get("app") or {}
             runs.append({
                 "id": int(item.get("id") or 0),
@@ -201,28 +203,14 @@ class GitHubClient:
             "name": name, "head_sha": head_sha, "status": "completed",
             "conclusion": conclusion, "output": {"title": title[:200], "summary": summary[:60000]},
         })
-        return dict(data or {})
-
-    def create_commit_status(self, owner: str, repo: str, *, sha: str, state: str, context: str, description: str) -> dict:
-        validate_sha(sha)
-        if state not in ("success", "failure", "error", "pending"):
-            raise ValueError("invalid_commit_status_state")
-        _, data = self._req("POST", f"/repos/{owner}/{repo}/statuses/{sha}", {
-            "state": state, "context": context, "description": description[:140],
-        })
-        return dict(data or {})
-
-    def get_combined_status(self, owner: str, repo: str, sha: str) -> list[dict]:
-        validate_sha(sha)
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/status")
-        return list((data or {}).get("statuses") or [])
+        return dict(data) if isinstance(data, dict) else {}
 
     def merge_pr(self, owner: str, repo: str, number: int, *, sha: str, method: str = "squash") -> dict:
         validate_sha(sha)
         _, data = self._req("PUT", f"/repos/{owner}/{repo}/pulls/{int(number)}/merge", {
             "sha": sha, "merge_method": method,
         })
-        return dict(data or {})
+        return dict(data) if isinstance(data, dict) else {}
 
 
 class AgentClient:
@@ -254,7 +242,7 @@ class AgileClient:
         self.token = token
         self.base_url = base_url.rstrip("/")
 
-    def rpc(self, op: str, **args):
+    def rpc(self, op: str, **args) -> Any:
         _, data, _ = http_json(
             "POST", f"{self.base_url}/v1/rpc",
             token=self.token,

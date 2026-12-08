@@ -43,8 +43,28 @@ def extract_story_id(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+_EVIDENCE_RE = re.compile(
+    r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+|AssertionError|Traceback|FAILED|\brc=\d+|exit[ _]code|status \d{3})",
+    re.IGNORECASE,
+)
+
+
+def _normalize_finding(item: object) -> tuple[str, bool]:
+    """Return (formatted_finding, is_grounded_with_concrete_evidence)."""
+    if isinstance(item, dict):
+        issue = str(item.get("issue") or item.get("detail") or item.get("summary") or "").strip()
+        evidence = str(item.get("evidence") or item.get("repro") or "").strip()
+        if not issue:
+            issue = json.dumps(item, sort_keys=True)
+        grounded = len(evidence) >= 4 and len(issue) >= 4
+        text = f"{issue} [evidence: {evidence}]" if evidence else issue
+        return text[:500], grounded
+    text = str(item or "").strip()[:500]
+    return text, bool(text and _EVIDENCE_RE.search(text))
+
+
 def parse_verdict_json(raw_answer: str) -> dict:
-    """Fail-closed strict JSON verdict parser."""
+    """Fail-closed strict JSON verdict parser enforcing concrete evidence for blocking findings."""
     text = (raw_answer or "").strip()
     if "```" in text:
         blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
@@ -53,21 +73,41 @@ def parse_verdict_json(raw_answer: str) -> dict:
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end <= start:
-        return {"verdict": "CHANGES_REQUESTED", "summary": "malformed_review_output", "findings": ["No JSON verdict found"]}
+        return {
+            "verdict": "CHANGES_REQUESTED", "summary": "malformed_review_output",
+            "findings": ["No JSON verdict found"], "grounded_findings": [], "evidence_valid": False,
+        }
     try:
         parsed = json.loads(text[start : end + 1])
     except ValueError:
-        return {"verdict": "CHANGES_REQUESTED", "summary": "malformed_review_json", "findings": ["Invalid JSON verdict"]}
+        return {
+            "verdict": "CHANGES_REQUESTED", "summary": "malformed_review_json",
+            "findings": ["Invalid JSON verdict"], "grounded_findings": [], "evidence_valid": False,
+        }
     verdict = str(parsed.get("verdict") or "").strip().upper()
     if verdict not in ("APPROVE", "CHANGES_REQUESTED"):
-        return {"verdict": "CHANGES_REQUESTED", "summary": "invalid_verdict_value", "findings": [f"Unexpected verdict: {verdict!r}"]}
-    findings = parsed.get("findings")
-    if not isinstance(findings, list):
-        findings = []
+        return {
+            "verdict": "CHANGES_REQUESTED", "summary": "invalid_verdict_value",
+            "findings": [f"Unexpected verdict: {verdict!r}"], "grounded_findings": [], "evidence_valid": False,
+        }
+    raw_findings = parsed.get("findings")
+    if not isinstance(raw_findings, list):
+        raw_findings = []
+    findings: list[str] = []
+    grounded: list[str] = []
+    for item in raw_findings[:25]:
+        fmt, ok_ev = _normalize_finding(item)
+        if fmt:
+            findings.append(fmt)
+            if ok_ev:
+                grounded.append(fmt)
+    evidence_valid = (verdict == "APPROVE") or bool(grounded)
     return {
         "verdict": verdict,
         "summary": str(parsed.get("summary") or "").strip()[:1000],
-        "findings": [str(f)[:500] for f in findings[:25]],
+        "findings": findings,
+        "grounded_findings": grounded,
+        "evidence_valid": evidence_valid,
     }
 
 
@@ -96,7 +136,8 @@ def _review_prompt(repo_slug: str, pr: dict, changed_files: list[str], skill_tex
         f"PR Description:\n{pr.get('body', '')}",
         (
             "\nInspect the real files on disk and run the repo test suite. "
-            'Reply ONLY with JSON: {"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", "findings": ["file:line ..."]}.'
+            'Reply ONLY with JSON: {"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", '
+            '"findings": [{"issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
         ),
     ])
 
@@ -113,7 +154,6 @@ def review_pr(
     reviewer_id: str | None = None,
     ledger_path: str | Path | None = None,
     candidate_families: tuple[str, ...] = ("anthropic", "google", "openai", "meta", "xai"),
-    status_mode: str = "check-run",
 ) -> dict:
     """Review a PR inside a real read-only bwrap workspace with cross-family enforcement."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -126,13 +166,10 @@ def review_pr(
     try:
         safe_files = check_changed_paths(pr_files)
     except (PermissionError, ValueError) as exc:
-        if status_mode == "commit-status":
-            gh.create_commit_status(owner, short, sha=head_sha, state="failure", context=REVIEW_CHECK_NAME, description=str(exc))
-        else:
-            gh.create_check_run(
-                owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
-                conclusion="failure", title="Protected path violation", summary=str(exc),
-            )
+        gh.create_check_run(
+            owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
+            conclusion="failure", title="Protected path violation", summary=str(exc),
+        )
         return {"ok": False, "approved": False, "reason": str(exc), "head_sha": head_sha}
 
     # Rework-shopping ledger: block re-reviewing the exact same rejected SHA.
@@ -238,6 +275,23 @@ def review_pr(
             "seats": seats,
         }
 
+    ungrounded_seats = [
+        s for s in seats
+        if s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True)
+    ]
+    if ungrounded_seats:
+        return {
+            "ok": False,
+            "approved": False,
+            "retryable": True,
+            "reason": "ungrounded_review_findings",
+            "repo": full_repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "author_family": author_family,
+            "seats": seats,
+        }
+
     reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != author_family]
     distinct_ok = len(set(reviewer_families)) >= needed
     approved = distinct_ok and all(s["verdict"] == "APPROVE" for s in seats)
@@ -249,27 +303,17 @@ def review_pr(
     all_findings: list[str] = []
     for idx, seat in enumerate(seats, 1):
         summary_lines.append(f"- Seat {idx} (`{seat['family']}`, call `{seat.get('call_id')}`): **{seat['verdict']}** — {seat['summary']}")
-        all_findings.extend(seat["findings"])
+        all_findings.extend(seat.get("grounded_findings") or seat["findings"])
     summary = "\n".join(summary_lines)
 
-    if status_mode == "commit-status":
-        gh.create_commit_status(
-            owner, short,
-            sha=head_sha,
-            state="success" if approved else "failure",
-            context=REVIEW_CHECK_NAME,
-            description=(f"Approved by {', '.join(reviewer_families)} (author={author_family})"
-                         if approved else f"Changes requested ({', '.join(reviewer_families)})"),
-        )
-    else:
-        gh.create_check_run(
-            owner, short,
-            name=REVIEW_CHECK_NAME,
-            head_sha=head_sha,
-            conclusion="success" if approved else "action_required",
-            title="Cross-family review approved" if approved else "Changes requested",
-            summary=summary,
-        )
+    gh.create_check_run(
+        owner, short,
+        name=REVIEW_CHECK_NAME,
+        head_sha=head_sha,
+        conclusion="success" if approved else "action_required",
+        title="Cross-family review approved" if approved else "Changes requested",
+        summary=summary,
+    )
 
     if not approved:
         ledger[pr_key] = {"rejected_sha": head_sha, "attempts": int(prev.get("attempts", 0)) + 1}
@@ -316,7 +360,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-id")
     parser.add_argument("--reviewer-id")
     parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
-    parser.add_argument("--status-mode", choices=("check-run", "commit-status"), default="check-run")
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
@@ -333,7 +376,6 @@ def main(argv: list[str] | None = None) -> int:
         review_id=args.review_id,
         reviewer_id=args.reviewer_id,
         ledger_path=args.ledger_file,
-        status_mode=args.status_mode,
     )
     print(json.dumps(result, indent=2))
     if result.get("approved"):

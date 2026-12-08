@@ -23,10 +23,13 @@ from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
     check_changed_paths,
+    check_size_gate,
     load_enrolled_repos,
     load_program_config,
     validate_push_target,
 )
+from .red_green import check_red_green
+from .test_gate import check_test_file
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 
@@ -89,18 +92,23 @@ def _run_git(
     return proc.stdout
 
 
-def _sandbox_cmd(cmd: list[str], test_dir: Path, *, require_bwrap: bool = True) -> list[str]:
-    """Wrap untrusted test commands inside bwrap (hiding /etc/sovworks); fail closed if missing."""
+def _sandbox_cmd(
+    cmd: list[str],
+    test_dir: Path,
+    *,
+    require_bwrap: bool = True,
+    allow_network: bool = False,
+) -> list[str]:
+    """Wrap untrusted test commands inside bwrap (hiding /etc/sovworks; unsharing net by default)."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         if require_bwrap:
             raise RuntimeError("bwrap_required_for_local_tests")
         return cmd
-    wrapped = [
-        bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent",
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-        "--ro-bind", "/usr", "/usr",
-    ]
+    wrapped = [bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"]
+    if not allow_network:
+        wrapped.append("--unshare-net")
+    wrapped.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"])
     for sys_dir in ("/bin", "/lib", "/lib64", "/etc", "/opt", "/run/systemd/resolve"):
         wrapped.extend(["--ro-bind-try", sys_dir, sys_dir])
     if os.path.isdir("/etc/sovworks"):
@@ -136,6 +144,7 @@ def _run_local_tests(
     repo_dir: Path, cfg: dict, *, timeout_s: float = 180.0, require_bwrap: bool = True,
 ) -> tuple[int, str]:
     """Run repo tests inside bwrap on a .git-free copy so tests cannot poison .git/config or mutate the commit."""
+    allow_net = bool((cfg.get("testing") or {}).get("test_network", False))
     with tempfile.TemporaryDirectory(prefix="sov-author-test-") as td:
         test_copy = Path(td) / "tree"
         shutil.copytree(repo_dir, test_copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
@@ -148,17 +157,33 @@ def _run_local_tests(
         setup_cmd = cfg["commands"].get("setup")
         if setup_cmd:
             proc = subprocess.run(
-                _sandbox_cmd(setup_cmd, test_copy, require_bwrap=require_bwrap),
+                _sandbox_cmd(setup_cmd, test_copy, require_bwrap=require_bwrap, allow_network=allow_net),
                 cwd=str(test_copy), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
             )
             if proc.returncode != 0:
                 return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
         proc = subprocess.run(
-            _sandbox_cmd(cfg["commands"]["test"], test_copy, require_bwrap=require_bwrap),
+            _sandbox_cmd(cfg["commands"]["test"], test_copy, require_bwrap=require_bwrap, allow_network=allow_net),
             cwd=str(test_copy), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
         )
         out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         return proc.returncode, out[-2000:]
+
+
+def _check_static_product_gates(work: Path, safe_files: list[str]) -> tuple[bool, str]:
+    """Run deterministic size_gate and AST test_gate on product changes before committing."""
+    size_rep = check_size_gate(work)
+    if not size_rep["ok"]:
+        return False, "size_gate_failed: " + "; ".join(size_rep["violations"])
+    findings: list[str] = []
+    for rel in safe_files:
+        if rel.endswith(".py") and (rel.startswith("tests/") or Path(rel).name.startswith("test_")):
+            cand = work / rel
+            if cand.is_file():
+                findings.extend(check_test_file(cand))
+    if findings:
+        return False, "test_gate_failed: " + "; ".join(findings[:10])
+    return True, ""
 
 
 def _author_prompt(story: dict, repo_slug: str, skill_text: str, feedback: str = "") -> str:
@@ -193,8 +218,9 @@ def author_story(
     pr_number: int | None = None,
     select: dict | None = None,
     require_bwrap: bool = True,
+    initial_feedback: str = "",
 ) -> dict:
-    """Author a story in a real writable bwrap workspace, run tests locally, then commit/push/PR."""
+    """Author a story in a real writable bwrap workspace, run deterministic gates locally, then commit/push/PR."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     validate_push_target(push_url, owner, short)
     full_repo = f"{owner}/{short}"
@@ -203,7 +229,7 @@ def author_story(
     branch = validate_branch(f"story/{story_id[:12]}")
     skill_path = SKILLS_DIR / "author.md"
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
-    feedback = ""
+    feedback = initial_feedback
     last_error = "author_failed"
 
     for round_idx in range(1, max_rounds + 1):
@@ -222,8 +248,6 @@ def author_story(
         }
         if select:
             call_payload["select"] = select
-        else:
-            call_payload["exclude_family"] = "anthropic"
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         if run.get("state") != "done":
@@ -269,6 +293,12 @@ def author_story(
                 feedback = test_out
                 continue
 
+            gates_ok, gate_err = _check_static_product_gates(work, actual_files)
+            if not gates_ok:
+                last_error = gate_err.split(":", 1)[0]
+                feedback = gate_err
+                continue
+
             safe_files = check_changed_paths(_actual_changed_files(work))
             if set(safe_files) != set(actual_files):
                 raise PermissionError("working_tree_changed_unexpectedly")
@@ -282,6 +312,30 @@ def author_story(
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
+
+            allow_net = bool((cfg.get("testing") or {}).get("test_network", False))
+            has_py_src = any(
+                f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_"))
+                for f in safe_files
+            )
+            rg = check_red_green(
+                work,
+                base_sha,
+                cfg["commands"]["test"],
+                head_ref=commit_sha,
+                timeout_s=180.0,
+                setup_cmd=cfg["commands"].get("setup"),
+                cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
+            )
+            if has_py_src and rg.get("skipped"):
+                last_error = "missing_tests_for_code_change"
+                feedback = "Python source files changed without adding or updating any test file. Add tests covering the change."
+                continue
+            if not rg["ok"]:
+                last_error = f"red_green_failed:{rg['reason']}"
+                feedback = f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
+                continue
+
             _run_git(
                 work,
                 ["push", "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"],

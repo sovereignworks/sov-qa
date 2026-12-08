@@ -48,7 +48,7 @@ def _export_ref(repo: Path, ref: str, dest: Path) -> None:
 
 
 def _changed_test_files(repo: Path, base_ref: str, head_ref: str) -> list[str]:
-    raw = _git(repo, ["diff", "--name-only", "--diff-filter=AM", f"{base_ref}..{head_ref}"])
+    raw = _git(repo, ["diff", "--name-only", "--find-renames", "--diff-filter=AMR", f"{base_ref}..{head_ref}"])
     return [
         line.strip()
         for line in raw.splitlines()
@@ -57,10 +57,28 @@ def _changed_test_files(repo: Path, base_ref: str, head_ref: str) -> list[str]:
     ]
 
 
-def _run_cmd(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int, str]:
+def _scrubbed_env(cwd: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "HOME": str(cwd),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+
+def _run_cmd(
+    cmd: list[str],
+    cwd: Path,
+    timeout_s: float,
+    *,
+    cmd_wrapper=None,
+    scrub_env: bool = True,
+) -> tuple[int, str]:
+    exec_cmd = cmd_wrapper(cmd, cwd) if cmd_wrapper is not None else cmd
     proc = subprocess.run(
-        cmd,
+        exec_cmd,
         cwd=str(cwd),
+        env=_scrubbed_env(cwd) if scrub_env else None,
         text=True,
         capture_output=True,
         check=False,
@@ -76,7 +94,9 @@ def check_red_green(
     test_cmd: list[str],
     *,
     head_ref: str = "HEAD",
-    timeout_s: float = 120.0,
+    timeout_s: float = 180.0,
+    setup_cmd: list[str] | None = None,
+    cmd_wrapper=None,
 ) -> dict:
     """Verify changed/new tests FAIL on base_ref (red) and PASS on head_ref (green)."""
     repo = Path(repo_dir).resolve()
@@ -97,8 +117,16 @@ def check_red_green(
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-        base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s)
-        head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s)
+        if setup_cmd:
+            s_rc, s_out = _run_cmd(setup_cmd, base_dir, timeout_s, cmd_wrapper=cmd_wrapper)
+            if s_rc != 0:
+                return {"ok": False, "reason": "base_setup_failed", "changed_tests": changed_tests, "base_rc": s_rc, "head_rc": None, "base_tail": s_out[-500:], "head_tail": ""}
+            h_rc, h_out = _run_cmd(setup_cmd, head_dir, timeout_s, cmd_wrapper=cmd_wrapper)
+            if h_rc != 0:
+                return {"ok": False, "reason": "head_setup_failed", "changed_tests": changed_tests, "base_rc": None, "head_rc": h_rc, "base_tail": "", "head_tail": h_out[-500:]}
+
+        base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s, cmd_wrapper=cmd_wrapper)
+        head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s, cmd_wrapper=cmd_wrapper)
 
     ok = (base_rc != 0) and (head_rc == 0)
     reason = "ok"
