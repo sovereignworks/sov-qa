@@ -51,24 +51,27 @@ def _wait_for_ci(
     return False, f"CI check '{ci_check}' timed out"
 
 
-def _pause(
-    agile: AgileClient,
-    sprint_id: str,
-    story_id: str,
-    reason: str,
-    processed: list[dict],
-    **extra: object,
-) -> dict:
+def _pause(agile: AgileClient, sprint_id: str, story_id: str, reason: str, processed: list[dict], **extra: object) -> dict:
     agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"{reason}:{story_id}")
-    return {
-        "ok": False,
-        "paused": True,
-        "sprint_id": sprint_id,
-        "story_id": story_id,
-        "reason": reason,
-        "processed": processed,
-        **extra,
-    }
+    return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": story_id, "reason": reason, "processed": processed, **extra}
+
+
+def _already_delivered(agile: AgileClient, story_id: str, full_repo: str) -> dict | None:
+    hist = agile.rpc("story_history", story_id=story_id)
+    if not isinstance(hist, dict):
+        return None
+    deliveries = [d for d in (hist.get("deliveries") or []) if isinstance(d, dict)]
+    reviews = [r for r in (hist.get("reviews") or []) if isinstance(r, dict)]
+    if not deliveries or not reviews:
+        return None
+    latest_del, latest_rev = deliveries[-1], reviews[-1]
+    if latest_del.get("status") != "verified" or latest_del.get("repo") != full_repo:
+        return None
+    if latest_rev.get("status") != "merged" or not latest_rev.get("merge_sha"):
+        return None
+    if latest_rev.get("merge_sha") != latest_del.get("commit_sha"):
+        return None
+    return {"delivery_id": latest_del.get("id"), "merge_sha": latest_del["commit_sha"], "author_family": latest_rev.get("author_family")}
 
 
 def _run_mirror_sync(cmd: list[str] | None) -> tuple[bool, str]:
@@ -135,113 +138,84 @@ def run_active_sprint(
             if not lint.get("ok"):
                 return _pause(agile, sprint_id, sid, "story_lint_failed", processed, lint=lint)
 
-            if story.get("status") == "backlog":
-                agile.rpc("transition_story", story_id=sid, new_status="ready")
-                story = {**story, "status": "ready"}
-
+            prior = _already_delivered(agile, sid, f"{owner}/{short}") if story.get("status") == "in_review" else None
             pr_number: int | None = None
-            feedback = ""
-            auth: dict | None = None
-            rev: dict | None = None
-            last_fail_reason = "author_failed"
+            merge_sha: str | None = None
+            delivery_id: str | None = None
+            author_family: str | None = None
 
-            for attempt in range(1, max(1, max_story_attempts) + 1):
-                auth = author_story(
-                    story,
-                    repo_slug=repo_slug,
-                    mirror_dir=mirror_dir,
-                    push_url=push_url,
-                    enrolled=enrolled,
-                    agent=agent,
-                    agile=agile,
-                    gh=gh_builder,
-                    pr_number=pr_number,
-                    select=select,
-                    require_bwrap=require_bwrap,
-                    initial_feedback=feedback,
-                )
-                if not auth.get("ok"):
-                    last_fail_reason = str(auth.get("reason") or "author_failed")
-                    break
-                raw_pr = auth.get("pr_number")
-                pr_number = int(raw_pr) if raw_pr is not None else None
-                if pr_number is None:
-                    last_fail_reason = "missing_pr_number"
-                    break
-                story = {**story, "status": "in_review"}
-                sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
-                if not sync_ok:
-                    return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
-
-                ci_ok, ci_detail = _wait_for_ci(
-                    gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s,
-                )
-                if not ci_ok:
-                    last_fail_reason = "ci_failed"
-                    feedback = ci_detail
-                    rev = None
-                    continue
-
-                rev = None
-                for _rev_try in range(2):
-                    rev = review_pr(
-                        repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled,
-                        gh=gh_reviewer, agent=agent, agile=rev_agile,
-                        review_id=auth.get("review_id"), reviewer_id=reviewer_id, ledger_path=ledger_path,
+            if prior is not None:
+                merge_sha, delivery_id, author_family = prior["merge_sha"], prior["delivery_id"], prior["author_family"]
+            else:
+                if story.get("status") == "backlog":
+                    agile.rpc("transition_story", story_id=sid, new_status="ready")
+                    story = {**story, "status": "ready"}
+                feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
+                for attempt in range(1, max(1, max_story_attempts) + 1):
+                    auth = author_story(
+                        story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
+                        agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
+                        require_bwrap=require_bwrap, initial_feedback=feedback,
                     )
-                    if rev.get("approved") or not rev.get("retryable"):
+                    if not auth.get("ok"):
+                        last_fail_reason = str(auth.get("reason") or "author_failed")
                         break
-                assert rev is not None
-                if rev.get("approved"):
-                    break
-                last_fail_reason = str(rev.get("reason") or "changes_requested")
-                if rev.get("retryable"):
-                    break
-                feedback = _review_feedback(rev)
-                if attempt >= max(1, max_story_attempts):
-                    break
-
-            if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
-                if pr_number is not None:
-                    gh_builder.add_labels(owner, short, pr_number, ["needs-mark"])
-                return _pause(
-                    agile, sprint_id, sid, last_fail_reason, processed,
-                    pr_number=pr_number, author=auth, review=rev,
+                    raw_pr = auth.get("pr_number")
+                    pr_number = int(raw_pr) if raw_pr is not None else None
+                    if pr_number is None:
+                        last_fail_reason = "missing_pr_number"
+                        break
+                    story = {**story, "status": "in_review"}
+                    sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+                    if not sync_ok:
+                        return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
+                    ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
+                    if not ci_ok:
+                        last_fail_reason, feedback, rev = "ci_failed", ci_detail, None
+                        continue
+                    rev = None
+                    for _rev_try in range(2):
+                        rev = review_pr(
+                            repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
+                            agent=agent, agile=rev_agile, review_id=auth.get("review_id"), reviewer_id=reviewer_id, ledger_path=ledger_path,
+                        )
+                        if rev.get("approved") or not rev.get("retryable"):
+                            break
+                    assert rev is not None
+                    if rev.get("approved"):
+                        break
+                    last_fail_reason = str(rev.get("reason") or "changes_requested")
+                    if rev.get("retryable") or attempt >= max(1, max_story_attempts):
+                        break
+                    feedback = _review_feedback(rev)
+                if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
+                    if pr_number is not None:
+                        gh_builder.add_labels(owner, short, pr_number, ["needs-mark"])
+                    return _pause(agile, sprint_id, sid, last_fail_reason, processed, pr_number=pr_number, author=auth, review=rev)
+                shipped = ship_pr(
+                    repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_builder, mirror_dir=mirror_dir,
+                    required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
+                    agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
                 )
+                if not shipped.get("delivered"):
+                    return _pause(agile, sprint_id, sid, str(shipped.get("reason") or "ship_failed"), processed, ship=shipped)
+                merge_sha, delivery_id, author_family = shipped["merge_sha"], shipped.get("delivery_id"), rev.get("author_family")
 
-            shipped = ship_pr(
-                repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled,
-                gh=gh_builder, mirror_dir=mirror_dir,
-                required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
-                agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
-            )
-            if not shipped.get("delivered"):
-                return _pause(agile, sprint_id, sid, str(shipped.get("reason") or "ship_failed"), processed, ship=shipped)
+            sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+            if not sync_ok:
+                return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
 
             oracle_res = None
             if uat_url:
-                sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
-                if not sync_ok:
-                    return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
                 oracle_res = run_oracle(
                     repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=rev_agile,
-                    story_id=sid, delivery_id=shipped.get("delivery_id"),
-                    author_family=rev.get("author_family"), plan_out=plan_out,
+                    story_id=sid, delivery_id=delivery_id, author_family=author_family, plan_out=plan_out,
                 )
                 if not oracle_res.get("ok") or not oracle_res.get("passed"):
-                    return _pause(
-                        agile, sprint_id, sid, "oracle_failed", processed,
-                        pr_number=pr_number, merge_sha=shipped["merge_sha"], oracle=oracle_res,
-                    )
+                    return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             agile.rpc("transition_story", story_id=sid, new_status="verified")
-            processed.append({
-                "story_id": sid,
-                "pr_number": pr_number,
-                "merge_sha": shipped["merge_sha"],
-                "delivery_id": shipped.get("delivery_id"),
-                "oracle": oracle_res,
-            })
+            processed.append({"story_id": sid, "pr_number": pr_number, "merge_sha": merge_sha, "delivery_id": delivery_id, "oracle": oracle_res})
         except Exception as exc:  # noqa: BLE001
             return _pause(agile, sprint_id, sid, f"exception:{type(exc).__name__}", processed, detail=str(exc))
 

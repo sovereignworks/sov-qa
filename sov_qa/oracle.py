@@ -19,20 +19,28 @@ from .policy import (
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 MAX_FEEDBACK_DEFECTS = 5
-_SEVERITY_MAP = {
-    "critical": "blocker",
-    "blocker": "blocker",
-    "high": "blocker",
-    "medium": "warn",
-    "warn": "warn",
-    "warning": "warn",
-    "low": "info",
-    "info": "info",
-}
+_SEVERITY_MAP = {"critical": "blocker", "blocker": "blocker", "high": "blocker", "medium": "warn", "warn": "warn", "warning": "warn", "low": "info", "info": "info"}
 
 
 def _map_severity(raw: object) -> str:
     return _SEVERITY_MAP.get(str(raw or "").strip().lower(), "warn")
+
+
+def _normalize_checks(raw_checks: list) -> list[dict]:
+    out: list[dict] = []
+    for c in raw_checks:
+        if not isinstance(c, dict):
+            continue
+        norm = dict(c)
+        if "expect_json_subset" not in norm:
+            for alias in ("expect_json_values", "expect_json"):
+                if isinstance(norm.get(alias), dict):
+                    norm["expect_json_subset"] = norm[alias]
+                    break
+        out.append(norm)
+        if len(out) >= 50:
+            break
+    return out
 
 
 def parse_oracle_json(raw: str) -> dict:
@@ -48,12 +56,16 @@ def parse_oracle_json(raw: str) -> dict:
         data = json.loads(text[start : end + 1])
     except ValueError:
         return {"passed": False, "summary": "invalid_oracle_json", "qa_plan": {"checks": []}, "defects": []}
-    checks = ((data.get("qa_plan") or {}).get("checks") if isinstance(data.get("qa_plan"), dict) else None) or []
-    defects = data.get("defects") if isinstance(data.get("defects"), list) else []
+    if not isinstance(data, dict):
+        return {"passed": False, "summary": "invalid_oracle_json", "qa_plan": {"checks": []}, "defects": []}
+    raw_checks = (data.get("qa_plan") or {}).get("checks") if isinstance(data.get("qa_plan"), dict) else None
+    checks = raw_checks if isinstance(raw_checks, list) else []
+    raw_def = data.get("defects")
+    defects = raw_def if isinstance(raw_def, list) else []
     return {
-        "passed": bool(data.get("passed")),
+        "passed": data.get("passed") is True,
         "summary": str(data.get("summary") or "").strip()[:1000],
-        "qa_plan": {"checks": [c for c in checks if isinstance(c, dict)][:50]},
+        "qa_plan": {"checks": _normalize_checks(checks)},
         "defects": [d for d in defects if isinstance(d, dict)][:MAX_FEEDBACK_DEFECTS],
     }
 
@@ -66,7 +78,11 @@ def replay_qa_plan(plan: dict, base_url: str, *, timeout_s: float = 15.0) -> dic
     for idx, chk in enumerate(checks):
         name = str(chk.get("name") or f"check_{idx + 1}")
         method = str(chk.get("method") or "GET").upper()
-        path = str(chk.get("path") or "/")
+        raw_path = chk.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            results.append({"name": name, "ok": False, "error": "missing_path"})
+            continue
+        path = raw_path.strip()
         if not path.startswith("/"):
             path = "/" + path
         body_bytes = json.dumps(chk["json"]).encode("utf-8") if "json" in chk else None
@@ -171,7 +187,7 @@ def run_oracle(
     if plan_out and parsed["qa_plan"]["checks"]:
         freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out))
 
-    replay_ok = freeze_res["frozen"] if freeze_res is not None else True
+    replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True
     overall_pass = parsed["passed"] and not parsed["defects"] and replay_ok
     filed_stories: list[str] = []
     if agile is not None and story_id:
