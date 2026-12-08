@@ -223,6 +223,25 @@ class GitHubClient:
         })
         return dict(data) if isinstance(data, dict) else {}
 
+    def _graphql(self, query: str, variables: dict) -> dict:
+        _, data = self._req("POST", "/graphql", {"query": query, "variables": variables})
+        if not isinstance(data, dict) or data.get("errors"):
+            msg = scrub_secrets(str((data or {}).get("errors") if isinstance(data, dict) else data), (self.token,))[:300]
+            raise HttpClientError(422, f"graphql_failed:{msg}")
+        return data.get("data") or {}
+
+    def enqueue_pr(self, pr_node_id: str, *, expected_head_oid: str) -> dict:
+        validate_sha(expected_head_oid)
+        q = "mutation($id:ID!,$oid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$oid}){mergeQueueEntry{id state}}}"
+        entry = ((self._graphql(q, {"id": pr_node_id, "oid": expected_head_oid}).get("enqueuePullRequest") or {}).get("mergeQueueEntry")) or {}
+        if not entry.get("id"):
+            raise HttpClientError(422, "graphql_enqueue_empty_entry")
+        return entry
+
+    def dequeue_pr(self, pr_node_id: str) -> None:
+        q = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}"
+        self._graphql(q, {"id": pr_node_id})
+
 
 class AgentClient:
     def __init__(self, token: str, base_url: str = "http://127.0.0.1:18790"):
