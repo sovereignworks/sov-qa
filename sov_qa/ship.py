@@ -214,7 +214,7 @@ def ship_pr(
                 "merge_sha": merge_sha, "exit_code": smoke_rc, "output": smoke_out,
             }
 
-        # 7. Smoke passed -> write lightweight provenance receipt and record delivery in sov-agile!
+        # 7. Smoke passed -> record delivery in sov-agile FIRST, then write best-effort provenance receipt!
         provenance = {
             "schema_version": 1,
             "repo": full_repo,
@@ -228,14 +228,6 @@ def ship_pr(
             "smoke_sha256": smoke_hash,
             "deployed_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         }
-        provenance_path = None
-        if provenance_dir is not None:
-            pdir = Path(provenance_dir)
-            pdir.mkdir(parents=True, exist_ok=True)
-            pfile = pdir / f"{short}-{merge_sha[:12]}.provenance.json"
-            pfile.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
-            provenance_path = str(pfile)
-
         delivery_id = None
         if agile is not None and resolved_story and ev_id:
             delivery = agile.rpc(
@@ -263,6 +255,18 @@ def ship_pr(
                 summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]} smoke={smoke_hash[:12]}",
             )
 
+        provenance_path = None
+        provenance_error = None
+        if provenance_dir is not None:
+            try:
+                pdir = Path(provenance_dir)
+                pdir.mkdir(parents=True, exist_ok=True)
+                pfile = pdir / f"{short}-{merge_sha[:12]}.provenance.json"
+                pfile.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+                provenance_path = str(pfile)
+            except OSError as exc:
+                provenance_error = str(exc)
+
     return {
         "ok": True,
         "delivered": True,
@@ -275,6 +279,7 @@ def ship_pr(
         "smoke_output": smoke_out,
         "provenance": provenance,
         "provenance_path": provenance_path,
+        "provenance_error": provenance_error,
     }
 
 

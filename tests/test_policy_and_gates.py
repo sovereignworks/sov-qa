@@ -204,7 +204,16 @@ class TestPolicyAndGates(unittest.TestCase):
             )
             _git(repo, "add", "-A")
             _git(repo, "commit", "-m", "fix add")
-            res = check_red_green(repo, base_sha, [sys.executable, "-m", "unittest", "discover", "-s", "tests"])
+            os.environ["SOV_REDGREEN_LEAK_TEST"] = "must_not_leak"
+            try:
+                res = check_red_green(
+                    repo,
+                    base_sha,
+                    [sys.executable, "-c", "import os, unittest; assert 'SOV_REDGREEN_LEAK_TEST' not in os.environ; assert os.path.exists('setup.flag'); r = unittest.main(module=None, argv=['u', 'discover', '-s', 'tests'], exit=False); raise SystemExit(0 if r.result.wasSuccessful() else 1)"],
+                    setup_cmd=[sys.executable, "-c", "open('setup.flag', 'w').write('ok')"],
+                )
+            finally:
+                os.environ.pop("SOV_REDGREEN_LEAK_TEST", None)
             self.assertTrue(res["ok"], res)
             self.assertNotEqual(res["base_rc"], 0)
             self.assertEqual(res["head_rc"], 0)

@@ -346,7 +346,59 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual(res["last_error"], "red_green_failed:tests_passed_on_base_not_red")
 
-            # Ship provenance receipt proof
+            # Editing Python source with NO test change MUST fail closed (missing_tests_for_code_change)
+            git(seed, "checkout", "--", "tests/test_app.py")
+            (seed / "app.py").write_text("def ok():\n    return 1\n\ndef extra():\n    return 2\n", encoding="utf-8")
+            no_test_patch = git(seed, "diff") + "\n"
+            fake_agent.call_and_wait.return_value = {
+                "id": "call-notest", "state": "done", "family": "openai",
+                "workspace_patch": no_test_patch, "changed_files": ["app.py"],
+            }
+            res_nt = author_story(
+                {"id": "st-notest1234", "title": "No test", "body": "b", "status": "ready"},
+                repo_slug="sov-canary", mirror_dir=remote, push_url=str(remote),
+                enrolled=enrolled, agent=fake_agent, max_rounds=1, require_bwrap=bool(shutil.which("bwrap")),
+            )
+            self.assertFalse(res_nt["ok"])
+            self.assertEqual(res_nt["last_error"], "missing_tests_for_code_change")
+
+            # Retryable review_pr retries review on the SAME SHA without churning author_story
+            rev_calls = {"n": 0}
+            auth_calls = {"n": 0}
+
+            def retry_rev(*a, **kw):
+                rev_calls["n"] += 1
+                if rev_calls["n"] == 1:
+                    return {"ok": False, "approved": False, "retryable": True, "reason": "ungrounded_review_findings", "seats": []}
+                return {"ok": True, "approved": True, "author_family": "openai", "seats": []}
+
+            def single_auth(*a, **kw):
+                auth_calls["n"] += 1
+                return {"ok": True, "commit_sha": "a" * 40, "pr_number": 9, "review_id": "rr-9"}
+
+            fake_agile = mock.Mock()
+            fake_agile.rpc.side_effect = lambda op, **kw: (
+                [{"id": "sp-r", "status": "active"}] if op == "list_sprints"
+                else [{"id": "st-r", "title": "t", "status": "ready"}] if op == "list_sprint_stories"
+                else {"ok": True, "findings": []} if op == "lint_story"
+                else {"ok": True}
+            )
+            with (
+                mock.patch("sov_qa.loop.author_story", side_effect=single_auth),
+                mock.patch("sov_qa.loop._wait_for_ci", return_value=(True, "ok")),
+                mock.patch("sov_qa.loop.review_pr", side_effect=retry_rev),
+                mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "d-1"}),
+            ):
+                loop_res = run_active_sprint(
+                    program_code="CANARY", repo_slug="sov-canary", mirror_dir=remote,
+                    push_url=str(remote), enrolled=enrolled, agent=mock.Mock(), agile=fake_agile,
+                    gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
+                )
+            self.assertTrue(loop_res["ok"], loop_res)
+            self.assertEqual(auth_calls["n"], 1)
+            self.assertEqual(rev_calls["n"], 2)
+
+            # Ship provenance receipt proof (plus non-fatal handling when provenance_dir is unwritable)
             head_sha = "e" * 40
             merge_sha = "f" * 40
             prov_dir = root / "prov"
@@ -371,6 +423,19 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             prov = json.loads(pfile.read_text(encoding="utf-8"))
             self.assertEqual(prov["merge_sha"], merge_sha)
             self.assertEqual(prov["pr_number"], 9)
+
+            # Unwritable provenance_dir (file instead of dir) MUST NOT abort delivery!
+            not_a_dir = root / "not_a_dir"
+            not_a_dir.write_text("x", encoding="utf-8")
+            shipped2 = ship_pr(
+                repo_slug="sov-canary", pr_number=9, enrolled=enrolled, gh=gh, mirror_dir=remote,
+                required_checks={"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}},
+                deploy_config_override={"environment": "uat", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0},
+                provenance_dir=not_a_dir,
+            )
+            self.assertTrue(shipped2["delivered"], shipped2)
+            self.assertIsNone(shipped2["provenance_path"])
+            self.assertTrue(shipped2["provenance_error"])
 
 
 if __name__ == "__main__":

@@ -314,13 +314,23 @@ def author_story(
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
 
             allow_net = bool((cfg.get("testing") or {}).get("test_network", False))
+            has_py_src = any(
+                f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_"))
+                for f in safe_files
+            )
             rg = check_red_green(
                 work,
                 base_sha,
                 cfg["commands"]["test"],
                 head_ref=commit_sha,
+                timeout_s=180.0,
+                setup_cmd=cfg["commands"].get("setup"),
                 cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
             )
+            if has_py_src and rg.get("skipped"):
+                last_error = "missing_tests_for_code_change"
+                feedback = "Python source files changed without adding or updating any test file. Add tests covering the change."
+                continue
             if not rg["ok"]:
                 last_error = f"red_green_failed:{rg['reason']}"
                 feedback = f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."

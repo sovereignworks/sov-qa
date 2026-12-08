@@ -165,20 +165,28 @@ def run_active_sprint(
                     rev = None
                     continue
 
-                rev = review_pr(
-                    repo_slug=repo_slug,
-                    pr_number=pr_number,
-                    enrolled=enrolled,
-                    gh=gh_reviewer,
-                    agent=agent,
-                    agile=agile,
-                    review_id=auth.get("review_id"),
-                    reviewer_id=reviewer_id,
-                    ledger_path=ledger_path,
-                )
+                rev = None
+                for _rev_try in range(2):
+                    rev = review_pr(
+                        repo_slug=repo_slug,
+                        pr_number=pr_number,
+                        enrolled=enrolled,
+                        gh=gh_reviewer,
+                        agent=agent,
+                        agile=agile,
+                        review_id=auth.get("review_id"),
+                        reviewer_id=reviewer_id,
+                        ledger_path=ledger_path,
+                    )
+                    if rev.get("approved") or not rev.get("retryable"):
+                        break
+                assert rev is not None
                 if rev.get("approved"):
                     break
                 last_fail_reason = str(rev.get("reason") or "changes_requested")
+                if rev.get("retryable"):
+                    # Do NOT churn the author on retryable reviewer infra/ungrounded errors; pause cleanly.
+                    break
                 feedback = _review_feedback(rev)
                 if attempt >= max(1, max_story_attempts):
                     break
