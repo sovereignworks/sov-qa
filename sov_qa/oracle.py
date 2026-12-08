@@ -103,6 +103,8 @@ def replay_qa_plan(plan: dict, base_url: str, *, timeout_s: float = 15.0) -> dic
                 for k, v in (chk.get("expect_json_subset") or {}).items():
                     if parsed.get(k) != v:
                         errs.append(f"json[{k!r}]={parsed.get(k)!r} != {v!r}")
+            elif parsed is not None:
+                errs.append("response JSON is not an object")
         results.append({"name": name, "ok": not errs, "status": status, "errors": errs})
     return {"ok": bool(checks) and all(r["ok"] for r in results), "total": len(results), "results": results}
 

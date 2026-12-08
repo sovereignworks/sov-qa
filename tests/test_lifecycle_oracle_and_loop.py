@@ -46,6 +46,9 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                     hits["flaky"] += 1
                     raw = b'{"ok":true}' if hits["flaky"] == 1 else b'{"ok":false}'
                     self.send_response(200 if hits["flaky"] == 1 else 500)
+                elif self.path == "/list":
+                    raw = b'[]'
+                    self.send_response(200)
                 else:
                     raw = b'{"error":"not_found"}'
                     self.send_response(404)
@@ -72,6 +75,14 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             self.assertTrue(ok_freeze["frozen"])
             rep = replay_qa_plan(json.loads((Path(td) / "stable.json").read_text(encoding="utf-8")), uat_url)
             self.assertTrue(rep["ok"])
+
+            # Non-object JSON ([]) MUST FAIL expect_json_keys / expect_json_subset!
+            bad_list = replay_qa_plan(
+                {"checks": [{"name": "list_not_obj", "method": "GET", "path": "/list", "expect_status": 200, "expect_json_keys": ["ok"]}]},
+                uat_url,
+            )
+            self.assertFalse(bad_list["ok"])
+            self.assertIn("not an object", " ".join(bad_list["results"][0]["errors"]))
 
             # Full run_oracle with a live defect files observation + propose_feedback_story
             ops = []
@@ -444,7 +455,7 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             self.assertEqual(auth_calls["n"], 1)
             self.assertEqual(rev_calls["n"], 2)
 
-            # Ship provenance receipt proof (plus non-fatal handling when provenance_dir is unwritable)
+            # Ship provenance receipt proof (plus environment passed on smoke record_evidence!)
             head_sha = "e" * 40
             merge_sha = "f" * 40
             prov_dir = root / "prov"
@@ -457,13 +468,19 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                 {"id": 2, "name": "sov-qa/review", "app_id": 6105695, "status": "completed", "conclusion": "success"},
             ]
             gh.merge_pr.return_value = {"merged": True, "sha": merge_sha}
+            ship_ops: list[tuple[str, dict]] = []
+            ship_agile = mock.Mock()
+            ship_agile.rpc.side_effect = lambda op, **kw: (ship_ops.append((op, kw)) or {"id": f"{op}-1"})
             shipped = ship_pr(
                 repo_slug="sov-canary", pr_number=9, enrolled=enrolled, gh=gh, mirror_dir=remote,
                 required_checks={"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}},
-                deploy_config_override={"environment": "uat", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0},
+                agile=ship_agile, story_id="st-prov", review_id="rr-prov",
+                deploy_config_override={"environment": "prod", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0},
                 provenance_dir=prov_dir,
             )
             self.assertTrue(shipped["delivered"], shipped)
+            ev_calls = [kw for op, kw in ship_ops if op == "record_evidence"]
+            self.assertEqual(ev_calls[0]["environment"], "prod")
             pfile = Path(shipped["provenance_path"])
             self.assertTrue(pfile.is_file())
             prov = json.loads(pfile.read_text(encoding="utf-8"))

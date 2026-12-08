@@ -201,6 +201,7 @@ def ship_pr(
                 "record_evidence",
                 story_id=resolved_story,
                 kind="smoke",
+                environment=deploy_cfg["environment"],
                 passed=(smoke_rc == 0),
                 summary=f"live smoke sha={merge_sha[:12]} rc={smoke_rc}",
                 exit_code=smoke_rc,

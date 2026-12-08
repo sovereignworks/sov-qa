@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -90,6 +92,8 @@ def run_active_sprint(
     gh_builder: GitHubClient,
     gh_reviewer: GitHubClient,
     review_app_id: int,
+    agile_reviewer: AgileClient | None = None,
+    mirror_sync_cmd: list[str] | None = None,
     reviewer_id: str = "sovworks-review",
     ci_check: str = "test",
     uat_url: str | None = None,
@@ -103,6 +107,7 @@ def run_active_sprint(
 ) -> dict:
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
+    rev_agile = agile_reviewer or agile
     sprints = agile.rpc("list_sprints", program_code=program_code)
     active = [s for s in sprints if s.get("status") == "active"]
     if not active:
@@ -155,6 +160,8 @@ def run_active_sprint(
                     last_fail_reason = "missing_pr_number"
                     break
                 story = {**story, "status": "in_review"}
+                if mirror_sync_cmd:
+                    subprocess.run(mirror_sync_cmd, check=False, capture_output=True, timeout=60)
 
                 ci_ok, ci_detail = _wait_for_ci(
                     gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s,
@@ -168,15 +175,9 @@ def run_active_sprint(
                 rev = None
                 for _rev_try in range(2):
                     rev = review_pr(
-                        repo_slug=repo_slug,
-                        pr_number=pr_number,
-                        enrolled=enrolled,
-                        gh=gh_reviewer,
-                        agent=agent,
-                        agile=agile,
-                        review_id=auth.get("review_id"),
-                        reviewer_id=reviewer_id,
-                        ledger_path=ledger_path,
+                        repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled,
+                        gh=gh_reviewer, agent=agent, agile=rev_agile,
+                        review_id=auth.get("review_id"), reviewer_id=reviewer_id, ledger_path=ledger_path,
                     )
                     if rev.get("approved") or not rev.get("retryable"):
                         break
@@ -185,7 +186,6 @@ def run_active_sprint(
                     break
                 last_fail_reason = str(rev.get("reason") or "changes_requested")
                 if rev.get("retryable"):
-                    # Do NOT churn the author on retryable reviewer infra/ungrounded errors; pause cleanly.
                     break
                 feedback = _review_feedback(rev)
                 if attempt >= max(1, max_story_attempts):
@@ -200,32 +200,22 @@ def run_active_sprint(
                 )
 
             shipped = ship_pr(
-                repo_slug=repo_slug,
-                pr_number=pr_number,
-                enrolled=enrolled,
-                gh=gh_builder,
-                mirror_dir=mirror_dir,
+                repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled,
+                gh=gh_builder, mirror_dir=mirror_dir,
                 required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
-                agile=agile,
-                story_id=sid,
-                review_id=auth.get("review_id"),
-                provenance_dir=provenance_dir,
+                agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
             )
             if not shipped.get("delivered"):
                 return _pause(agile, sprint_id, sid, str(shipped.get("reason") or "ship_failed"), processed, ship=shipped)
 
             oracle_res = None
             if uat_url:
+                if mirror_sync_cmd:
+                    subprocess.run(mirror_sync_cmd, check=False, capture_output=True, timeout=60)
                 oracle_res = run_oracle(
-                    repo_slug=repo_slug,
-                    uat_url=uat_url,
-                    enrolled=enrolled,
-                    agent=agent,
-                    agile=agile,
-                    story_id=sid,
-                    delivery_id=shipped.get("delivery_id"),
-                    author_family=rev.get("author_family"),
-                    plan_out=plan_out,
+                    repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=rev_agile,
+                    story_id=sid, delivery_id=shipped.get("delivery_id"),
+                    author_family=rev.get("author_family"), plan_out=plan_out,
                 )
                 if not oracle_res.get("ok") or not oracle_res.get("passed"):
                     return _pause(
@@ -258,9 +248,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agent-token-file", required=True)
     parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
     parser.add_argument("--agile-token-file", required=True)
+    parser.add_argument("--reviewer-agile-token-file")
     parser.add_argument("--builder-github-token-file", required=True)
     parser.add_argument("--reviewer-github-token-file", required=True)
     parser.add_argument("--review-app-id", type=int, required=True)
+    parser.add_argument("--mirror-sync-cmd")
     parser.add_argument("--uat-url")
     parser.add_argument("--plan-out")
     parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
@@ -271,24 +263,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
+    rev_agile = AgileClient(load_token_file(args.reviewer_agile_token_file), base_url=args.agile_url) if args.reviewer_agile_token_file else None
     res = run_active_sprint(
-        program_code=args.program,
-        repo_slug=args.repo,
-        mirror_dir=args.mirror_dir,
-        push_url=args.push_url,
-        enrolled=enrolled,
-        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
-        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url),
+        program_code=args.program, repo_slug=args.repo, mirror_dir=args.mirror_dir, push_url=args.push_url,
+        enrolled=enrolled, agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url), agile_reviewer=rev_agile,
+        mirror_sync_cmd=shlex.split(args.mirror_sync_cmd) if args.mirror_sync_cmd else None,
         gh_builder=GitHubClient(load_token_file(args.builder_github_token_file)),
         gh_reviewer=GitHubClient(load_token_file(args.reviewer_github_token_file)),
-        review_app_id=args.review_app_id,
-        uat_url=args.uat_url,
-        plan_out=args.plan_out,
-        ledger_path=args.ledger_file,
-        provenance_dir=args.provenance_dir,
-        max_story_attempts=args.max_story_attempts,
-        select={"model": args.select_model} if args.select_model else None,
-        ci_check=args.ci_check,
+        review_app_id=args.review_app_id, uat_url=args.uat_url, plan_out=args.plan_out,
+        ledger_path=args.ledger_file, provenance_dir=args.provenance_dir, max_story_attempts=args.max_story_attempts,
+        select={"model": args.select_model} if args.select_model else None, ci_check=args.ci_check,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

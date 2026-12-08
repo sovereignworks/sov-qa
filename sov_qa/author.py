@@ -344,9 +344,10 @@ def author_story(
                 feedback = f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
                 continue
 
+            lease = f"--force-with-lease=refs/heads/{branch}:{base_sha}" if pr_number is not None else "--force-with-lease"
             _run_git(
                 work,
-                ["push", "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"],
+                ["push", lease, push_url, f"HEAD:refs/heads/{branch}"],
                 git_token=gh.token if gh is not None else None,
             )
 
