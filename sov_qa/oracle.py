@@ -31,9 +31,6 @@ def _normalize_checks(raw_checks: list) -> list[dict]:
     for c in raw_checks:
         if not isinstance(c, dict):
             continue
-        path = c.get("path")
-        if not isinstance(path, str) or not path.strip():
-            continue
         norm = dict(c)
         if "expect_json_subset" not in norm:
             for alias in ("expect_json_values", "expect_json"):
@@ -66,7 +63,7 @@ def parse_oracle_json(raw: str) -> dict:
     raw_def = data.get("defects")
     defects = raw_def if isinstance(raw_def, list) else []
     return {
-        "passed": bool(data.get("passed")),
+        "passed": data.get("passed") is True,
         "summary": str(data.get("summary") or "").strip()[:1000],
         "qa_plan": {"checks": _normalize_checks(checks)},
         "defects": [d for d in defects if isinstance(d, dict)][:MAX_FEEDBACK_DEFECTS],
@@ -190,7 +187,7 @@ def run_oracle(
     if plan_out and parsed["qa_plan"]["checks"]:
         freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out))
 
-    replay_ok = freeze_res["frozen"] if freeze_res is not None else True
+    replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True
     overall_pass = parsed["passed"] and not parsed["defects"] and replay_ok
     filed_stories: list[str] = []
     if agile is not None and story_id:

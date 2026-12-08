@@ -56,27 +56,22 @@ def _pause(agile: AgileClient, sprint_id: str, story_id: str, reason: str, proce
     return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": story_id, "reason": reason, "processed": processed, **extra}
 
 
-def _already_delivered(agile: AgileClient, story_id: str) -> dict | None:
-    try:
-        hist = agile.rpc("story_history", story_id=story_id)
-    except Exception:  # noqa: BLE001
-        return None
+def _already_delivered(agile: AgileClient, story_id: str, full_repo: str) -> dict | None:
+    hist = agile.rpc("story_history", story_id=story_id)
     if not isinstance(hist, dict):
         return None
-    verified = [d for d in (hist.get("deliveries") or []) if isinstance(d, dict) and d.get("status") == "verified"]
-    if not verified:
+    deliveries = [d for d in (hist.get("deliveries") or []) if isinstance(d, dict)]
+    reviews = [r for r in (hist.get("reviews") or []) if isinstance(r, dict)]
+    if not deliveries or not reviews:
         return None
-    delivery = verified[-1]
-    sha = delivery.get("commit_sha")
-    reviews = [
-        r for r in (hist.get("reviews") or [])
-        if isinstance(r, dict)
-        and r.get("status") in ("approved", "merged")
-        and (r.get("target_sha") == sha or r.get("merge_sha") == sha)
-    ]
-    if not reviews:
+    latest_del, latest_rev = deliveries[-1], reviews[-1]
+    if latest_del.get("status") != "verified" or latest_del.get("repo") != full_repo:
         return None
-    return {"delivery_id": delivery.get("id"), "merge_sha": sha, "author_family": reviews[-1].get("author_family")}
+    if latest_rev.get("status") != "merged" or not latest_rev.get("merge_sha"):
+        return None
+    if latest_rev.get("merge_sha") != latest_del.get("commit_sha"):
+        return None
+    return {"delivery_id": latest_del.get("id"), "merge_sha": latest_del["commit_sha"], "author_family": latest_rev.get("author_family")}
 
 
 def _run_mirror_sync(cmd: list[str] | None) -> tuple[bool, str]:
@@ -143,7 +138,7 @@ def run_active_sprint(
             if not lint.get("ok"):
                 return _pause(agile, sprint_id, sid, "story_lint_failed", processed, lint=lint)
 
-            prior = _already_delivered(agile, sid) if story.get("status") == "in_review" else None
+            prior = _already_delivered(agile, sid, f"{owner}/{short}") if story.get("status") == "in_review" else None
             pr_number: int | None = None
             merge_sha: str | None = None
             delivery_id: str | None = None
