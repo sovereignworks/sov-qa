@@ -133,8 +133,8 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertFalse(res["passed"])
             self.assertTrue(res["freeze"]["frozen"])
-            self.assertEqual([op for op, _ in ops], ["record_evidence", "record_observation", "propose_feedback_story"])
-            obs_args = ops[1][1]
+            self.assertEqual([op for op, _ in ops], ["story_history", "record_evidence", "record_observation", "propose_feedback_story"])
+            obs_args = ops[2][1]
             self.assertEqual(obs_args["kind"], "feedback")
             self.assertEqual(obs_args["severity"], "blocker")
             self.assertEqual(len(res["filed_feedback_stories"]), 1)

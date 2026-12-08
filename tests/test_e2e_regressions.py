@@ -238,6 +238,129 @@ class TestE2ERegressions(unittest.TestCase):
             self.assertFalse(res_mut["ok"])
             self.assertEqual(mq["dequeued"], 2)
 
+    def test_tach_toml_protected_and_review_prompt_includes_story_ac(self):
+        from sov_qa.policy import check_changed_paths
+        from sov_qa.review import _review_prompt
+
+        with self.assertRaises(PermissionError):
+            check_changed_paths(["tach.toml"])
+        prompt = _review_prompt(
+            "sovereignworks/the-infinite-codex",
+            {"number": 9, "title": "CODEX-03a", "head": {"sha": "a" * 40}, "body": "PR body"},
+            ["codex_app/api/stories.py"],
+            "Skill",
+            story_context={"title": "CODEX-03a Story tree", "body": "## Acceptance Criteria\n- Reject NUL with 422"},
+        )
+        self.assertIn("CODEX-03a Story tree", prompt)
+        self.assertIn("Reject NUL with 422", prompt)
+
+    def test_oracle_replay_cookie_persistence_and_uat_auth_file_permissions(self):
+        import os
+        from http.server import BaseHTTPRequestHandler
+        from pathlib import Path
+
+        from sov_qa.oracle import load_uat_auth, replay_qa_plan
+
+        sessions: set[str] = set()
+
+        class AuthApp(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def _send(self, code: int, payload: dict, cookie: str | None = None):
+                raw = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                if cookie:
+                    self.send_header("Set-Cookie", cookie)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or b"{}")
+                if self.path == "/api/auth/login" and body.get("username") == "oracle" and body.get("password") == "uat-secret":
+                    sessions.add("tok123")
+                    self._send(200, {"username": "oracle"}, cookie="codex_session=tok123; Path=/; HttpOnly")
+                elif self.path == "/api/auth/logout":
+                    sessions.discard("tok123")
+                    self._send(204, {}, cookie="codex_session=; Path=/; Max-Age=0")
+                else:
+                    self._send(401, {"detail": "invalid"})
+
+            def do_GET(self):
+                if self.path == "/api/auth/me":
+                    if "codex_session=tok123" in (self.headers.get("Cookie") or "") and "tok123" in sessions:
+                        self._send(200, {"username": "oracle"})
+                    else:
+                        self._send(401, {"detail": "auth required"})
+                else:
+                    self._send(404, {"detail": "not found"})
+
+        srv, url = _serve(AuthApp)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with tempfile.TemporaryDirectory() as td:
+            auth_file = Path(td) / "uat_auth.json"
+            auth_file.write_text(json.dumps({"login_path": "/api/auth/login", "username": "oracle", "password": "uat-secret"}))
+            os.chmod(auth_file, 0o644)
+            with self.assertRaises(PermissionError):
+                load_uat_auth(auth_file)
+            os.chmod(auth_file, 0o400)
+            uat_auth = load_uat_auth(auth_file)
+
+        plan = {
+            "checks": [
+                {"name": "me_unauth", "method": "GET", "path": "/api/auth/me", "expect_status": 401},
+                {"name": "login", "method": "POST", "path": "/api/auth/login", "use_uat_auth": True, "expect_status": 200, "expect_json_subset": {"username": "oracle"}},
+                {"name": "me_auth", "method": "GET", "path": "/api/auth/me", "expect_status": 200, "expect_json_subset": {"username": "oracle"}},
+                {"name": "logout", "method": "POST", "path": "/api/auth/logout", "expect_status": 204},
+                {"name": "me_after_logout", "method": "GET", "path": "/api/auth/me", "expect_status": 401},
+            ]
+        }
+        rep = replay_qa_plan(plan, url, uat_auth=uat_auth)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["total"], 5)
+
+    def test_wait_for_ci_fetches_failed_job_logs(self):
+        from http.server import BaseHTTPRequestHandler
+
+        from sov_qa.http_util import GitHubClient
+        from sov_qa.loop import _wait_for_ci
+        from sov_qa.ship import GITHUB_ACTIONS_APP_ID
+
+        sha = "b" * 40
+
+        class CiLogGh(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path.endswith("/check-runs?per_page=100"):
+                    body = json.dumps({"check_runs": [{"id": 999, "name": "test", "status": "completed", "conclusion": "failure", "app": {"id": GITHUB_ACTIONS_APP_ID}, "output": {"summary": ""}}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.endswith("/actions/jobs/999/logs"):
+                    body = b"FAILED tests/test_stories.py::test_nul_422 - AssertionError: 500 != 422\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv, gh_url = _serve(CiLogGh)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ok, detail = _wait_for_ci(GitHubClient("tok", api_base=gh_url), "sovereignworks", "the-infinite-codex", sha, "test", timeout_s=2.0, poll_s=0.01)
+        self.assertFalse(ok)
+        self.assertIn("FAILED tests/test_stories.py::test_nul_422", detail)
+
 
 if __name__ == "__main__":
     unittest.main()
