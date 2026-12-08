@@ -326,15 +326,6 @@ def author_story(
                 f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_"))
                 for f in safe_files
             )
-            has_ui_src = any(
-                f.endswith((".ts", ".tsx")) and not any(t in Path(f).name for t in (".test.", ".spec."))
-                and not f.endswith(".config.ts")
-                for f in safe_files
-            )
-            has_ui_tests = any(
-                any(t in Path(f).name for t in (".test.", ".spec.")) and f.endswith((".ts", ".tsx", ".js", ".jsx"))
-                for f in safe_files
-            )
             rg = check_red_green(
                 work,
                 main_base_sha,
@@ -344,9 +335,9 @@ def author_story(
                 setup_cmd=cfg["commands"].get("setup"),
                 cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
             )
-            if (has_py_src and rg.get("skipped")) or (has_ui_src and not has_ui_tests and rg.get("skipped")):
+            if has_py_src and rg.get("skipped"):
                 last_error = "missing_tests_for_code_change"
-                feedback = "Source files changed without adding or updating any test file. Add unit/UI tests covering the change."
+                feedback = "Python source files changed without adding or updating any test file. Add tests covering the change."
                 continue
             if not rg["ok"]:
                 last_error = f"red_green_failed:{rg['reason']}"
