@@ -126,6 +126,8 @@ def run_active_sprint(
 ) -> dict:
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
+    if reviewer_agent is not None and reviewer_agent.token == agent.token:
+        raise ValueError("reviewer_agent_token_must_differ_from_author")
     rev_agent = reviewer_agent or agent
     rev_agile = agile_reviewer or agile
     uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
