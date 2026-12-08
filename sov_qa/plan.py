@@ -34,7 +34,8 @@ def _collect_lint_failures(agile: AgileClient, program_code: str) -> list[dict]:
 
 def run_plan_stage(
     stage: str, *, program_code: str, repo_slug: str, enrolled: dict, agent: AgentClient,
-    agile: AgileClient, sprint_id: str | None = None, select: dict | None = None, timeout_s: float = 600.0,
+    agile: AgileClient, sprint_id: str | None = None, select: dict | None = None,
+    oracle_contract_path: str | Path | None = None, human_feedback: str = "", timeout_s: float = 600.0,
 ) -> dict:
     """Run one top-model planning/audit stage using real read-only repo checkout + sov-agile MCP."""
     if stage not in STAGE_SKILLS:
@@ -54,6 +55,16 @@ def run_plan_stage(
     ]
     if sprint_id:
         parts.append(f"Sprint ID: {sprint_id}")
+    if oracle_contract_path and Path(oracle_contract_path).is_file():
+        cdata = json.loads(Path(oracle_contract_path).read_text(encoding="utf-8"))
+        summary_contract = {
+            "version": cdata.get("version"),
+            "amendments": cdata.get("amendments", []),
+            "latest_evaluation": (cdata.get("evaluations") or [None])[-1],
+        }
+        parts.append(f"Living Oracle After-Action State:\n{json.dumps(summary_contract, indent=2)[:4000]}")
+    if human_feedback.strip():
+        parts.append(f"Human Post-Sprint / After-Action Feedback:\n{human_feedback.strip()[:3000]}")
     if lint_failures:
         parts.append(f"Current deterministic lint_story failures ({len(lint_failures)}):\n{json.dumps(lint_failures, indent=2)}")
     parts.append("\nUse your sov-agile MCP tools and real repo files on disk. Summarize actions and outputs clearly.")
@@ -86,6 +97,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--program", required=True)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--sprint-id")
+    parser.add_argument("--oracle-contract")
+    parser.add_argument("--human-feedback", default="")
+    parser.add_argument("--human-feedback-file")
     parser.add_argument("--select-model")
     parser.add_argument("--select-family")
     parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
@@ -104,6 +118,9 @@ def main(argv: list[str] | None = None) -> int:
         select["model"] = args.select_model
     if args.select_family:
         select["family"] = args.select_family
+    fb_text = args.human_feedback
+    if args.human_feedback_file:
+        fb_text = (fb_text + "\n" + Path(args.human_feedback_file).read_text(encoding="utf-8")).strip()
     res = run_plan_stage(
         args.stage,
         program_code=args.program,
@@ -113,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         agile=agile,
         sprint_id=args.sprint_id,
         select=select,
+        oracle_contract_path=args.oracle_contract,
+        human_feedback=fb_text,
         timeout_s=args.timeout_s,
     )
     print(json.dumps(res, indent=2))

@@ -458,6 +458,79 @@ class TestE2ERegressions(unittest.TestCase):
         self.assertEqual(m_rev.call_args.kwargs["pr_number"], 42)
         self.assertEqual(m_rev.call_args.kwargs["review_id"], "rev-open")
 
+    def test_living_oracle_amendments_applied_and_plan_receives_contract_and_feedback(self):
+        from http.server import BaseHTTPRequestHandler
+        from pathlib import Path
+
+        from sov_qa.oracle import run_oracle
+        from sov_qa.plan import run_plan_stage
+
+        class OkApp(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv, uat_url = _serve(OkApp)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        seen_prompts: list[str] = []
+
+        class FakeAgent:
+            def call_and_wait(self, payload, **_kw):
+                seen_prompts.append(str(payload.get("prompt") or ""))
+                if "Active Pre-Sprint Living Oracles" in seen_prompts[-1]:
+                    ans = json.dumps({
+                        "passed": True,
+                        "summary": "evaluated ORC-01 and added ORC-02",
+                        "qa_plan": {"checks": [{"name": "ORC-01", "method": "GET", "path": "/healthz", "expect_status": 200}]},
+                        "defects": [],
+                        "oracle_amendments": [
+                            {"oracle_id": "ORC-01", "action": "amend", "direction": "tightened", "after": {"detail": "GET /healthz 200 ok:true"}, "reason": "clarified body", "evidence": "live GET /healthz"},
+                            {"oracle_id": "ORC-02", "action": "add", "direction": "added", "after": {"name": "NUL guard", "detail": "reject NUL 422"}, "reason": "found edge case", "evidence": "repro"},
+                        ],
+                    })
+                    return {"id": "orc-call-1", "state": "done", "family": "anthropic", "answer": ans}
+                return {"id": "plan-call-1", "state": "done", "family": "anthropic", "lane_key": "claude", "answer": "re-evaluated"}
+
+        class FakeAgile:
+            def rpc(self, _op, **_kw):
+                return []
+
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "contract.json"
+            cpath.write_text(json.dumps({
+                "version": 1, "oracles": [{"id": "ORC-01", "story_code": "S1", "name": "Health", "kind": "http", "detail": "GET /healthz", "check": None, "status": "active"}],
+                "amendments": [], "evaluations": [],
+            }))
+            enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+            res = run_oracle(
+                repo_slug="sov-canary", uat_url=uat_url, enrolled=enrolled,
+                agent=FakeAgent(), oracle_contract_path=cpath,  # type: ignore[arg-type]
+            )
+            self.assertTrue(res["passed"], res)
+            self.assertEqual(res["contract_update"]["applied"], 2)
+            updated = json.loads(cpath.read_text())
+            self.assertEqual(updated["version"], 3)
+            self.assertTrue(updated["amendments"][0]["needs_human_review"])
+            self.assertFalse(updated["amendments"][1]["needs_human_review"])
+
+            plan_res = run_plan_stage(
+                "sprint-review", program_code="CANARY", repo_slug="sov-canary", enrolled=enrolled,
+                agent=FakeAgent(), agile=FakeAgile(), sprint_id="sp1",  # type: ignore[arg-type]
+                oracle_contract_path=cpath, human_feedback="Keep login screen simpler",
+            )
+            self.assertTrue(plan_res["ok"])
+            self.assertIn("Living Oracle After-Action State", seen_prompts[-1])
+            self.assertIn("Keep login screen simpler", seen_prompts[-1])
+
 
 if __name__ == "__main__":
     unittest.main()
