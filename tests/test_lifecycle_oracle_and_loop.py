@@ -46,6 +46,12 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                     hits["flaky"] += 1
                     raw = b'{"ok":true}' if hits["flaky"] == 1 else b'{"ok":false}'
                     self.send_response(200 if hits["flaky"] == 1 else 500)
+                elif self.path == "/list":
+                    raw = b'[]'
+                    self.send_response(200)
+                elif self.path == "/null":
+                    raw = b'null'
+                    self.send_response(200)
                 else:
                     raw = b'{"error":"not_found"}'
                     self.send_response(404)
@@ -72,6 +78,15 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             self.assertTrue(ok_freeze["frozen"])
             rep = replay_qa_plan(json.loads((Path(td) / "stable.json").read_text(encoding="utf-8")), uat_url)
             self.assertTrue(rep["ok"])
+
+            # Non-object JSON ([] and null) MUST FAIL expect_json_keys / expect_json_subset!
+            for bad_path in ("/list", "/null"):
+                bad_non_obj = replay_qa_plan(
+                    {"checks": [{"name": bad_path, "method": "GET", "path": bad_path, "expect_status": 200, "expect_json_keys": ["ok"]}]},
+                    uat_url,
+                )
+                self.assertFalse(bad_non_obj["ok"], bad_path)
+                self.assertIn("not an object", " ".join(bad_non_obj["results"][0]["errors"]))
 
             # Full run_oracle with a live defect files observation + propose_feedback_story
             ops = []
@@ -432,19 +447,34 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             with (
                 mock.patch("sov_qa.loop.author_story", side_effect=single_auth),
                 mock.patch("sov_qa.loop._wait_for_ci", return_value=(True, "ok")),
-                mock.patch("sov_qa.loop.review_pr", side_effect=retry_rev),
-                mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "d-1"}),
+                mock.patch("sov_qa.loop.review_pr", side_effect=retry_rev) as m_rev,
+                mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "d-1"}) as m_ship,
             ):
+                rev_agile_client = mock.Mock()
                 loop_res = run_active_sprint(
                     program_code="CANARY", repo_slug="sov-canary", mirror_dir=remote,
                     push_url=str(remote), enrolled=enrolled, agent=mock.Mock(), agile=fake_agile,
+                    agile_reviewer=rev_agile_client, mirror_sync_cmd=[sys.executable, "-c", "pass"],
                     gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
                 )
             self.assertTrue(loop_res["ok"], loop_res)
             self.assertEqual(auth_calls["n"], 1)
             self.assertEqual(rev_calls["n"], 2)
+            self.assertIs(m_rev.call_args.kwargs["agile"], rev_agile_client)
+            self.assertIs(m_ship.call_args.kwargs["agile"], rev_agile_client)
 
-            # Ship provenance receipt proof (plus non-fatal handling when provenance_dir is unwritable)
+            # Failing mirror_sync_cmd MUST pause cleanly with mirror_sync_failed!
+            with mock.patch("sov_qa.loop.author_story", side_effect=single_auth):
+                bad_sync = run_active_sprint(
+                    program_code="CANARY", repo_slug="sov-canary", mirror_dir=remote,
+                    push_url=str(remote), enrolled=enrolled, agent=mock.Mock(), agile=fake_agile,
+                    mirror_sync_cmd=[sys.executable, "-c", "raise SystemExit(1)"],
+                    gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
+                )
+            self.assertTrue(bad_sync["paused"])
+            self.assertEqual(bad_sync["reason"], "mirror_sync_failed")
+
+            # Ship provenance receipt proof (plus environment passed on smoke record_evidence!)
             head_sha = "e" * 40
             merge_sha = "f" * 40
             prov_dir = root / "prov"
@@ -457,13 +487,19 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                 {"id": 2, "name": "sov-qa/review", "app_id": 6105695, "status": "completed", "conclusion": "success"},
             ]
             gh.merge_pr.return_value = {"merged": True, "sha": merge_sha}
+            ship_ops: list[tuple[str, dict]] = []
+            ship_agile = mock.Mock()
+            ship_agile.rpc.side_effect = lambda op, **kw: (ship_ops.append((op, kw)) or {"id": f"{op}-1"})
             shipped = ship_pr(
                 repo_slug="sov-canary", pr_number=9, enrolled=enrolled, gh=gh, mirror_dir=remote,
                 required_checks={"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}},
-                deploy_config_override={"environment": "uat", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0},
+                agile=ship_agile, story_id="st-prov", review_id="rr-prov",
+                deploy_config_override={"environment": "prod", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0},
                 provenance_dir=prov_dir,
             )
             self.assertTrue(shipped["delivered"], shipped)
+            ev_calls = [kw for op, kw in ship_ops if op == "record_evidence"]
+            self.assertEqual(ev_calls[0]["environment"], "prod")
             pfile = Path(shipped["provenance_path"])
             self.assertTrue(pfile.is_file())
             prov = json.loads(pfile.read_text(encoding="utf-8"))

@@ -91,18 +91,22 @@ def replay_qa_plan(plan: dict, base_url: str, *, timeout_s: float = 15.0) -> dic
             if str(needle) not in raw:
                 errs.append(f"missing substring {needle!r}")
         if chk.get("expect_json_keys") or chk.get("expect_json_subset"):
+            parsed_ok = True
+            parsed: object = None
             try:
                 parsed = json.loads(raw)
             except ValueError:
                 errs.append("response is not valid JSON")
-                parsed = None
-            if isinstance(parsed, dict):
+                parsed_ok = False
+            if parsed_ok and isinstance(parsed, dict):
                 for key in chk.get("expect_json_keys") or []:
                     if key not in parsed:
                         errs.append(f"missing json key {key!r}")
                 for k, v in (chk.get("expect_json_subset") or {}).items():
                     if parsed.get(k) != v:
                         errs.append(f"json[{k!r}]={parsed.get(k)!r} != {v!r}")
+            elif parsed_ok:
+                errs.append("response JSON is not an object")
         results.append({"name": name, "ok": not errs, "status": status, "errors": errs})
     return {"ok": bool(checks) and all(r["ok"] for r in results), "total": len(results), "results": results}
 
