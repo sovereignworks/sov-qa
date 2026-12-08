@@ -10,6 +10,7 @@ You are an independent QA engineer (different model family from the author) test
      - `"method"` (string, e.g. `"GET"`, `"POST"`, default `"GET"`)
      - `"path"` (single string starting with `/`, required — NEVER use `"paths"` plural)
      - `"json"` (optional JSON request body)
+     - `"use_uat_auth"` (optional boolean; when `true`, the replay runner injects the configured non-privileged UAT credentials at runtime — NEVER put passwords in `qa_plan`; cookies persist across checks in order)
      - `"expect_status"` (integer, e.g. `200`, `404`)
      - `"expect_contains"` (optional list of substrings in raw response body)
      - `"expect_json_keys"` (optional list of required JSON object keys)

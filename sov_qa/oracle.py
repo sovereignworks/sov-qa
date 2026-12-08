@@ -4,10 +4,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 from pathlib import Path
 
 from .http_util import AgentClient, AgileClient, load_token_file
@@ -70,11 +73,50 @@ def parse_oracle_json(raw: str) -> dict:
     }
 
 
-def replay_qa_plan(plan: dict, base_url: str, *, timeout_s: float = 15.0) -> dict:
+def _contains_secret(value: object, needle: str) -> bool:
+    if not needle:
+        return False
+    if isinstance(value, str):
+        return needle in value
+    if isinstance(value, dict):
+        return any(_contains_secret(k, needle) or _contains_secret(v, needle) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_secret(item, needle) for item in value)
+    return False
+
+
+def load_uat_auth(path: str | Path) -> dict[str, str]:
+    """Load non-privileged UAT login credentials from a 0400/0600 regular non-symlink JSON file."""
+    p = Path(path)
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise PermissionError(f"uat_auth_must_be_regular_file:{p.name}") from exc
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise PermissionError(f"uat_auth_must_be_regular_file:{p.name}")
+        if stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
+            raise PermissionError(f"insecure_uat_auth_mode:{p.name}")
+        data = json.loads(handle.read())
+    if not isinstance(data, dict):
+        raise ValueError("invalid_uat_auth_json")  # noqa: TRY004
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+    login_path = str(data.get("login_path") or "/api/auth/login").strip()
+    if not username or not password or not login_path.startswith("/"):
+        raise ValueError("invalid_uat_auth_fields")
+    return {"login_path": login_path, "username": username, "password": password}
+
+
+def replay_qa_plan(
+    plan: dict, base_url: str, *, timeout_s: float = 15.0, uat_auth: dict[str, str] | None = None,
+) -> dict:
     """Deterministically execute a frozen HTTP/JSON QA plan against a live UAT URL (0 LLM tokens)."""
     checks = plan.get("checks") or []
     results: list[dict] = []
     root = base_url.rstrip("/")
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
     for idx, chk in enumerate(checks):
         name = str(chk.get("name") or f"check_{idx + 1}")
         method = str(chk.get("method") or "GET").upper()
@@ -85,13 +127,22 @@ def replay_qa_plan(plan: dict, base_url: str, *, timeout_s: float = 15.0) -> dic
         path = raw_path.strip()
         if not path.startswith("/"):
             path = "/" + path
-        body_bytes = json.dumps(chk["json"]).encode("utf-8") if "json" in chk else None
+        payload_obj = chk.get("json")
+        if chk.get("use_uat_auth"):
+            if uat_auth is None:
+                results.append({"name": name, "ok": False, "error": "missing_uat_auth"})
+                continue
+            if method != "POST" or path != uat_auth["login_path"]:
+                results.append({"name": name, "ok": False, "error": "uat_auth_path_mismatch"})
+                continue
+            payload_obj = {"username": uat_auth["username"], "password": uat_auth["password"]}
+        body_bytes = json.dumps(payload_obj).encode("utf-8") if payload_obj is not None or "json" in chk else None
         headers = {"Accept": "application/json"}
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(root + path, data=body_bytes, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with opener.open(req, timeout=timeout_s) as resp:
                 status, raw = resp.status, resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read().decode("utf-8", errors="replace")
@@ -127,10 +178,12 @@ def replay_qa_plan(plan: dict, base_url: str, *, timeout_s: float = 15.0) -> dic
     return {"ok": bool(checks) and all(r["ok"] for r in results), "total": len(results), "results": results}
 
 
-def freeze_qa_plan(plan: dict, base_url: str, out_path: Path) -> dict:
+def freeze_qa_plan(
+    plan: dict, base_url: str, out_path: Path, *, uat_auth: dict[str, str] | None = None,
+) -> dict:
     """Flake-gate: require 2 consecutive clean replay passes before freezing a deterministic QA plan."""
-    r1 = replay_qa_plan(plan, base_url)
-    r2 = replay_qa_plan(plan, base_url) if r1["ok"] else {"ok": False, "results": []}
+    r1 = replay_qa_plan(plan, base_url, uat_auth=uat_auth)
+    r2 = replay_qa_plan(plan, base_url, uat_auth=uat_auth) if r1["ok"] else {"ok": False, "results": []}
     if not (r1["ok"] and r2["ok"]):
         return {"frozen": False, "run1": r1, "run2": r2}
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,6 +204,7 @@ def run_oracle(
     delivery_id: str | None = None,
     author_family: str | None = None,
     plan_out: str | Path | None = None,
+    uat_auth: dict[str, str] | None = None,
     timeout_s: float = 300.0,
 ) -> dict:
     """Explore live deployed app, freeze flake-checked deterministic QA plan, file Lunduke defects."""
@@ -158,11 +212,31 @@ def run_oracle(
     full_repo = f"{owner}/{short}"
     skill_path = SKILLS_DIR / "oracle.md"
     skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    story_lines: list[str] = []
+    if agile is not None and story_id:
+        try:
+            hist = agile.rpc("story_history", story_id=story_id)
+            story = hist.get("story") if isinstance(hist, dict) else None
+            if isinstance(story, dict):
+                story_lines.append(f"Story Title: {story.get('title', '')}")
+                story_lines.append(f"Story Acceptance Criteria:\n{str(story.get('body') or '')[:4000]}")
+        except Exception:  # noqa: BLE001
+            story_lines.clear()
+    auth_lines: list[str] = []
+    if uat_auth is not None:
+        auth_lines.append(
+            f"Non-privileged UAT test account (use to test authenticated flows): "
+            f"POST {uat_auth['login_path']} with username={uat_auth['username']!r}, password={uat_auth['password']!r}. "
+            "In `qa_plan.checks`, NEVER embed the literal password — set `\"use_uat_auth\": true` on the login check "
+            "(the replay runner keeps cookies across checks in order)."
+        )
     prompt = "\n".join([
         skill_text.strip(),
         f"\nTarget external product repo (mounted read-only): {full_repo}",
         f"LIVE UAT URL to test directly: {uat_url}",
         f"Story ID: {story_id or 'none'}",
+        *story_lines,
+        *auth_lines,
         "\nProbe the LIVE UAT URL thoroughly, generate a deterministic `qa_plan`, and return ONLY strict JSON.",
     ])
     payload: dict = {
@@ -183,9 +257,14 @@ def run_oracle(
         return {"ok": False, "passed": False, "reason": f"oracle_call_failed:{run.get('error') or run.get('state')}"}
 
     parsed = parse_oracle_json(str(run.get("answer") or ""))
+    if uat_auth is not None:
+        if _contains_secret(parsed["qa_plan"], uat_auth["password"]):
+            return {"ok": False, "passed": False, "reason": "oracle_plan_leaked_uat_password"}
+        if _contains_secret(parsed["summary"], uat_auth["password"]) or _contains_secret(parsed["defects"], uat_auth["password"]):
+            return {"ok": False, "passed": False, "reason": "oracle_output_leaked_uat_password"}
     freeze_res = None
     if plan_out and parsed["qa_plan"]["checks"]:
-        freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out))
+        freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out), uat_auth=uat_auth)
 
     replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True
     overall_pass = parsed["passed"] and not parsed["defects"] and replay_ok
@@ -251,12 +330,15 @@ def main(argv: list[str] | None = None) -> int:
     exp.add_argument("--delivery-id")
     exp.add_argument("--author-family")
     exp.add_argument("--plan-out")
+    exp.add_argument("--uat-auth-file")
     rep = sub.add_parser("replay")
     rep.add_argument("--plan", required=True)
     rep.add_argument("--uat-url", required=True)
+    rep.add_argument("--uat-auth-file")
     args = parser.parse_args(argv)
+    uat_auth = load_uat_auth(args.uat_auth_file) if args.uat_auth_file else None
     if args.cmd == "replay":
-        res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url)
+        res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url, uat_auth=uat_auth)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     enrolled = load_enrolled_repos(args.enrolled_repos)
@@ -264,7 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     res = run_oracle(
         repo_slug=args.repo, uat_url=args.uat_url, enrolled=enrolled, agent=agent, agile=agile,
-        story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family, plan_out=args.plan_out,
+        story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
+        plan_out=args.plan_out, uat_auth=uat_auth,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("passed") else 1

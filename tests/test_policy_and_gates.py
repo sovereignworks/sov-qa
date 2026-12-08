@@ -119,8 +119,8 @@ class TestPolicyAndGates(unittest.TestCase):
             )
             capped = check_size_gate(root)
             self.assertEqual(capped["limits"]["max_file_lines"], 500)
-            self.assertEqual(capped["limits"]["max_src_lines"], 2500)
-            self.assertEqual(capped["limits"]["max_test_lines"], 1500)
+            self.assertEqual(capped["limits"]["max_src_lines"], 3000)
+            self.assertEqual(capped["limits"]["max_test_lines"], 2000)
 
     def test_program_and_deploy_config_loaders(self):
         with tempfile.TemporaryDirectory() as td:

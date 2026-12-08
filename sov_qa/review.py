@@ -187,6 +187,7 @@ def _review_prompt(
     changed_files: list[str],
     skill_text: str,
     *,
+    story_context: dict | None = None,
     prior_sha: str | None = None,
     prior_findings: list[str] | None = None,
     incremental_files: list[str] | None = None,
@@ -199,6 +200,11 @@ def _review_prompt(
         f"Changed files ({len(changed_files)}): {', '.join(changed_files)}",
         f"PR Description:\n{pr.get('body', '')}",
     ]
+    if story_context:
+        parts.append(
+            f"\nStory Title: {story_context.get('title', '')}\n"
+            f"Story Acceptance Criteria / Specification:\n{str(story_context.get('body') or '')[:4000]}"
+        )
     if prior_sha and incremental_files is not None:
         prior_txt = "\n".join(f"- {f}" for f in (prior_findings or [])) or "- (none recorded)"
         parts.append(
@@ -299,8 +305,18 @@ def review_pr(
                 changed_lines = _changed_lines_by_file(comp)
         except Exception:  # noqa: BLE001
             changed_lines = None
+    story_context: dict | None = None
+    story_id = extract_story_id(trailer_src)
+    if agile is not None and story_id:
+        try:
+            hist = agile.rpc("story_history", story_id=story_id)
+            if isinstance(hist, dict) and isinstance(hist.get("story"), dict):
+                story_context = hist["story"]
+        except Exception:  # noqa: BLE001
+            story_context = None
     prompt = _review_prompt(
         full_repo, pr, safe_files, skill_text,
+        story_context=story_context,
         prior_sha=prior_sha if changed_lines is not None else None,
         prior_findings=prior_findings,
         incremental_files=sorted(changed_lines) if changed_lines is not None else None,

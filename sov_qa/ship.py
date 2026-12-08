@@ -110,10 +110,21 @@ def _checkout_sha(
         )
         if res.returncode != 0:
             fetch_target = remote_url or "origin"
-            subprocess.run(
-                ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", fetch_target, sha],
-                cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
-            )
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    subprocess.run(
+                        ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", fetch_target, sha],
+                        cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
+                    )
+                    last_exc = None
+                    break
+                except subprocess.CalledProcessError as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(2.0)
+            if last_exc is not None:
+                raise last_exc
             subprocess.run(
                 ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", "FETCH_HEAD"],
                 cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,

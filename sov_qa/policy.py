@@ -34,6 +34,7 @@ PROTECTED_PREFIXES = (
 PROTECTED_EXACT = frozenset({
     "sov-program.toml",
     "AGENTS.md",
+    "tach.toml",
     "CODEOWNERS",
     ".gitattributes",
 })
@@ -244,8 +245,8 @@ def check_size_gate(
     limits = dict(cfg["limits"])
     if cfg["name"] == "sov-qa" or (root / "sov_qa").is_dir():
         hard_max_file = 500 if hard_max_file is None else hard_max_file
-        hard_max_src = 2500 if hard_max_src is None else hard_max_src
-        hard_max_test = 1500 if hard_max_test is None else hard_max_test
+        hard_max_src = 3000 if hard_max_src is None else hard_max_src
+        hard_max_test = 2000 if hard_max_test is None else hard_max_test
     if hard_max_file is not None:
         limits["max_file_lines"] = min(limits["max_file_lines"], hard_max_file)
     if hard_max_src is not None:

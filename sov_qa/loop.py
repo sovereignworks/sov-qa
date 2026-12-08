@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .author import author_story
 from .http_util import AgentClient, AgileClient, GitHubClient, load_token_file
-from .oracle import run_oracle
+from .oracle import load_uat_auth, run_oracle
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
@@ -45,8 +45,11 @@ def _wait_for_ci(
             and c.get("conclusion") != "success"
         ]
         if failed:
-            detail = str((failed[-1].get("output") or {}).get("summary") or failed[-1].get("conclusion") or "failed")
-            return False, f"CI check '{ci_check}' failed: {detail[:500]}"
+            job_id = int(failed[-1].get("id") or 0)
+            log_tail = gh.get_job_logs(owner, short, job_id) if job_id and hasattr(gh, "get_job_logs") else ""
+            summary = str(failed[-1].get("output_summary") or (failed[-1].get("output") or {}).get("summary") or failed[-1].get("conclusion") or "failed")
+            detail = log_tail or summary
+            return False, f"CI check '{ci_check}' failed:\n{detail[-2000:]}"
         time.sleep(poll_s)
     return False, f"CI check '{ci_check}' timed out"
 
@@ -109,6 +112,7 @@ def run_active_sprint(
     reviewer_id: str = "sovworks-review",
     ci_check: str = "test",
     uat_url: str | None = None,
+    uat_auth_file: str | Path | None = None,
     plan_out: str | Path | None = None,
     ledger_path: str | Path | None = None,
     provenance_dir: str | Path | None = None,
@@ -120,6 +124,7 @@ def run_active_sprint(
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     rev_agile = agile_reviewer or agile
+    uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
     sprints = agile.rpc("list_sprints", program_code=program_code)
     active = [s for s in sprints if s.get("status") == "active"]
     if not active:
@@ -150,22 +155,47 @@ def run_active_sprint(
                 if story.get("status") == "backlog":
                     agile.rpc("transition_story", story_id=sid, new_status="ready")
                     story = {**story, "status": "ready"}
+                branch_ref = f"story/{sid[:12]}"
+                full_repo = f"{owner}/{short}"
+                open_pr = None
+                if story.get("status") == "in_review" and hasattr(gh_builder, "list_open_prs"):
+                    for cand in gh_builder.list_open_prs(owner, short, use_etag=False) or []:
+                        head = cand.get("head") or {}
+                        head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
+                        head_sha_cand = str(head.get("sha") or "")
+                        if str(head.get("ref") or "") == branch_ref and head_repo == full_repo.lower() and head_sha_cand:
+                            open_pr = cand
+                            break
                 feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
                 for attempt in range(1, max(1, max_story_attempts) + 1):
-                    auth = author_story(
-                        story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
-                        agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
-                        require_bwrap=require_bwrap, initial_feedback=feedback,
-                    )
-                    if not auth.get("ok"):
-                        last_fail_reason = str(auth.get("reason") or "author_failed")
-                        break
-                    raw_pr = auth.get("pr_number")
-                    pr_number = int(raw_pr) if raw_pr is not None else None
-                    if pr_number is None:
-                        last_fail_reason = "missing_pr_number"
-                        break
-                    story = {**story, "status": "in_review"}
+                    if attempt == 1 and open_pr is not None:
+                        pr_number = int(open_pr["number"])
+                        head_sha = str((open_pr.get("head") or {}).get("sha") or "")
+                        open_rev_id = None
+                        try:
+                            hist = agile.rpc("story_history", story_id=sid)
+                            for r in reversed((hist.get("reviews") or []) if isinstance(hist, dict) else []):
+                                if isinstance(r, dict) and r.get("status") in ("requested", "claimed") and r.get("target_sha") in (None, "", head_sha):
+                                    open_rev_id = r.get("id")
+                                    break
+                        except Exception:  # noqa: BLE001
+                            open_rev_id = None
+                        auth = {"ok": True, "pr_number": pr_number, "commit_sha": head_sha, "review_id": open_rev_id}
+                    else:
+                        auth = author_story(
+                            story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
+                            agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
+                            require_bwrap=require_bwrap, initial_feedback=feedback,
+                        )
+                        if not auth.get("ok"):
+                            last_fail_reason = str(auth.get("reason") or "author_failed")
+                            break
+                        raw_pr = auth.get("pr_number")
+                        pr_number = int(raw_pr) if raw_pr is not None else None
+                        if pr_number is None:
+                            last_fail_reason = "missing_pr_number"
+                            break
+                        story = {**story, "status": "in_review"}
                     sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
                     if not sync_ok:
                         return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
@@ -209,7 +239,8 @@ def run_active_sprint(
             if uat_url:
                 oracle_res = run_oracle(
                     repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=agent, agile=rev_agile,
-                    story_id=sid, delivery_id=delivery_id, author_family=author_family, plan_out=plan_out,
+                    story_id=sid, delivery_id=delivery_id, author_family=author_family,
+                    plan_out=plan_out, uat_auth=uat_auth,
                 )
                 if not oracle_res.get("ok") or not oracle_res.get("passed"):
                     return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
@@ -239,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-app-id", type=int, required=True)
     parser.add_argument("--mirror-sync-cmd")
     parser.add_argument("--uat-url")
+    parser.add_argument("--uat-auth-file")
     parser.add_argument("--plan-out")
     parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
     parser.add_argument("--provenance-dir", default="/var/lib/sovworks/qa/provenance")
@@ -256,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         mirror_sync_cmd=shlex.split(args.mirror_sync_cmd) if args.mirror_sync_cmd else None,
         gh_builder=GitHubClient(load_token_file(args.builder_github_token_file)),
         gh_reviewer=GitHubClient(load_token_file(args.reviewer_github_token_file)),
-        review_app_id=args.review_app_id, uat_url=args.uat_url, plan_out=args.plan_out,
+        review_app_id=args.review_app_id, uat_url=args.uat_url, uat_auth_file=args.uat_auth_file, plan_out=args.plan_out,
         ledger_path=args.ledger_file, provenance_dir=args.provenance_dir, max_story_attempts=args.max_story_attempts,
         select={"model": args.select_model} if args.select_model else None, ci_check=args.ci_check,
     )

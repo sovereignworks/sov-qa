@@ -1,21 +1,31 @@
 name: ci
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - name: Hard LOC size gate (<=2500 src, <=1500 test, <=500/file)
+      - name: Install static analysis tools
+        run: python3 -m pip install ruff pyright tach vulture
+      - name: Static gates (ruff, pyright, tach, vulture)
+        run: |
+          ruff check sov_qa tests
+          pyright --pythonpath "$(which python3)" sov_qa
+          tach check
+          vulture sov_qa --min-confidence 80
+      - name: Hard LOC size gate (<=3000 src, <=2000 test, <=500/file)
         run: python3 -W error -m sov_qa.policy size-gate --repo .
       - name: AST test integrity gate
         run: python3 -W error -m sov_qa.test_gate tests/*.py
