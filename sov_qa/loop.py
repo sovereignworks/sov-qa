@@ -16,6 +16,7 @@ from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
     load_enrolled_repos,
+    load_validated_contract,
 )
 from .review import REVIEW_CHECK_NAME, review_pr
 from .ship import GITHUB_ACTIONS_APP_ID, ship_pr, verify_required_checks
@@ -126,6 +127,8 @@ def run_active_sprint(
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     rev_agile = agile_reviewer or agile
     uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
+    if oracle_contract_path:
+        load_validated_contract(Path(oracle_contract_path))
     sprints = agile.rpc("list_sprints", program_code=program_code)
     active = [s for s in sprints if s.get("status") == "active"]
     if not active:
