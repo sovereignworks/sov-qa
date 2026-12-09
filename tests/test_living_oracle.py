@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from sov_qa.loop import run_active_sprint
-from sov_qa.oracle import run_oracle
+from sov_qa.oracle import replay_qa_plan, run_oracle
 from sov_qa.plan import run_plan_stage
 from sov_qa.policy import apply_contract_amendments
 
@@ -28,6 +28,11 @@ class _MixedApp(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             body = json.dumps({"ok": True}).encode()
             self.send_response(200)
+        elif self.path == "/etag-check":
+            im = self.headers.get("If-Match")
+            code = 409 if im == '"stale"' else 422
+            body = json.dumps({"if_match": im}).encode()
+            self.send_response(code)
         else:
             body = json.dumps({"error": "boom" * 5000}).encode()
             self.send_response(500)
@@ -215,6 +220,19 @@ class TestLivingOracleIntegration(unittest.TestCase):
 
             with self.assertRaises(TypeError):
                 run_oracle(repo_slug="sov-canary", uat_url=self.uat_url, enrolled=self.enrolled, agent=agent, oracle_contract_path=cpath, deferred_story_codes="CODEX-03a")  # type: ignore[arg-type]
+
+    def test_replay_qa_plan_forwards_valid_headers_and_rejects_malformed(self):
+        ok_res = replay_qa_plan(
+            {"checks": [{"name": "stale_if_match", "method": "GET", "path": "/etag-check", "headers": {"If-Match": '"stale"'}, "expect_status": 409}]},
+            self.uat_url,
+        )
+        self.assertTrue(ok_res["ok"], ok_res)
+        bad_res = replay_qa_plan(
+            {"checks": [{"name": "crlf", "method": "GET", "path": "/healthz", "headers": {"X-Bad": "a\r\nb"}, "expect_status": 200}]},
+            self.uat_url,
+        )
+        self.assertFalse(bad_res["ok"])
+        self.assertEqual(bad_res["results"][0]["error"], "invalid_headers")
 
 
 if __name__ == "__main__":
