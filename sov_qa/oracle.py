@@ -152,6 +152,15 @@ def replay_qa_plan(
         headers = {"Accept": "application/json"}
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
+        extra_hdrs = chk.get("headers")
+        if extra_hdrs is not None:
+            if not isinstance(extra_hdrs, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and k.strip() and "\r" not in k + v and "\n" not in k + v
+                for k, v in extra_hdrs.items()
+            ):
+                results.append({"name": name, "ok": False, "error": "invalid_headers"})
+                continue
+            headers.update({k.strip(): v for k, v in extra_hdrs.items() if k.strip().lower() not in ("host", "cookie")})
         req = urllib.request.Request(root + path, data=body_bytes, method=method, headers=headers)
         try:
             with opener.open(req, timeout=timeout_s) as resp:
