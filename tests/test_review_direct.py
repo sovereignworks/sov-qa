@@ -9,7 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from sov_qa.http_util import AgentClient, GitHubClient
-from sov_qa.review_direct import load_direct_review_repos, review_direct_pr
+from sov_qa.review_direct import (
+    _assert_direct_pr_eligible,
+    load_direct_review_repos,
+    review_direct_pr,
+)
 
 SHA_A = "a" * 40
 SHA_BASE = "0" * 40
@@ -277,6 +281,10 @@ class TestDirectReview(unittest.TestCase):
 
             for pr_extra, exc_type in (
                 ({"user": {"login": "sovworks-author[bot]"}}, PermissionError),
+                (
+                    {"user": {"login": "sovworks-builder[bot]"}, "head": {"sha": "a" * 40, "ref": "story/CODEX-1"}},
+                    PermissionError,
+                ),
                 ({"body": "Sov-Author-Call-Id: abcdef123456"}, PermissionError),
                 ({"draft": True}, ValueError),
                 ({"state": "closed"}, ValueError),
@@ -291,6 +299,11 @@ class TestDirectReview(unittest.TestCase):
                         )
                 finally:
                     srv.close()
+
+            # Direct non-story PRs opened by sovworks-builder[bot] (Neon) are eligible
+            _assert_direct_pr_eligible(
+                {"state": "open", "draft": False, "user": {"login": "sovworks-builder[bot]"}, "head": {"ref": "fix/env-hosts"}, "body": "Direct PR"}
+            )
 
             gh = GitHubClient("tok", api_base="http://127.0.0.1:9")
             ag = AgentClient("tok", base_url="http://127.0.0.1:9")
