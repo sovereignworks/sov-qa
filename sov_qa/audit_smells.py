@@ -6,38 +6,49 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from .http_util import scrub_secrets
-
 _LOCKFILES = frozenset({
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Cargo.lock", "uv.lock", "go.sum", "Gemfile.lock",
 })
 _TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:tests?/|__tests__/|[^/]*_test\.(?:py|go)$|test_[^/]+\.py$|[^/]+\.(?:test|spec)\.[jt]sx?$)"
 )
-_TEST_CMD_RE = re.compile(
-    r"(?:^|[;&|]\s*|(?:python3?\s+-m\s+|uv\s+run\s+|npx\s+|bash\s+))"
-    r"(?:pytest|unittest|vitest|jest|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|bun\s+test|"
-    r"make\s+test|cargo\s+test|go\s+test|tox|nox|\.?/?[\w./-]*verify\.sh)\b",
+_RUNNER_RE = re.compile(
+    r"(?:^|[\s/])(?:pytest|unittest|vitest|jest|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|"
+    r"bun\s+test|make\s+test|cargo\s+test|go\s+test|tox|nox|verify\.sh)\b",
     re.IGNORECASE,
 )
-_FAKE_TEST_CMD_RE = re.compile(r"\b(?:pip\s+install|cat\s+|grep\s+|rg\s+)|--collect-only|\|\|\s*true\b", re.IGNORECASE)
+_NON_EXEC_SEG_RE = re.compile(r"^\s*(?:pip3?\s+install|uv\s+pip\s+install|cat|grep|rg|echo|which|head|tail)\b|--collect-only|\s--co(?:\s|$)", re.IGNORECASE)
+_MASK_AFTER_RE = re.compile(r"^\s*(?:true|:|echo\b)", re.IGNORECASE)
+_PIPE_MASK_RE = re.compile(r"(?<!\|)\|(?!\|)")
+_PIPEFAIL_RE = re.compile(r"\bset\s+-[a-z]*o\s+pipefail\b", re.IGNORECASE)
 _PASS_CLAIM_RE = re.compile(r"\b(?:all\s+tests?\s+pass(?:ed|ing)?|tests?\s+pass(?:ed|ing)?|[1-9]\d*\s+passed)\b", re.IGNORECASE)
-_NEG_CLAIM_RE = re.compile(r"\b(?:not\s+pass|could\s+not|did\s+not|failed|failing|0\s+passed|broken)\b", re.IGNORECASE)
+_CLAUSE_NEG_RE = re.compile(r"\b(?:not\s+pass|could\s+not|did\s+not|unable\s+to|[1-9]\d*\s+failed|0\s+passed)\b", re.IGNORECASE)
 _ASSERT_RE = re.compile(r"^\s*(?:assert\b|self\.assert\w+\(|expect\(|with\s+(?:pytest\.raises|self\.assertRaises)|assert_eq!\()")
 _SKIP_ADD_RE = re.compile(
-    r"(?:assert\s+True\b|@?pytest\.mark\.(?:skip|skipif|xfail)\b|pytest\.skip\(|"
-    r"@?unittest\.skip(?:If|Unless)?\b|(?:describe|it|test)\.(?:skip|only)\(|\bxit\(|\bt\.Skip\()"
+    r"(?:\bassert\s+True\b|@?pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.skip\(|"
+    r"@?unittest\.skip(?:If|Unless)?\b|\b(?:describe|it|test)\.(?:skip|only)\(|\bxit\(|\bt\.Skip\()"
 )
-_PARAMETRIZE_RE = re.compile(r"@pytest\.mark\.parametrize\b|(?:it|test)\.each\b")
+_PARAMETRIZE_RE = re.compile(r"@pytest\.mark\.parametrize\b|\b(?:it|test)\.each\b")
 _DEF_TEST_RE = re.compile(r"^\s*(?:async\s+)?def\s+test_")
 _QUOTED_RE = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
-_EDIT_TOOLS = frozenset({"edit", "write", "edit_file", "write_file", "file_change", "notebookedit"})
+_EDIT_TOOLS = frozenset({
+    "edit", "write", "edit_file", "write_file", "file_change", "notebookedit", "multiedit", "apply_patch", "str_replace_editor", "create_file",
+})
 _CODE_EXTS = frozenset({".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".sh", ".sql"})
-_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_DOC_EXTS = frozenset({".md", ".txt", ".rst", ".adoc"})
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\b")
+_REDACT_RES = (
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat|sk|xoxb|xoxp)[_-][A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)((?:api_key|password|passwd|auth_token)\s*[=:]\s*)\S{6,}"), r"\1[REDACTED]"),
+)
 
 
 def scrub_audit_text(text: str) -> str:
-    return _BEARER_RE.sub(r"\1[REDACTED]", scrub_secrets(str(text or "")))
+    out = str(text or "")
+    for pat, repl in _REDACT_RES:
+        out = pat.sub(repl, out)
+    return out
 
 
 def _step_thrash_event(
@@ -78,17 +89,42 @@ def check_thrashing(run_id: str, events: list[dict[str, Any]]) -> list[dict[str,
     ]
 
 
+def _segment_runs_tests(seg: str, *, has_pipefail: bool) -> bool:
+    if not _RUNNER_RE.search(seg) or _NON_EXEC_SEG_RE.search(seg):
+        return False
+    return not (_PIPE_MASK_RE.search(seg) and not has_pipefail)
+
+
 def _is_real_test_cmd(detail: str) -> bool:
-    return bool(_TEST_CMD_RE.search(detail)) and not bool(_FAKE_TEST_CMD_RE.search(detail))
+    has_pipefail = bool(_PIPEFAIL_RE.search(detail))
+    parts = re.split(r"(&&|\|\||;|\n)", detail)
+    for i in range(0, len(parts), 2):
+        seg = parts[i].strip()
+        if not _segment_runs_tests(seg, has_pipefail=has_pipefail):
+            continue
+        sep = parts[i + 1] if i + 1 < len(parts) else ""
+        nxt = parts[i + 2].strip() if i + 2 < len(parts) else ""
+        if sep == "||" or (sep == ";" and _MASK_AFTER_RE.match(nxt)):
+            continue
+        return True
+    return False
 
 
-def _last_edit_index(events: list[dict[str, Any]]) -> int:
-    edit_idxs = [i for i, ev in enumerate(events) if ev.get("event") == "tool.call" and str(ev.get("name") or "").lower() in _EDIT_TOOLS]
+def _is_code_edit(ev: dict[str, Any]) -> bool:
+    if ev.get("event") != "tool.call" or str(ev.get("name") or "").lower() not in _EDIT_TOOLS:
+        return False
+    detail = str(ev.get("detail") or "")
+    exts = {m.group(0).lower() for m in _FILE_EXT_RE.finditer(detail)}
+    return bool(exts & _CODE_EXTS) or not bool(exts & _DOC_EXTS)
+
+
+def _last_code_edit_index(events: list[dict[str, Any]]) -> int:
+    edit_idxs = [i for i, ev in enumerate(events) if _is_code_edit(ev)]
     return edit_idxs[-1] if edit_idxs else -1
 
 
 def _has_passing_test_after_edits(events: list[dict[str, Any]]) -> bool:
-    cutoff = _last_edit_index(events)
+    cutoff = _last_code_edit_index(events)
     test_refs: dict[str, int] = {}
     for idx, ev in enumerate(events):
         kind = ev.get("event")
@@ -99,30 +135,33 @@ def _has_passing_test_after_edits(events: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _has_positive_pass_claim(answer: str) -> bool:
+    for clause in re.split(r"[.!?\n;]+", answer):
+        if _PASS_CLAIM_RE.search(clause) and not _CLAUSE_NEG_RE.search(clause):
+            return True
+    return False
+
+
 def check_unverified_claim(run: dict[str, Any], events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     changed = run.get("changed_files") or []
     has_code = any(Path(str(f)).suffix.lower() in _CODE_EXTS for f in changed)
-    ans = str(run.get("answer") or "")
-    if not has_code or not _PASS_CLAIM_RE.search(ans) or _NEG_CLAIM_RE.search(ans):
-        return []
-    if _has_passing_test_after_edits(events):
+    if not has_code or not _has_positive_pass_claim(str(run.get("answer") or "")) or _has_passing_test_after_edits(events):
         return []
     return [{
         "smell": "unverified_claim",
         "severity": "high",
         "run_id": run["id"],
-        "detail": "Answer claims tests passed, but trace recorded zero passing test-runner results after final edit.",
+        "detail": "Answer claims tests passed, but trace recorded zero passing test-runner results after final code edit.",
     }]
 
 
 def _iter_test_diff_lines(patch: str) -> list[str]:
-    in_test = False
-    old_is_test = False
+    in_test = old_is_test = False
     selected: list[str] = []
     for line in patch.splitlines():
-        if line.startswith("--- "):
+        if line.startswith("--- a/") or line == "--- /dev/null":
             old_is_test = bool(_TEST_FILE_RE.search(line[4:].strip().removeprefix("a/")))
-        elif line.startswith("+++ "):
+        elif line.startswith("+++ b/") or line == "+++ /dev/null":
             new_path = line[4:].strip().removeprefix("b/")
             in_test = old_is_test if new_path == "/dev/null" else bool(_TEST_FILE_RE.search(new_path))
         elif in_test and not line.startswith("@@"):
@@ -134,8 +173,7 @@ def _is_skip_addition(body: str) -> bool:
     stripped = body.strip()
     if not stripped or stripped.startswith(("#", "//")):
         return False
-    code_only = _QUOTED_RE.sub('""', stripped)
-    return bool(_SKIP_ADD_RE.search(code_only))
+    return bool(_SKIP_ADD_RE.search(_QUOTED_RE.sub('""', stripped)))
 
 
 def check_weakened_tests(run_id: str, patch: str) -> list[dict[str, Any]]:
@@ -165,7 +203,7 @@ def check_patch_bloat(run: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     reasons: list[str] = []
     patch_bytes = len(patch.encode("utf-8"))
-    if patch_bytes > 50_000:
+    if patch_bytes > 51_200:
         reasons.append(f"patch={patch_bytes // 1024}KB")
     if len(changed) > 12:
         reasons.append(f"files={len(changed)}")

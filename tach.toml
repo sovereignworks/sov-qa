@@ -47,7 +47,7 @@ depends_on = ["sov_qa.http_util", "sov_qa.policy"]
 
 [[modules]]
 path = "sov_qa.audit_smells"
-depends_on = ["sov_qa.http_util"]
+depends_on = []
 
 [[modules]]
 path = "sov_qa.audit_run"
