@@ -49,11 +49,15 @@ class TestQualityGate(unittest.TestCase):
             )
             (root / "sov_qa" / "build").mkdir()
             (root / "sov_qa" / "build" / "sneaky.py").write_text("a = 1; b = 2\n", encoding="utf-8")
+            (root / "assets").mkdir()
+            (root / "assets" / "hidden.txt").write_text("x = 1\n", encoding="utf-8")
+            (root / "sov_qa" / "impl.py").symlink_to(root / "assets" / "hidden.txt")
             rep = check_quality_gate(root)
             self.assertFalse(rep["ok"])
             joined = "\n".join(rep["violations"])
             self.assertIn("multi_stmt_line_forbidden: sov_qa/test_gate.py", joined)
             self.assertIn("multi_stmt_line_forbidden: sov_qa/build/sneaky.py", joined)
+            self.assertIn("symlinked_source_forbidden: sov_qa/impl.py", joined)
             self.assertGreater(rep["src_statements"], 0)
             self.assertEqual(rep["test_lines"], 0)
 
@@ -203,6 +207,10 @@ class TestQualityGate(unittest.TestCase):
                 "    return total\n",
                 encoding="utf-8",
             )
+            rep_ast = check_quality_gate(root, changed_files=["app/nested.py"])
+            self.assertTrue(rep_ast["ok"], rep_ast["violations"])
+            self.assertIsNone(rep_ast["statement_cap"])
+
             bad_targets = check_quality_gate(root, changed_files=["--help.py", "../escape.py"])
             self.assertFalse(bad_targets["ok"])
             self.assertIn("unsafe_target_path: --help.py", "\n".join(bad_targets["violations"]))

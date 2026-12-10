@@ -137,23 +137,40 @@ def _should_skip_dir(name: str, at_root: bool) -> bool:
     return at_root and (name in ROOT_SKIP_DIRS or name.endswith(".egg-info"))
 
 
-def _iter_python_files(root: Path, exclude_paths: tuple[str, ...]) -> list[tuple[Path, str]]:
+def _filter_subdirs(cur: Path, root: Path, dirnames: list[str], symlinks: list[str]) -> list[str]:
+    at_root = cur == root
+    kept: list[str] = []
+    for d in sorted(dirnames):
+        if _should_skip_dir(d, at_root):
+            continue
+        dp = cur / d
+        if dp.is_symlink():
+            symlinks.append(f"symlinked_dir_forbidden: {dp.relative_to(root).as_posix()}")
+            continue
+        kept.append(d)
+    return kept
+
+
+def _iter_python_files(
+    root: Path, exclude_paths: tuple[str, ...]
+) -> tuple[list[tuple[Path, str]], list[str]]:
     found: list[tuple[Path, str]] = []
+    symlinks: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
         cur = Path(dirpath)
-        at_root = cur == root
-        dirnames[:] = [d for d in sorted(dirnames) if not _should_skip_dir(d, at_root)]
+        dirnames[:] = _filter_subdirs(cur, root, dirnames, symlinks)
         for name in sorted(filenames):
             if not name.endswith(".py"):
                 continue
             full = cur / name
             rel = full.relative_to(root).as_posix()
-            if full.is_symlink() or any(
-                rel == ex or rel.startswith(ex + "/") for ex in exclude_paths
-            ):
+            if any(rel == ex or rel.startswith(ex + "/") for ex in exclude_paths):
+                continue
+            if full.is_symlink():
+                symlinks.append(f"symlinked_source_forbidden: {rel}")
                 continue
             found.append((full, rel))
-    return found
+    return found, symlinks
 
 
 def _is_test_rel(rel: str) -> bool:
@@ -174,7 +191,10 @@ def _sanitize_targets(root: Path, changed_files: list[str] | None) -> tuple[list
             errors.append(f"unsafe_target_path: {raw}")
             continue
         cand = root / raw
-        if not cand.is_file() or cand.is_symlink():
+        if cand.is_symlink():
+            errors.append(f"symlinked_target_forbidden: {raw}")
+            continue
+        if not cand.is_file():
             continue
         if not cand.resolve().is_relative_to(root):
             errors.append(f"target_escapes_repo: {raw}")
@@ -286,10 +306,10 @@ def _check_test_file_shape(info: dict[str, Any], cfg: dict[str, Any], violations
 def _scan_repo_files(
     root: Path, cfg: dict[str, Any]
 ) -> tuple[int, int, int, int, list[tuple[str, str, int, int]], list[str]]:
-    violations: list[str] = []
+    found, violations = _iter_python_files(root, cfg["exclude_paths"])
     src_statements, src_lines, test_lines, max_file_stmts = 0, 0, 0, 0
     all_windows: list[tuple[str, str, int, int]] = []
-    for full, rel in _iter_python_files(root, cfg["exclude_paths"]):
+    for full, rel in found:
         info = analyze_python_file(
             full,
             rel,
