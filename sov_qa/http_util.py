@@ -169,6 +169,23 @@ class GitHubClient:
                 return files
         raise PermissionError("pr_files_truncated_over_3000")
 
+    def list_pr_file_patches(self, owner: str, repo: str, number: int) -> list[dict]:
+        items: list[dict] = []
+        for page in range(1, 31):
+            _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/files?per_page=100&page={page}")
+            batch = list(data or [])
+            for item in batch:
+                fname = str(item.get("filename") or "").strip()
+                if fname:
+                    items.append({
+                        "filename": fname,
+                        "status": str(item.get("status") or ""),
+                        "patch": str(item.get("patch") or ""),
+                    })
+            if len(batch) < 100:
+                return items
+        raise PermissionError("pr_files_truncated_over_3000")
+
     def create_pr(self, owner: str, repo: str, *, title: str, body: str, head: str, base: str = "main") -> dict:
         validate_branch(head)
         validate_branch(base)
