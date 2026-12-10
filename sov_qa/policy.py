@@ -10,6 +10,8 @@ import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .quality_gate import check_quality_gate
+
 # Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.
 INTERNAL_FORBIDDEN_REPOS = frozenset({
     "sov-qa",
@@ -34,6 +36,8 @@ PROTECTED_PREFIXES = (
 )
 PROTECTED_EXACT = frozenset({
     "sov-program.toml",
+    "sov_budget.toml",
+    "complexipy-snapshot.json",
     "AGENTS.md",
     "tach.toml",
     "CODEOWNERS",
@@ -240,8 +244,15 @@ def check_size_gate(
     hard_max_src: int | None = None,
     hard_max_test: int | None = None,
 ) -> dict:
-    """Enforce sov-program.toml file, src, and test LOC caps (bounded by hard ceilings)."""
+    """Enforce sov_budget.toml (SOTA AST statement/capability gate) or legacy sov-program.toml caps."""
     root = Path(repo_dir).resolve()
+    if (
+        (root / "sov_budget.toml").is_file()
+        and hard_max_file is None
+        and hard_max_src is None
+        and hard_max_test is None
+    ):
+        return check_quality_gate(root)
     cfg = load_program_config(root)
     limits = dict(cfg["limits"])
     if cfg["name"] == "sov-qa" or (root / "sov_qa").is_dir():

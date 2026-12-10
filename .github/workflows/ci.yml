@@ -18,14 +18,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install static analysis tools
-        run: python3 -m pip install ruff pyright tach vulture
-      - name: Static gates (ruff, pyright, tach, vulture)
+        run: python3 -m pip install ruff pyright tach vulture complexipy
+      - name: Static gates (ruff, pyright, tach, vulture, complexipy)
         run: |
           ruff check sov_qa tests
           pyright --pythonpath "$(which python3)" sov_qa
           tach check
           vulture sov_qa --min-confidence 80
-      - name: Hard LOC size gate (<=3000 src, <=2000 test, <=500/file)
+          complexipy sov_qa --max-complexity-allowed 15 --failed --plain
+      - name: Hard AST quality & capability-budget gate
         run: python3 -W error -m sov_qa.policy size-gate --repo .
       - name: AST test integrity gate
         run: python3 -W error -m sov_qa.test_gate tests/*.py

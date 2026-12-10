@@ -1,0 +1,116 @@
+[
+  {
+    "path": "sov_qa/author.py",
+    "file_name": "author.py",
+    "functions": [
+      {
+        "name": "author_story",
+        "complexity": 62
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/http_util.py",
+    "file_name": "http_util.py",
+    "functions": [
+      {
+        "name": "http_json",
+        "complexity": 16
+      },
+      {
+        "name": "GitHubClient::get_job_logs",
+        "complexity": 23
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/loop.py",
+    "file_name": "loop.py",
+    "functions": [
+      {
+        "name": "run_active_sprint",
+        "complexity": 146
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/oracle.py",
+    "file_name": "oracle.py",
+    "functions": [
+      {
+        "name": "run_oracle",
+        "complexity": 53
+      },
+      {
+        "name": "replay_qa_plan",
+        "complexity": 89
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/plan.py",
+    "file_name": "plan.py",
+    "functions": [
+      {
+        "name": "run_plan_stage",
+        "complexity": 37
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/policy.py",
+    "file_name": "policy.py",
+    "functions": [
+      {
+        "name": "check_size_gate",
+        "complexity": 29
+      },
+      {
+        "name": "apply_contract_amendments",
+        "complexity": 73
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/review.py",
+    "file_name": "review.py",
+    "functions": [
+      {
+        "name": "parse_verdict_json",
+        "complexity": 18
+      },
+      {
+        "name": "review_pr",
+        "complexity": 80
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/ship.py",
+    "file_name": "ship.py",
+    "functions": [
+      {
+        "name": "ship_pr",
+        "complexity": 41
+      }
+    ]
+  },
+  {
+    "path": "sov_qa/test_gate.py",
+    "file_name": "test_gate.py",
+    "functions": [
+      {
+        "name": "check_test_file",
+        "complexity": 16
+      },
+      {
+        "name": "_has_unjustified_skip",
+        "complexity": 21
+      },
+      {
+        "name": "_is_trivial_assert",
+        "complexity": 26
+      }
+    ]
+  }
+]
