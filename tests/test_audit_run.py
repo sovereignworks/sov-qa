@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from sov_qa.audit_run import audit_runs, format_markdown, load_runs_from_db
+from sov_qa.audit_smells import scrub_audit_text
 
 
 def _write_trace(path: Path, events: list[dict]) -> str:
@@ -177,7 +178,10 @@ class TestAuditRun(unittest.TestCase):
                 (".venv/bin/pytest -q", "10 passed, 0 failed."),
                 ("poetry run pytest", "Repaired broken import. All tests passed."),
                 ("cd repo\npytest -q", "All tests passed."),
-                ("set -e\npytest -q\necho done", "All tests passed."),
+                ("set -euo pipefail\npytest -q\necho done", "All tests passed."),
+                ("pytest -q 2>&1", "All tests passed."),
+                ("pytest &> test.log", "All tests passed."),
+                ("pytest tests \\\n  -q", "All tests passed."),
                 ('pytest -k "a|b"', "All tests passed."),
             )):
                 with self.subTest(valid_cmd=cmd):
@@ -202,6 +206,12 @@ class TestAuditRun(unittest.TestCase):
                 "pytest -q\ngit status",
                 "pytest &",
                 "pytest -q | tail -5",
+                "set -e\npytest -q && echo PASS\necho done",
+                "set -e\nset +e\npytest -q\necho done",
+                "set -E\npytest -q\necho done",
+                "echo 'set -e'; pytest; true",
+                "pip install \\\n  requests \\\n  pytest",
+                "# note; pytest",
                 'git commit -m "fix: make pytest pass"',
                 "chmod +x verify.sh",
                 "git diff tox.ini",
@@ -219,6 +229,29 @@ class TestAuditRun(unittest.TestCase):
                         "error": "", "changed_files": ["src/app.py"], "patch": "", "trace_path": tp,
                     }])
                     self.assertIn("unverified_claim", {f["smell"] for f in rep["findings"]}, f"Missed evasion: {bad_cmd}")
+
+    def test_redaction_covers_quoted_json_and_cloud_secrets_without_mangling_prose(self) -> None:
+        samples = (
+            'export API_KEY="abcd1234efgh5678"',
+            "password='hunter2hunter2'",
+            '{"password": "json_secret_9999", "ok": true}',
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI123456",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "postgres://admin:supersecretpw@db.internal:5432/app",
+        )
+        for sample in samples:
+            with self.subTest(sample=sample[:30]):
+                redacted = scrub_audit_text(sample)
+                self.assertIn("[REDACTED]", redacted)
+                for leak in ("abcd1234", "hunter2", "json_secret", "wJalrXUtn", "AKIAIOSFODNN7EXAMPLE", "dozjgNry", "dXNlcjpw", "supersecretpw"):
+                    self.assertNotIn(leak, redacted)
+        # JSON must remain valid JSON after redaction!
+        parsed = json.loads(scrub_audit_text('{"password": "json_secret_9999", "ok": true}'))
+        self.assertEqual(parsed["password"], "[REDACTED]")
+        # Prose must NOT be mangled!
+        self.assertEqual(scrub_audit_text("Basic authentication works fine."), "Basic authentication works fine.")
 
 
 if __name__ == "__main__":
