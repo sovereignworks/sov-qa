@@ -169,19 +169,26 @@ class GitHubClient:
                 return files
         raise PermissionError("pr_files_truncated_over_3000")
 
+    @staticmethod
+    def _parse_patch_item(item: dict) -> dict | None:
+        fname = str(item.get("filename") or "").strip()
+        if not fname:
+            return None
+        return {
+            "filename": fname,
+            "previous_filename": str(item.get("previous_filename") or "").strip(),
+            "status": str(item.get("status") or ""),
+            "patch": str(item.get("patch") or ""),
+        }
+
     def list_pr_file_patches(self, owner: str, repo: str, number: int) -> list[dict]:
         items: list[dict] = []
         for page in range(1, 31):
             _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/files?per_page=100&page={page}")
+            if data is not None and not isinstance(data, list):
+                raise HttpClientError(502, "unexpected_pr_files_payload")
             batch = list(data or [])
-            for item in batch:
-                fname = str(item.get("filename") or "").strip()
-                if fname:
-                    items.append({
-                        "filename": fname,
-                        "status": str(item.get("status") or ""),
-                        "patch": str(item.get("patch") or ""),
-                    })
+            items.extend(parsed for item in batch if (parsed := self._parse_patch_item(item)) is not None)
             if len(batch) < 100:
                 return items
         raise PermissionError("pr_files_truncated_over_3000")

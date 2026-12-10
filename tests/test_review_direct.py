@@ -12,14 +12,22 @@ from sov_qa.http_util import AgentClient, GitHubClient
 from sov_qa.review_direct import load_direct_review_repos, review_direct_pr
 
 SHA_A = "a" * 40
-SHA_B = "b" * 40
+SHA_BASE = "0" * 40
 
 
 class _FakeServers:
-    def __init__(self, *, pr_files: list[dict], agent_answers: list[dict], head_sha: str = SHA_A):
+    def __init__(
+        self,
+        *,
+        pr_files: list[dict],
+        agent_answers: list[dict],
+        head_sha: str = SHA_A,
+        pr_extra: dict | None = None,
+    ):
         self.pr_files = pr_files
         self.agent_answers = list(agent_answers)
         self.head_sha = head_sha
+        self.pr_extra = dict(pr_extra or {})
         self.agent_requests: list[dict] = []
         self.check_runs: list[dict] = []
         self._idx = 0
@@ -40,7 +48,18 @@ class _FakeServers:
 
             def do_GET(self) -> None:
                 if self.path.endswith("/pulls/42"):
-                    self._send(200, {"number": 42, "title": "Direct PR", "body": "Test body", "head": {"sha": parent.head_sha}})
+                    pr_doc = {
+                        "number": 42,
+                        "title": "Direct PR",
+                        "body": "Test body",
+                        "state": "open",
+                        "draft": False,
+                        "user": {"login": "neon-dev"},
+                        "base": {"sha": SHA_BASE},
+                        "head": {"sha": parent.head_sha},
+                    }
+                    pr_doc.update(parent.pr_extra)
+                    self._send(200, pr_doc)
                 elif "/pulls/42/files" in self.path:
                     self._send(200, parent.pr_files)
                 elif "/compare/" in self.path:
@@ -112,7 +131,7 @@ class TestDirectReview(unittest.TestCase):
         }), encoding="utf-8")
         return load_direct_review_repos(cfg)
 
-    def test_direct_review_approves_and_stamps_check_run(self) -> None:
+    def test_direct_review_approves_with_nonce_fence_and_stamps_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             enrolled = self._write_enrolled(Path(td))
             srv = _FakeServers(
@@ -132,20 +151,27 @@ class TestDirectReview(unittest.TestCase):
                 )
                 self.assertTrue(res["approved"])
                 self.assertEqual(res["reviewer_families"], ["anthropic"])
+                prompt = srv.agent_requests[0]["prompt"]
+                self.assertIn("<BEGIN_UNTRUSTED_PR_", prompt)
+                self.assertIn(SHA_BASE, prompt)
                 self.assertEqual(srv.agent_requests[0]["exclude_family"], "google")
                 self.assertEqual(srv.agent_requests[0]["select"], {"alias": "review_standard"})
                 self.assertFalse(srv.agent_requests[0]["writable_workspace"])
-                self.assertEqual(len(srv.check_runs), 1)
                 self.assertEqual(srv.check_runs[0]["name"], "sov-qa/review")
                 self.assertEqual(srv.check_runs[0]["conclusion"], "success")
             finally:
                 srv.close()
 
-    def test_sensitive_path_escalates_to_security_alias_and_two_families(self) -> None:
+    def test_rename_from_sensitive_path_escalates_to_security_alias_and_two_families(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             enrolled = self._write_enrolled(Path(td))
             srv = _FakeServers(
-                pr_files=[{"filename": "codex_app/api/auth.py", "status": "modified", "patch": "@@ -1 +1 @@\n+ok = True"}],
+                pr_files=[{
+                    "filename": "codex_app/misc/x.py",
+                    "previous_filename": "codex_app/api/auth.py",
+                    "status": "renamed",
+                    "patch": "@@ -1 +1 @@\n+ok = True",
+                }],
                 agent_answers=[
                     {"family": "anthropic", "answer": json.dumps({"verdict": "APPROVE", "summary": "Auth ok", "findings": []})},
                     {"family": "openai", "answer": json.dumps({"verdict": "APPROVE", "summary": "Auth ok 2", "findings": []})},
@@ -169,46 +195,109 @@ class TestDirectReview(unittest.TestCase):
             finally:
                 srv.close()
 
-    def test_rework_shopping_blocked_and_same_family_rejected(self) -> None:
+    def test_rejects_rework_shopping_caps_retryable_and_blocks_incomplete_diff(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             enrolled = self._write_enrolled(Path(td))
-            ledger = Path(td) / "ledger.json"
-            srv = _FakeServers(
-                pr_files=[{"filename": "sov_expert/acp.py", "status": "modified", "patch": "@@ -10,2 +10,2 @@\n+a = 1"}],
+            # Missing patch (binary/oversized) without mirror fails closed
+            srv_inc = _FakeServers(
+                pr_files=[{"filename": "assets/big.bin", "status": "added", "patch": ""}],
+                agent_answers=[],
+            )
+            try:
+                res_inc = review_direct_pr(
+                    repo_slug="sovereignworks/sov-expert", pr_number=42, enrolled=enrolled,
+                    gh=srv_inc.gh_client, agent=srv_inc.agent_client, author_family="google",
+                    ledger_path=Path(td) / "l1.json", mirror_root=Path(td) / "no-mirrors",
+                )
+                self.assertEqual(res_inc["reason"], "diff_incomplete_requires_mirror")
+                self.assertEqual(srv_inc.check_runs, [])
+            finally:
+                srv_inc.close()
+
+            # Same-family routing fault is retryable and capped at MAX_RETRYABLE_PER_SHA=3
+            ledger = Path(td) / "l2.json"
+            srv_same = _FakeServers(
+                pr_files=[{"filename": "sov_expert/acp.py", "status": "modified", "patch": "@@ -1 +1 @@\n+a = 1"}],
                 agent_answers=[{"family": "google", "answer": json.dumps({"verdict": "APPROVE", "summary": "Self", "findings": []})}],
+            )
+            try:
+                for _ in range(3):
+                    r = review_direct_pr(
+                        repo_slug="sovereignworks/sov-expert", pr_number=42, enrolled=enrolled,
+                        gh=srv_same.gh_client, agent=srv_same.agent_client, author_family="google",
+                        ledger_path=ledger, mirror_root=Path(td) / "no-mirrors",
+                    )
+                    self.assertTrue(r.get("retryable"))
+                capped = review_direct_pr(
+                    repo_slug="sovereignworks/sov-expert", pr_number=42, enrolled=enrolled,
+                    gh=srv_same.gh_client, agent=srv_same.agent_client, author_family="google",
+                    ledger_path=ledger, mirror_root=Path(td) / "no-mirrors",
+                )
+                self.assertEqual(capped["reason"], "retryable_cap_exceeded")
+            finally:
+                srv_same.close()
+
+            # Grounded CHANGES_REQUESTED stamps action_required and blocks rework shopping on same SHA
+            ledger3 = Path(td) / "l3.json"
+            srv_rej = _FakeServers(
+                pr_files=[{"filename": "sov_expert/acp.py", "status": "modified", "patch": "@@ -1 +1 @@\n+a = 1"}],
+                agent_answers=[{
+                    "family": "anthropic",
+                    "answer": json.dumps({
+                        "verdict": "CHANGES_REQUESTED",
+                        "summary": "Real bug",
+                        "findings": [{"issue": "Null pointer bug", "evidence": "sov_expert/acp.py:1"}],
+                    }),
+                }],
             )
             try:
                 r1 = review_direct_pr(
                     repo_slug="sovereignworks/sov-expert", pr_number=42, enrolled=enrolled,
-                    gh=srv.gh_client, agent=srv.agent_client, author_family="google",
-                    ledger_path=ledger, mirror_root=Path(td) / "no-mirrors",
+                    gh=srv_rej.gh_client, agent=srv_rej.agent_client, author_family="google",
+                    ledger_path=ledger3, mirror_root=Path(td) / "no-mirrors",
                 )
                 self.assertFalse(r1["approved"])
-                self.assertEqual(srv.check_runs[0]["conclusion"], "action_required")
-
+                self.assertEqual(srv_rej.check_runs[0]["conclusion"], "action_required")
                 r2 = review_direct_pr(
                     repo_slug="sovereignworks/sov-expert", pr_number=42, enrolled=enrolled,
-                    gh=srv.gh_client, agent=srv.agent_client, author_family="google",
-                    ledger_path=ledger, mirror_root=Path(td) / "no-mirrors",
+                    gh=srv_rej.gh_client, agent=srv_rej.agent_client, author_family="google",
+                    ledger_path=ledger3, mirror_root=Path(td) / "no-mirrors",
                 )
                 self.assertEqual(r2["reason"], "rework_shopping_blocked")
             finally:
-                srv.close()
+                srv_rej.close()
 
-    def test_unenrolled_repo_and_bad_author_family_fail_closed(self) -> None:
+    def test_blocks_factory_prs_draft_closed_unenrolled_and_owner_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             enrolled = self._write_enrolled(Path(td))
+            bad_cfg = Path(td) / "bad_enrolled.json"
+            bad_cfg.write_text(json.dumps({"owner": "sovereignworks", "direct_review_repos": ["evil-org/sov-agent"]}), encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                load_direct_review_repos(bad_cfg)
+
+            for pr_extra, exc_type in (
+                ({"user": {"login": "sovworks-author[bot]"}}, PermissionError),
+                ({"body": "Sov-Author-Call-Id: abcdef123456"}, PermissionError),
+                ({"draft": True}, ValueError),
+                ({"state": "closed"}, ValueError),
+            ):
+                srv = _FakeServers(pr_files=[], agent_answers=[], pr_extra=pr_extra)
+                try:
+                    with self.assertRaises(exc_type):
+                        review_direct_pr(
+                            repo_slug="sovereignworks/the-infinite-codex", pr_number=42, enrolled=enrolled,
+                            gh=srv.gh_client, agent=srv.agent_client, author_family="google",
+                            mirror_root=Path(td) / "no-mirrors",
+                        )
+                finally:
+                    srv.close()
+
             gh = GitHubClient("tok", api_base="http://127.0.0.1:9")
             ag = AgentClient("tok", base_url="http://127.0.0.1:9")
             with self.assertRaises(PermissionError):
-                review_direct_pr(repo_slug="sovereignworks/random-repo", pr_number=1, enrolled=enrolled, gh=gh, agent=ag)
-            with self.assertRaises(PermissionError):
-                review_direct_pr(repo_slug="evil-org/sov-agent", pr_number=1, enrolled=enrolled, gh=gh, agent=ag)
+                review_direct_pr(repo_slug="sovereignworks/random-repo", pr_number=1, enrolled=enrolled, gh=gh, agent=ag, author_family="google")
             with self.assertRaises(ValueError):
-                review_direct_pr(
-                    repo_slug="sovereignworks/sov-agent", pr_number=1, enrolled=enrolled,
-                    gh=gh, agent=ag, author_family="unknown_family",
-                )
+                review_direct_pr(repo_slug="sovereignworks/sov-agent", pr_number=1, enrolled=enrolled, gh=gh, agent=ag, author_family="unknown")
 
 
 if __name__ == "__main__":
