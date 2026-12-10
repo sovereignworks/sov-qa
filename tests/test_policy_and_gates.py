@@ -18,6 +18,7 @@ from sov_qa.policy import (
     load_deploy_config,
     load_enrolled_repos,
     load_program_config,
+    load_required_skill,
     required_reviewer_families,
     validate_push_target,
 )
@@ -252,6 +253,19 @@ class TestPolicyAndGates(unittest.TestCase):
                 assert_external_product_repo(internal, {"owner": "sovereignworks", "external_product_repos": (internal,)})
             with self.assertRaises(PermissionError):
                 validate_push_target(f"https://github.com/sovereignworks/{internal}.git", "sovereignworks", "sov-canary")
+
+    def test_load_required_skill_fails_closed_on_missing_or_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with self.assertRaises(FileNotFoundError):
+                load_required_skill(root / "missing.md")
+            empty = root / "empty.md"
+            empty.write_text("   \n\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_required_skill(empty)
+            good = root / "author.md"
+            good.write_text("# Author Rules\nBe exact.\n", encoding="utf-8")
+            self.assertEqual(load_required_skill(good), "# Author Rules\nBe exact.")
 
 
 if __name__ == "__main__":

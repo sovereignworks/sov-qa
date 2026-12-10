@@ -11,6 +11,7 @@ from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
     load_enrolled_repos,
+    load_required_skill,
     load_validated_contract,
     sanitize_prompt_str,
 )
@@ -47,8 +48,7 @@ def run_plan_stage(
 
     lint_failures = _collect_lint_failures(agile, program_code) if stage == "audit" else []
 
-    skill_path = SKILLS_DIR / STAGE_SKILLS[stage]
-    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    skill_text = load_required_skill(SKILLS_DIR / STAGE_SKILLS[stage])
     parts = [
         skill_text.strip(),
         f"\nProgram: {program_code}",

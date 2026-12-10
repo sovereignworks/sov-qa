@@ -20,6 +20,7 @@ from .policy import (
     assert_external_product_repo,
     check_changed_paths,
     load_enrolled_repos,
+    load_required_skill,
     required_reviewer_families,
 )
 
@@ -292,8 +293,7 @@ def review_pr(
         raise PermissionError("missing_author_family_in_attestation")
 
     needed = required_reviewer_families(safe_files)
-    skill_path = SKILLS_DIR / "review.md"
-    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    skill_text = load_required_skill(SKILLS_DIR / "review.md")
     prior_sha = str(prev.get("rejected_sha") or "") or None
     prior_findings = [str(f) for f in (prev.get("findings") or [])]
     changed_lines: dict[str, set[int]] | None = None

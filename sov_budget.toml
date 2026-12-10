@@ -34,7 +34,7 @@ capabilities = [
 # (new files/functions MUST satisfy max_file_statements=260 / max_func_statements=65).
 [file_statement_overrides]
 "sov_qa/oracle.py" = 355
-"sov_qa/policy.py" = 275
+"sov_qa/policy.py" = 282
 "sov_qa/review.py" = 268
 
 [func_statement_overrides]

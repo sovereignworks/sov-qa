@@ -309,6 +309,16 @@ def sanitize_prompt_str(val: object, max_len: int) -> str:
     return text[:max_len]
 
 
+def load_required_skill(skill_path: Path) -> str:
+    """Fail-closed loader for required role skill markdown files (never silently degrades to '')."""
+    if not skill_path.is_file():
+        raise FileNotFoundError(f"missing_required_skill:{skill_path}")
+    text = skill_path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"empty_required_skill:{skill_path}")
+    return text
+
+
 def load_validated_contract(contract_path: Path) -> dict:
     """Fail-closed loader for Living Oracle contracts shared by oracle, plan, and loop."""
     if not contract_path.is_file():
