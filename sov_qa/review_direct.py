@@ -36,7 +36,8 @@ DEFAULT_MIRROR_ROOT = Path("/var/lib/sovworks/mirrors")
 MAX_DIFF_CHARS = 100_000
 MAX_RETRYABLE_PER_SHA = 3
 MAX_CHECK_SUMMARY_CHARS = 60_000
-_FACTORY_LOGIN_TOKENS = ("sovworks-author", "sovworks-builder", "sovworks-bot")
+_FACTORY_LOGIN_TOKENS = ("sovworks-author", "sovworks-bot")
+_FACTORY_BRANCH_PREFIXES = ("story/", "sovworks/")
 
 
 def _collect_allowlist_entries(raw: dict, owner: str) -> tuple[str, ...]:
@@ -87,6 +88,9 @@ def _assert_direct_pr_eligible(pr: dict) -> None:
         raise ValueError("pr_is_draft")
     login = str((pr.get("user") or {}).get("login") or "").strip().lower()
     if any(tok in login for tok in _FACTORY_LOGIN_TOKENS):
+        raise PermissionError("factory_pr_must_use_review_pr")
+    head_ref = str((pr.get("head") or {}).get("ref") or "").strip().lower()
+    if "sovworks-builder" in login and head_ref.startswith(_FACTORY_BRANCH_PREFIXES):
         raise PermissionError("factory_pr_must_use_review_pr")
     if _CALL_TRAILER_RE.search(str(pr.get("body") or "")):
         raise PermissionError("factory_pr_must_use_review_pr")
