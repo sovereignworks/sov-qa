@@ -14,7 +14,8 @@ _NON_EXEC_FLAGS = frozenset({
     "--collect-only", "--co", "--version", "-V", "--help", "-h", "--fixtures", "--markers", "--no-run", "--listTests", "--notest",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_QUOTED_RE = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
+_QUOTED_RE = re.compile(r"""(?:"(?:\\.|[^"\\])*"|'[^']*')""")
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 
 
 def _skip_opt_flags(tokens: list[str], idx: int) -> int:
@@ -66,7 +67,7 @@ def _segment_runs_tests(seg: str, *, has_pipefail: bool) -> bool:
         return True
     arg1 = rem[1].lower() if len(rem) > 1 else ""
     arg2 = rem[2].lower() if len(rem) > 2 else ""
-    return (cmd, arg1) in _TWO_TOK_RUNNERS or (cmd in ("npm", "pnpm", "yarn", "bun") and arg1 == "run" and arg2.startswith("test"))
+    return (cmd, arg1) in _TWO_TOK_RUNNERS or (cmd in ("npm", "pnpm", "yarn", "bun") and arg1 == "run" and (arg2 == "test" or arg2.startswith("test:")))
 
 
 def _apply_set_tok(tok: str, nxt: str, errexit: bool, pipefail: bool) -> tuple[bool, bool]:
@@ -89,6 +90,8 @@ def _update_shell_opts(seg: str, errexit: bool, pipefail: bool) -> tuple[bool, b
     if not toks or toks[0] != "set":
         return errexit, pipefail
     for idx, tok in enumerate(toks[1:], start=1):
+        if tok == "--":
+            break
         nxt = toks[idx + 1] if idx + 1 < len(toks) else ""
         errexit, pipefail = _apply_set_tok(tok, nxt, errexit, pipefail)
     return errexit, pipefail
@@ -97,7 +100,7 @@ def _update_shell_opts(seg: str, errexit: bool, pipefail: bool) -> tuple[bool, b
 def _is_bg_amp(detail: str, i: int) -> bool:
     prev = detail[i - 1] if i > 0 else ""
     nxt = detail[i + 1] if i + 1 < len(detail) else ""
-    return prev not in (">", "<", "&") and nxt not in (">", "&")
+    return prev not in (">", "<", "&", "|") and nxt not in (">", "&")
 
 
 def _scan_quoted(detail: str, i: int, quote: str, buf: list[str]) -> tuple[int, str]:
@@ -153,14 +156,28 @@ def _split_shell_segments(detail: str) -> list[tuple[str, str]]:
     return [(s, sep) for s, sep in out if s]
 
 
+def _strip_heredocs(detail: str) -> str:
+    kept: list[str] = []
+    end_marker: str | None = None
+    for line in detail.splitlines():
+        if end_marker is not None:
+            if line.strip() == end_marker:
+                end_marker = None
+            continue
+        kept.append(line)
+        m = _HEREDOC_RE.search(line)
+        if m and not line.lstrip().startswith("#"):
+            end_marker = m.group(2)
+    return "\n".join(kept)
+
+
 def is_real_test_cmd(detail: str) -> bool:
-    segs = _split_shell_segments(detail)
+    segs = _split_shell_segments(_strip_heredocs(detail))
     errexit = pipefail = False
     for idx, (seg, sep) in enumerate(segs):
         errexit, pipefail = _update_shell_opts(seg, errexit, pipefail)
-        if not _segment_runs_tests(seg, has_pipefail=pipefail):
-            continue
-        if sep in ("||", "&"):
+        prev_sep = segs[idx - 1][1] if idx > 0 else ""
+        if prev_sep == "||" or sep in ("||", "&") or not _segment_runs_tests(seg, has_pipefail=pipefail):
             continue
         tail_seps = [s_sep for _, s_sep in segs[idx:-1]]
         if not tail_seps or all(s_sep == "&&" for s_sep in tail_seps):

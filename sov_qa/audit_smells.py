@@ -31,7 +31,7 @@ _CODE_EXTS = frozenset({".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".sh"
 _DOC_EXTS = frozenset({".md", ".txt", ".rst", ".adoc"})
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\b")
 _REDACT_RES = (
-    (re.compile(r"(?i)(Bearer\s+|Authorization:\s*Basic\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"""(?i)(Bearer\s+|Authorization["']?\s*[:=]\s*["']?Basic\s+)[A-Za-z0-9._~+/=-]{8,}"""), r"\1[REDACTED]"),
     (re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat|glpat|sk|xoxb|xoxp|xoxa|xoxs)[_-][A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"), "[REDACTED]"),
     (re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(@)", re.IGNORECASE), r"\1[REDACTED]\2"),

@@ -212,6 +212,9 @@ class TestAuditRun(unittest.TestCase):
                 "echo 'set -e'; pytest; true",
                 "pip install \\\n  requests \\\n  pytest",
                 "# note; pytest",
+                "cat > run.sh <<'EOF'\n#!/bin/bash\nset -euo pipefail\npytest -q\nEOF\nchmod +x run.sh",
+                "true || pytest -q",
+                "set -- -e\npytest -q\necho done",
                 'git commit -m "fix: make pytest pass"',
                 "chmod +x verify.sh",
                 "git diff tox.ini",
@@ -239,6 +242,8 @@ class TestAuditRun(unittest.TestCase):
             "AKIAIOSFODNN7EXAMPLE",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
             "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            '{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}',
+            "headers={'Authorization': 'Basic dXNlcjpwYXNzd29yZA=='}",
             "postgres://admin:supersecretpw@db.internal:5432/app",
         )
         for sample in samples:
