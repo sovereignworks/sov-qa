@@ -330,6 +330,24 @@ def _apply_living_oracle_updates(
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
+def _oracle_payload(
+    prompt: str, short: str, full_repo: str, timeout_s: float, author_family: str | None, story_id: str | None
+) -> dict:
+    return {
+        "prompt": prompt,
+        "input_tiers": ["external_ok"],
+        "writable_workspace": False,
+        "workspace_repo": short,
+        "workspace_ref": "main",
+        "target_repo": full_repo,
+        "select": {"review_tier": "top"},
+        "timeout_s": timeout_s,
+        "wait_s": 60,
+        **({"exclude_family": author_family} if author_family else {}),
+        **({"story_id": str(story_id)} if story_id else {}),
+    }
+
+
 def run_oracle(
     *, repo_slug: str, uat_url: str, enrolled: dict, agent: AgentClient,
     agile: AgileClient | None = None, story_id: str | None = None, delivery_id: str | None = None,
@@ -392,19 +410,7 @@ def run_oracle(
         *contract_lines,
         "\nProbe the LIVE UAT URL thoroughly, generate a deterministic `qa_plan`, and return ONLY strict JSON.",
     ])
-    payload: dict = {
-        "prompt": prompt,
-        "input_tiers": ["external_ok"],
-        "writable_workspace": False,
-        "workspace_repo": short,
-        "workspace_ref": "main",
-        "target_repo": full_repo,
-        "select": {"review_tier": "top"},
-        "timeout_s": timeout_s,
-        "wait_s": 60,
-    }
-    if author_family:
-        payload["exclude_family"] = author_family
+    payload = _oracle_payload(prompt, short, full_repo, timeout_s, author_family, story_id)
     run = agent.call_and_wait(payload, max_wait_s=timeout_s + 30.0)
     if run.get("state") != "done":
         return {"ok": False, "passed": False, "reason": f"oracle_call_failed:{run.get('error') or run.get('state')}"}

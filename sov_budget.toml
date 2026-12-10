@@ -28,6 +28,7 @@ capabilities = [
   { id = "living-oracle", note = "Live authenticated HTTP/Playwright Oracle + frozen replay" },
   { id = "plan-stage", note = "Pipeline planning and Stage 8 sprint-review runner" },
   { id = "sprint-loop", note = "Bounded active sprint orchestrator" },
+  { id = "run-auditor", note = "Deterministic execution-trace & diff forensic smell auditor with optional judge" },
 ]
 
 # Explicit downward-ratchetable brownfield watermarks for pre-existing legacy modules/functions

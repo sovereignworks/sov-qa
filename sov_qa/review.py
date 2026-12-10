@@ -223,6 +223,12 @@ def _review_prompt(
     return "\n".join(parts)
 
 
+def _with_story_id(payload: dict, att: dict) -> dict:
+    if att.get("story_id"):
+        payload["story_id"] = str(att["story_id"])
+    return payload
+
+
 def review_pr(
     *,
     repo_slug: str,
@@ -326,7 +332,7 @@ def review_pr(
     used_families: set[str] = {author_family}
     infra_error = False
     for seat_idx in range(needed):
-        payload: dict = {
+        payload = _with_story_id({
             "prompt": prompt,
             "input_tiers": ["external_ok"],
             "writable_workspace": False,
@@ -336,7 +342,7 @@ def review_pr(
             "target_repo": full_repo,
             "timeout_s": 300,
             "wait_s": 60,
-        }
+        }, att)
         if seat_idx > 0:
             next_fam = next((f for f in candidate_families if f not in used_families), None)
             if not next_fam:
