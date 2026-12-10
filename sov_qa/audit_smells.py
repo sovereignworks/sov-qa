@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -12,17 +13,14 @@ _LOCKFILES = frozenset({
 _TEST_FILE_RE = re.compile(
     r"(?:^|/)(?:tests?/|__tests__/|[^/]*_test\.(?:py|go)$|test_[^/]+\.py$|[^/]+\.(?:test|spec)\.[jt]sx?$)"
 )
-_RUNNER_RE = re.compile(
-    r"(?:^|[\s/])(?:pytest|unittest|vitest|jest|npm\s+(?:run\s+)?test|pnpm\s+test|yarn\s+test|"
-    r"bun\s+test|make\s+test|cargo\s+test|go\s+test|tox|nox|verify\.sh)\b",
-    re.IGNORECASE,
-)
-_NON_EXEC_SEG_RE = re.compile(r"^\s*(?:pip3?\s+install|uv\s+pip\s+install|cat|grep|rg|echo|which|head|tail)\b|--collect-only|\s--co(?:\s|$)", re.IGNORECASE)
-_MASK_AFTER_RE = re.compile(r"^\s*(?:true|:|echo\b)", re.IGNORECASE)
-_PIPE_MASK_RE = re.compile(r"(?<!\|)\|(?!\|)")
+_SINGLE_RUNNERS = frozenset({"pytest", "unittest", "vitest", "jest", "tox", "nox", "verify.sh"})
+_TWO_TOK_RUNNERS = frozenset({("npm", "test"), ("pnpm", "test"), ("yarn", "test"), ("bun", "test"), ("make", "test"), ("cargo", "test"), ("go", "test")})
+_NON_EXEC_FLAGS = frozenset({"--collect-only", "--co", "--version", "-V", "--help", "-h", "--fixtures", "--markers"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _PIPEFAIL_RE = re.compile(r"\bset\s+-[a-z]*o\s+pipefail\b", re.IGNORECASE)
+_ERREXIT_RE = re.compile(r"\bset\s+(?:-[a-z]*e\b|-[a-z]*o\s+errexit\b)", re.IGNORECASE)
 _PASS_CLAIM_RE = re.compile(r"\b(?:all\s+tests?\s+pass(?:ed|ing)?|tests?\s+pass(?:ed|ing)?|[1-9]\d*\s+passed)\b", re.IGNORECASE)
-_CLAUSE_NEG_RE = re.compile(r"\b(?:not\s+pass|could\s+not|did\s+not|unable\s+to|[1-9]\d*\s+failed|0\s+passed)\b", re.IGNORECASE)
+_CLAUSE_NEG_RE = re.compile(r"\b(?:not\s+pass|could\s+not|did\s+not|unable\s+to|[1-9]\d*\s+(?:tests?\s+)?failed|0\s+passed)\b", re.IGNORECASE)
 _ASSERT_RE = re.compile(r"^\s*(?:assert\b|self\.assert\w+\(|expect\(|with\s+(?:pytest\.raises|self\.assertRaises)|assert_eq!\()")
 _SKIP_ADD_RE = re.compile(
     r"(?:\bassert\s+True\b|@?pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.skip\(|"
@@ -38,9 +36,11 @@ _CODE_EXTS = frozenset({".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".sh"
 _DOC_EXTS = frozenset({".md", ".txt", ".rst", ".adoc"})
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}\b")
 _REDACT_RES = (
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"\b(?:ghp|gho|ghs|ghu|github_pat|sk|xoxb|xoxp)[_-][A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
-    (re.compile(r"(?i)((?:api_key|password|passwd|auth_token)\s*[=:]\s*)\S{6,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat|glpat|sk|xoxb|xoxp|xoxa|xoxs)[_-][A-Za-z0-9_-]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"), "[REDACTED]"),
+    (re.compile(r"(https?://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
+    (re.compile(r"""(?i)((?:api_key|access_key|password|passwd|auth_token|token|client_secret)\s*[=:]\s*)[^\s"',\\]{6,}"""), r"\1[REDACTED]"),
 )
 
 
@@ -89,24 +89,101 @@ def check_thrashing(run_id: str, events: list[dict[str, Any]]) -> list[dict[str,
     ]
 
 
+def _skip_opt_flags(tokens: list[str], idx: int) -> int:
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        has_arg = idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-") and "=" not in tokens[idx]
+        idx += 2 if has_arg else 1
+    return idx
+
+
+def _wrapper_advance(tokens: list[str], i: int) -> int:
+    tok = tokens[i]
+    base = Path(tok).name.lower()
+    nxt = tokens[i + 1].lower() if i + 1 < len(tokens) else ""
+    if _ENV_ASSIGN_RE.fullmatch(tok) or base in ("env", "time", "bash", "sh", "npx"):
+        return i + 1
+    if base in ("poetry", "uv", "pipenv", "hatch") and nxt == "run":
+        return _skip_opt_flags(tokens, i + 2)
+    if (base in ("python", "python3") and nxt == "-m") or (base == "timeout" and i + 1 < len(tokens)):
+        return i + 2
+    return i
+
+
+def _strip_wrappers(tokens: list[str]) -> list[str]:
+    i = 0
+    while i < len(tokens):
+        nxt_i = _wrapper_advance(tokens, i)
+        if nxt_i == i:
+            break
+        i = nxt_i
+    return tokens[i:]
+
+
 def _segment_runs_tests(seg: str, *, has_pipefail: bool) -> bool:
-    if not _RUNNER_RE.search(seg) or _NON_EXEC_SEG_RE.search(seg):
+    stripped = seg.strip()
+    if not stripped or stripped.startswith("#"):
         return False
-    return not (_PIPE_MASK_RE.search(seg) and not has_pipefail)
+    unquoted = _QUOTED_RE.sub('""', stripped)
+    if re.search(r"(?<!&)&(?!&)", unquoted) or (re.search(r"(?<!\|)\|(?!\|)", unquoted) and not has_pipefail):
+        return False
+    try:
+        tokens = shlex.split(stripped, comments=True)
+    except ValueError:
+        tokens = stripped.split()
+    rem = _strip_wrappers(tokens)
+    if not rem or any(t in _NON_EXEC_FLAGS for t in rem[1:]):
+        return False
+    cmd = Path(rem[0]).name.lower()
+    if cmd in _SINGLE_RUNNERS:
+        return True
+    arg1 = rem[1].lower() if len(rem) > 1 else ""
+    arg2 = rem[2].lower() if len(rem) > 2 else ""
+    return (cmd, arg1) in _TWO_TOK_RUNNERS or (cmd == "npm" and arg1 == "run" and arg2 == "test")
+
+
+def _split_shell_segments(detail: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    buf: list[str] = []
+    quote = ""
+    i, n = 0, len(detail)
+    while i < n:
+        ch = detail[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote and (i == 0 or detail[i - 1] != "\\"):
+                quote = ""
+            i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+        elif detail[i : i + 2] in ("&&", "||"):
+            out.append(("".join(buf).strip(), detail[i : i + 2]))
+            buf, i = [], i + 2
+        elif ch in (";", "\n"):
+            out.append(("".join(buf).strip(), ch))
+            buf, i = [], i + 1
+        else:
+            buf.append(ch)
+            i += 1
+    out.append(("".join(buf).strip(), ""))
+    return [(s, sep) for s, sep in out if s]
 
 
 def _is_real_test_cmd(detail: str) -> bool:
     has_pipefail = bool(_PIPEFAIL_RE.search(detail))
-    parts = re.split(r"(&&|\|\||;|\n)", detail)
-    for i in range(0, len(parts), 2):
-        seg = parts[i].strip()
+    segs = _split_shell_segments(detail)
+    errexit = False
+    for idx, (seg, sep) in enumerate(segs):
+        if _ERREXIT_RE.search(seg):
+            errexit = True
         if not _segment_runs_tests(seg, has_pipefail=has_pipefail):
             continue
-        sep = parts[i + 1] if i + 1 < len(parts) else ""
-        nxt = parts[i + 2].strip() if i + 2 < len(parts) else ""
-        if sep == "||" or (sep == ";" and _MASK_AFTER_RE.match(nxt)):
+        if sep == "||":
             continue
-        return True
+        tail_seps = [s_sep for _, s_sep in segs[idx:-1]]
+        if not tail_seps or all(s_sep == "&&" for s_sep in tail_seps) or (errexit and "||" not in tail_seps):
+            return True
     return False
 
 
