@@ -22,6 +22,7 @@ from .policy import (
     apply_contract_amendments,
     assert_external_product_repo,
     load_enrolled_repos,
+    load_required_skill,
     load_validated_contract,
     sanitize_prompt_str,
 )
@@ -339,8 +340,7 @@ def run_oracle(
     """Explore live deployed app, freeze flake-checked deterministic QA plan, file Lunduke defects."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo = f"{owner}/{short}"
-    skill_path = SKILLS_DIR / "oracle.md"
-    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    skill_text = load_required_skill(SKILLS_DIR / "oracle.md")
     story_lines: list[str] = []
     if agile is not None and story_id:
         try:

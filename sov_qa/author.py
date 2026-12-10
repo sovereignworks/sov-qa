@@ -26,6 +26,7 @@ from .policy import (
     check_size_gate,
     load_enrolled_repos,
     load_program_config,
+    load_required_skill,
     validate_push_target,
 )
 from .quality_gate import check_quality_gate
@@ -235,8 +236,7 @@ def author_story(
     validate_branch(base_branch)
     story_id = str(story["id"])
     branch = validate_branch(f"story/{story_id[:12]}")
-    skill_path = SKILLS_DIR / "author.md"
-    skill_text = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
+    skill_text = load_required_skill(SKILLS_DIR / "author.md")
     feedback = initial_feedback
     last_error = "author_failed"
 
