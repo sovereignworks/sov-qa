@@ -2,8 +2,16 @@ source_roots = ["."]
 exclude = ["tests", ".venv", "venv", "__pycache__"]
 
 [[modules]]
-path = "sov_qa.policy"
+path = "sov_qa.ast_metrics"
 depends_on = []
+
+[[modules]]
+path = "sov_qa.quality_gate"
+depends_on = ["sov_qa.ast_metrics"]
+
+[[modules]]
+path = "sov_qa.policy"
+depends_on = ["sov_qa.quality_gate"]
 
 [[modules]]
 path = "sov_qa.http_util"
@@ -19,7 +27,7 @@ depends_on = []
 
 [[modules]]
 path = "sov_qa.author"
-depends_on = ["sov_qa.http_util", "sov_qa.policy", "sov_qa.red_green", "sov_qa.test_gate"]
+depends_on = ["sov_qa.http_util", "sov_qa.policy", "sov_qa.quality_gate", "sov_qa.red_green", "sov_qa.test_gate"]
 
 [[modules]]
 path = "sov_qa.review"

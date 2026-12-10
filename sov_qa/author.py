@@ -28,6 +28,7 @@ from .policy import (
     load_program_config,
     validate_push_target,
 )
+from .quality_gate import check_quality_gate
 from .red_green import check_red_green
 from .test_gate import check_test_file
 
@@ -171,8 +172,15 @@ def _run_local_tests(
 
 
 def _check_static_product_gates(work: Path, safe_files: list[str]) -> tuple[bool, str]:
-    """Run deterministic size_gate and AST test_gate on product changes before committing."""
-    size_rep = check_size_gate(work)
+    """Run deterministic quality/size gate and AST test_gate on product changes before committing."""
+    if (work / "sov_budget.toml").is_file():
+        size_rep = check_quality_gate(
+            work,
+            run_complexipy=True,
+            changed_files=safe_files,
+        )
+    else:
+        size_rep = check_size_gate(work)
     if not size_rep["ok"]:
         return False, "size_gate_failed: " + "; ".join(size_rep["violations"])
     findings: list[str] = []

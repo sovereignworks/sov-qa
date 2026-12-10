@@ -1,0 +1,45 @@
+schema_version = 1
+mode = "capability_budget"
+
+# Capability-indexed AST statement budget (auto-scales as real capabilities are added;
+# protected in PROTECTED_EXACT alongside tach.toml and sov-program.toml).
+base_statements = 600
+per_capability_statements = 220
+
+# Universal anti-gaming shape invariants (never relax as repo grows):
+max_file_statements = 260
+max_func_statements = 65
+max_cognitive_complexity = 15
+max_test_file_lines = 500
+max_inline_blob_lines = 35
+min_clone_statements = 12
+forbid_multi_stmt_lines = true
+enforce_format = false
+
+capabilities = [
+  { id = "policy-and-gating", note = "Canonical security policy, enrollment, and Living Oracle amendments" },
+  { id = "quality-gate", note = "SOTA AST statement, clone, blob, cognitive-complexity, and capability-budget gate" },
+  { id = "http-and-clients", note = "Hardened HTTP/GitHub/Agent/Agile clients and secret scrubbing" },
+  { id = "test-gate", note = "AST test-integrity gate preventing trivial/fake tests" },
+  { id = "red-green", note = "Git worktree red-then-green TDD verification" },
+  { id = "author-loop", note = "Sandboxed external-product authoring loop" },
+  { id = "cross-family-review", note = "Independent cross-family adversarial PR reviewer" },
+  { id = "merge-and-ship", note = "Merge queue & signed-check shipping controller" },
+  { id = "living-oracle", note = "Live authenticated HTTP/Playwright Oracle + frozen replay" },
+  { id = "plan-stage", note = "Pipeline planning and Stage 8 sprint-review runner" },
+  { id = "sprint-loop", note = "Bounded active sprint orchestrator" },
+]
+
+# Explicit downward-ratchetable brownfield watermarks for pre-existing legacy modules/functions
+# (new files/functions MUST satisfy max_file_statements=260 / max_func_statements=65).
+[file_statement_overrides]
+"sov_qa/oracle.py" = 355
+"sov_qa/policy.py" = 275
+"sov_qa/review.py" = 268
+
+[func_statement_overrides]
+"sov_qa/author.py:author_story" = 96
+"sov_qa/loop.py:run_active_sprint" = 116
+"sov_qa/oracle.py:replay_qa_plan" = 80
+"sov_qa/review.py:review_pr" = 115
+"sov_qa/ship.py:ship_pr" = 76
