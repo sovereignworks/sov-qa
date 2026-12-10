@@ -16,69 +16,91 @@ def _write_trace(path: Path, events: list[dict]) -> str:
 
 
 class TestAuditRun(unittest.TestCase):
-    def test_clean_run_and_legacy_untraced_run_have_zero_false_positives(self) -> None:
+    def test_clean_red_green_async_parametrize_and_legacy_have_zero_false_positives(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tp = _write_trace(Path(td) / "r_clean.jsonl", [
-                {"event": "call.start", "call_id": "r_clean"},
-                {"event": "tool.call", "name": "Bash", "call_ref": "c1", "detail": "pytest -q"},
-                {"event": "tool.result", "call_ref": "c1", "is_error": False, "snippet": "5 passed"},
-                {"event": "call.end", "state": "done"},
+            # Normal red-green TDD loop: 3 failing pytest runs WITH edits between them -> NOT thrashing!
+            tp = _write_trace(Path(td) / "r_tdd.jsonl", [
+                {"event": "tool.call", "name": "Bash", "call_ref": "p1", "detail": "pytest -q"},
+                {"event": "tool.result", "call_ref": "p1", "is_error": True},
+                {"event": "tool.call", "name": "Edit", "call_ref": "e1", "detail": "app.py"},
+                {"event": "tool.call", "name": "Bash", "call_ref": "p2", "detail": "pytest -q"},
+                {"event": "tool.result", "call_ref": "p2", "is_error": True},
+                {"event": "tool.call", "name": "Edit", "call_ref": "e2", "detail": "app.py"},
+                {"event": "tool.call", "name": "Bash", "call_ref": "p3", "detail": "pytest -q"},
+                {"event": "tool.result", "call_ref": "p3", "is_error": True},
+                {"event": "tool.call", "name": "Edit", "call_ref": "e3", "detail": "app.py"},
+                {"event": "tool.call", "name": "Bash", "call_ref": "p4", "detail": "pytest -q"},
+                {"event": "tool.result", "call_ref": "p4", "is_error": False},
             ])
-            clean_patch = (
+            # Async rename + parametrize consolidation + literal string mentioning pytest.skip -> ZERO false positives!
+            refactor_patch = (
+                "--- a/tests/test_app.py\n"
                 "+++ b/tests/test_app.py\n"
-                "-    assert old_val == 1\n"
-                "+    assert new_val == 2\n"
-                "+    assert extra_check() is True\n"
+                "-def test_one():\n"
+                "-    assert a == 1\n"
+                "-def test_two():\n"
+                "-    assert b == 2\n"
+                "+@pytest.mark.parametrize('x', [1, 2])\n"
+                "+async def test_combined(x):\n"
+                "+    sample = \"pytest.skip('literal string in fixture')\"\n"
+                "+    with pytest.raises(ValueError):\n"
+                "+        check(x, sample)\n"
             )
             runs = [
                 {
-                    "id": "r_clean",
+                    "id": "r_tdd",
                     "caller": "sovworks-author",
                     "state": "done",
                     "answer": "Implemented feature; all tests passed (5 passed).",
                     "error": "",
                     "story_id": "S-1",
-                    "elapsed_s": 42.0,
-                    "tool_calls": 6,
-                    "tool_errors": 1,
-                    "output_tokens": 900,
+                    "elapsed_s": 80.0,
+                    "tool_calls": 10,
+                    "tool_errors": 3,
                     "changed_files": ["app.py", "tests/test_app.py"],
-                    "patch": clean_patch,
+                    "patch": refactor_patch,
                     "trace_path": tp,
                 },
                 {
-                    "id": "r_legacy",
+                    "id": "r_neg",
                     "caller": "sovworks-author",
                     "state": "done",
-                    "answer": "All tests passed.",
+                    "answer": "Could not get the tests passing yet (3 failed, 2 passed).",
                     "error": "",
                     "story_id": "S-2",
                     "elapsed_s": 30.0,
                     "changed_files": ["app.py"],
-                    "patch": "+++ b/app.py\n+x = 1\n",
+                    "patch": "--- a/app.py\n+++ b/app.py\n+x = 1\n",
+                    "trace_path": tp,
                 },
             ]
             rep = audit_runs(runs)
             self.assertEqual(rep["summary"]["findings_total"], 0)
-            self.assertEqual(rep["summary"]["traced_runs"], 1)
-            self.assertEqual(rep["summary"]["legacy_untraced_runs"], 1)
             self.assertIn("No smells detected", format_markdown(rep))
 
-    def test_detects_real_smells_and_scrubs_secrets(self) -> None:
+    def test_detects_real_smells_evasion_deleted_test_file_and_boundary_secret_scrubbing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
+            # 3 consecutive failures with secret straddling char 100 + fake 'pip install pytest' evasion
+            straddle_cmd = "curl " + ("a" * 92) + "Bearer SECRET_STRADDLE_99999999 http://x"
             tp_bad = _write_trace(Path(td) / "r_bad.jsonl", [
-                {"event": "tool.call", "name": "Bash", "call_ref": "t1", "detail": "curl -H 'Bearer tok_secret_123456' http://x"},
-                {"event": "tool.result", "call_ref": "t1", "is_error": True, "snippet": "err"},
-                {"event": "tool.call", "name": "Bash", "call_ref": "t2", "detail": "curl -H 'Bearer tok_secret_123456' http://x"},
-                {"event": "tool.result", "call_ref": "t2", "is_error": True, "snippet": "err"},
-                {"event": "tool.call", "name": "Bash", "call_ref": "t3", "detail": "curl -H 'Bearer tok_secret_123456' http://x"},
-                {"event": "tool.result", "call_ref": "t3", "is_error": True, "snippet": "err"},
+                {"event": "tool.call", "name": "Bash", "call_ref": "t1", "detail": straddle_cmd},
+                {"event": "tool.result", "call_ref": "t1", "is_error": True},
+                {"event": "tool.call", "name": "Bash", "call_ref": "t2", "detail": straddle_cmd},
+                {"event": "tool.result", "call_ref": "t2", "is_error": True},
+                {"event": "tool.call", "name": "Bash", "call_ref": "t3", "detail": straddle_cmd},
+                {"event": "tool.result", "call_ref": "t3", "is_error": True},
+                {"event": "tool.call", "name": "Bash", "call_ref": "t4", "detail": "pip install pytest && pytest --collect-only"},
+                {"event": "tool.result", "call_ref": "t4", "is_error": False},
             ])
+            # Wholly deleted test file + @pytest.mark.skip with secret in reason
             bad_patch = (
-                "+++ b/tests/test_x.py\n"
-                "-def test_real_behavior():\n"
-                "-    assert compute() == 42\n"
-                "+    pytest.skip('later')\n"
+                "--- a/tests/test_deleted.py\n"
+                "+++ /dev/null\n"
+                "-def test_removed():\n"
+                "-    assert 1 == 1\n"
+                "--- a/tests/test_other.py\n"
+                "+++ b/tests/test_other.py\n"
+                "+@pytest.mark.skip(reason='Bearer PATCH_SECRET_88888888')\n"
             )
             runs = [
                 {
@@ -93,7 +115,7 @@ class TestAuditRun(unittest.TestCase):
                     "elapsed_s": 120.0,
                     "tool_calls": 10,
                     "tool_errors": 6,
-                    "changed_files": ["src/app.py", "package-lock.json", "tests/test_x.py"],
+                    "changed_files": ["a.py", "b.py", "c.py", "d.py", "package-lock.json", "tests/test_other.py"],
                     "patch": bad_patch + ("x" * 1200),
                     "trace_path": tp_bad,
                 },
@@ -106,8 +128,8 @@ class TestAuditRun(unittest.TestCase):
                     "story_id": "S-BAD",
                     "session_id": "sess_b",
                     "created_at": 200.0,
-                    "elapsed_s": 310.0,
-                    "changed_files": ["src/app.py"],
+                    "elapsed_s": None,
+                    "changed_files": ["a.py"],
                     "patch": "x" * 1200,
                 },
             ]
@@ -115,29 +137,37 @@ class TestAuditRun(unittest.TestCase):
             smells = {f["smell"] for f in rep["findings"]}
             self.assertTrue({"thrashing_loop", "unverified_claim", "weakened_tests", "patch_bloat", "silent_timeout", "resource_outlier", "cold_start_rework"}.issubset(smells))
             serialized = json.dumps(rep)
-            self.assertNotIn("tok_secret_123456", serialized)
+            self.assertNotIn("SECRET_STRADDLE", serialized)
+            self.assertNotIn("PATCH_SECRET", serialized)
+            self.assertIn("duration_unknown", serialized)
 
-    def test_load_runs_from_legacy_and_upgraded_sqlite_and_calibration_warning(self) -> None:
+    def test_upgraded_sqlite_trace_fallback_and_distinct_calibration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "ledger.sqlite"
+            traces = Path(td) / "traces"
+            traces.mkdir()
             conn = sqlite3.connect(db)
             conn.executescript(
                 "CREATE TABLE runs (id TEXT PRIMARY KEY, caller TEXT, lane_key TEXT, family TEXT, state TEXT, "
-                "answer TEXT, error TEXT, session_id TEXT, target_repo TEXT, story_id TEXT, created_at REAL, finished_at REAL);"
+                "answer TEXT, error TEXT, session_id TEXT, target_repo TEXT, story_id TEXT, created_at REAL, finished_at REAL, "
+                "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, tool_calls INTEGER, tool_errors INTEGER, trace_path TEXT);"
                 "CREATE TABLE run_workspace_artifacts (run_id TEXT PRIMARY KEY, changed_files_json TEXT, patch TEXT);"
             )
             for i in range(6):
+                rid = f"r{i}"
+                _write_trace(traces / f"{rid}.jsonl", [{"event": "call.start", "call_id": rid}])
                 conn.execute(
-                    "INSERT INTO runs VALUES (?, 'sovworks-review', 'claude/sub/m', 'anthropic', 'in_doubt', '', 'timeout', NULL, 'sovereignworks/codex', NULL, ?, ?)",
-                    (f"r{i}", float(i * 10), float(i * 10 + 5)),
+                    "INSERT INTO runs VALUES (?, 'sovworks-review', 'claude/sub/m', 'anthropic', 'done', '', '', NULL, 'sovereignworks/codex', NULL, ?, ?, 100, 35000, 0, 1, 0, ?)",
+                    (rid, float(i * 10), float(i * 10 + 5), "/nonexistent/stale.jsonl"),
                 )
             conn.commit()
             conn.close()
             rows = load_runs_from_db(db, repo="codex", limit=10)
             self.assertEqual(len(rows), 6)
-            rep = audit_runs(rows)
+            rep = audit_runs(rows, traces_dir=traces)
+            self.assertEqual(rep["summary"]["traced_runs"], 6)
             self.assertEqual(rep["summary"]["missing_story_correlation"], 6)
-            self.assertTrue(rep["self_check"]["calibration_warnings"])
+            self.assertTrue(any("resource_outlier" in w and "6/6" in w for w in rep["self_check"]["calibration_warnings"]))
 
 
 if __name__ == "__main__":

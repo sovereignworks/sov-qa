@@ -46,8 +46,12 @@ path = "sov_qa.plan"
 depends_on = ["sov_qa.http_util", "sov_qa.policy"]
 
 [[modules]]
-path = "sov_qa.audit_run"
+path = "sov_qa.audit_smells"
 depends_on = ["sov_qa.http_util"]
+
+[[modules]]
+path = "sov_qa.audit_run"
+depends_on = ["sov_qa.audit_smells", "sov_qa.http_util"]
 
 [[modules]]
 path = "sov_qa.loop"
