@@ -38,6 +38,8 @@ PROTECTED_EXACT = frozenset({
     "sov-program.toml",
     "sov_budget.toml",
     "complexipy-snapshot.json",
+    "complexipy.toml",
+    ".complexipy.toml",
     "AGENTS.md",
     "tach.toml",
     "CODEOWNERS",

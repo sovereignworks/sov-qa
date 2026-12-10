@@ -1,10 +1,8 @@
-"""SOTA anti-gaming AST quality, clone, cognitive-complexity, and capability-budget gate."""
+"""SOTA anti-gaming quality, cognitive-complexity, and capability-budget gate."""
 
 from __future__ import annotations
 
 import argparse
-import ast
-import hashlib
 import json
 import os
 import shutil
@@ -14,19 +12,12 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-SKIP_DIRS = frozenset(
-    {
-        ".git",
-        ".venv",
-        "venv",
-        "__pycache__",
-        "node_modules",
-        ".mypy_cache",
-        ".ruff_cache",
-        "build",
-        "dist",
-    }
-)
+from .ast_metrics import analyze_python_file, find_duplicate_clones
+
+# Skipped anywhere (VCS / Python bytecode / tool caches).
+RECURSIVE_SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".ruff_cache"})
+# Skipped ONLY at repo root so nested package dirs like pkg/build/ or pkg/dist/ cannot evade gates.
+ROOT_SKIP_DIRS = frozenset({".venv", "venv", "node_modules", "build", "dist"})
 
 DEFAULT_BUDGET: dict[str, Any] = {
     "schema_version": 1,
@@ -37,6 +28,7 @@ DEFAULT_BUDGET: dict[str, Any] = {
     "max_func_statements": 65,
     "max_cognitive_complexity": 15,
     "max_test_file_lines": 500,
+    "max_test_lines": 5000,
     "max_inline_blob_lines": 35,
     "min_clone_statements": 12,
     "forbid_multi_stmt_lines": True,
@@ -62,13 +54,16 @@ def load_budget_config(repo_dir: str | Path) -> dict[str, Any] | None:
     caps_raw = raw.get("capabilities") or []
     if not isinstance(caps_raw, list):
         raise TypeError("invalid_budget_capabilities")
-    caps = tuple(_normalize_capability(c) for c in caps_raw)
+    caps = _dedup_capabilities([_normalize_capability(c) for c in caps_raw])
     return {
         "schema_version": int(raw.get("schema_version", 1)),
         "mode": mode,
-        "base_statements": int(raw.get("base_statements", DEFAULT_BUDGET["base_statements"])),
-        "per_capability_statements": int(
-            raw.get("per_capability_statements", DEFAULT_BUDGET["per_capability_statements"])
+        "base_statements": max(
+            0, int(raw.get("base_statements", DEFAULT_BUDGET["base_statements"]))
+        ),
+        "per_capability_statements": max(
+            0,
+            int(raw.get("per_capability_statements", DEFAULT_BUDGET["per_capability_statements"])),
         ),
         "max_file_statements": int(
             raw.get("max_file_statements", DEFAULT_BUDGET["max_file_statements"])
@@ -82,6 +77,7 @@ def load_budget_config(repo_dir: str | Path) -> dict[str, Any] | None:
         "max_test_file_lines": int(
             raw.get("max_test_file_lines", DEFAULT_BUDGET["max_test_file_lines"])
         ),
+        "max_test_lines": int(raw.get("max_test_lines", DEFAULT_BUDGET["max_test_lines"])),
         "max_inline_blob_lines": int(
             raw.get("max_inline_blob_lines", DEFAULT_BUDGET["max_inline_blob_lines"])
         ),
@@ -105,12 +101,26 @@ def _normalize_capability(entry: Any) -> dict[str, Any]:
     if isinstance(entry, str) and entry.strip():
         return {"id": entry.strip(), "extra_statements": 0}
     if isinstance(entry, dict) and str(entry.get("id") or "").strip():
+        extra = int(entry.get("extra_statements", 0))
+        if extra < 0:
+            raise ValueError(f"negative_extra_statements:{entry['id']}")
         return {
             "id": str(entry["id"]).strip(),
             "story": str(entry.get("story") or "").strip(),
-            "extra_statements": int(entry.get("extra_statements", 0)),
+            "note": str(entry.get("note") or "").strip(),
+            "extra_statements": extra,
         }
     raise ValueError(f"invalid_capability_entry:{entry!r}")
+
+
+def _dedup_capabilities(caps: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    seen: set[str] = set()
+    for cap in caps:
+        cid = cap["id"].lower()
+        if cid in seen:
+            raise ValueError(f"duplicate_capability_id:{cap['id']}")
+        seen.add(cid)
+    return tuple(caps)
 
 
 def compute_statement_cap(cfg: dict[str, Any]) -> int:
@@ -121,160 +131,73 @@ def compute_statement_cap(cfg: dict[str, Any]) -> int:
     return base + len(cfg["capabilities"]) * per_cap + extra
 
 
-def _count_nbnc_lines(text: str) -> int:
-    return sum(1 for line in text.splitlines() if (s := line.strip()) and not s.startswith("#"))
-
-
-def _docstring_node_ids(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.body
-            and isinstance(node.body[0], ast.Expr)
-        ):
-            val = node.body[0].value
-            if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                ids.add(id(val))
-    return ids
-
-
-def _owned_stmt_count(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
-    """Count AST statements owned by a function without double-counting nested def/class bodies."""
-    total = 0
-    stack: list[ast.AST] = list(func.body)
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            total += 1
-            continue
-        if isinstance(node, ast.stmt):
-            total += 1
-        stack.extend(ast.iter_child_nodes(node))
-    return total
-
-
-def _normalize_stmt_shape(stmt: ast.stmt) -> str:
-    """Normalize an AST statement to a structural token string (identifier/literal agnostic)."""
-    tokens: list[str] = []
-    stack: list[ast.AST] = [stmt]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, ast.Name):
-            tokens.append("NAME")
-        elif isinstance(node, ast.Constant):
-            tokens.append(f"CONST:{type(node.value).__name__}")
-        elif isinstance(node, ast.Attribute):
-            tokens.append(f"ATTR:{node.attr}")
-            stack.append(node.value)
-        else:
-            tokens.append(type(node).__name__)
-            stack.extend(reversed(list(ast.iter_child_nodes(node))))
-    return "|".join(tokens)
-
-
-def _extract_clone_windows(tree: ast.AST, rel: str, window_size: int) -> list[tuple[str, str, int]]:
-    """Return (hash, rel_func_label, lineno) for each sliding window of normalized statements."""
-    if window_size <= 0:
-        return []
-    out: list[tuple[str, str, int]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if len(node.body) < window_size:
-            continue
-        shapes = [_normalize_stmt_shape(s) for s in node.body]
-        for idx in range(len(shapes) - window_size + 1):
-            sig = "\n".join(shapes[idx : idx + window_size])
-            digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
-            line = getattr(node.body[idx], "lineno", node.lineno)
-            out.append((digest, f"{rel}:{node.name}", int(line)))
-    return out
-
-
-def analyze_python_file(
-    path: Path, rel: str, *, max_blob_lines: int = 35, clone_window: int = 12
-) -> dict[str, Any]:
-    """Analyze one Python file for statements, function sizes, one-liners, blobs, and clones."""
-    text = path.read_text(encoding="utf-8")
-    tree = ast.parse(text, filename=rel)
-    nbnc = _count_nbnc_lines(text)
-    doc_ids = _docstring_node_ids(tree)
-    line_counts: dict[int, int] = {}
-    func_stmts: list[tuple[str, int, int]] = []
-    blobs: list[tuple[int, int]] = []
-    stmt_total = 0
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.stmt):
-            stmt_total += 1
-            ln = getattr(node, "lineno", 0)
-            if ln:
-                line_counts[ln] = line_counts.get(ln, 0) + 1
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_stmts.append((node.name, _owned_stmt_count(node), int(node.lineno)))
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and id(node) not in doc_ids
-            and node.value.count("\n") >= max_blob_lines
-        ):
-            blobs.append((int(getattr(node, "lineno", 0)), node.value.count("\n") + 1))
-
-    multi_lines = sorted(ln for ln, count in line_counts.items() if count > 1)
-    clones = _extract_clone_windows(tree, rel, clone_window)
-    return {
-        "rel": rel,
-        "nbnc_lines": nbnc,
-        "statements": stmt_total,
-        "func_stmts": func_stmts,
-        "multi_stmt_lines": multi_lines,
-        "inline_blobs": blobs,
-        "clone_windows": clones,
-    }
+def _should_skip_dir(name: str, at_root: bool) -> bool:
+    if name in RECURSIVE_SKIP_DIRS:
+        return True
+    return at_root and (name in ROOT_SKIP_DIRS or name.endswith(".egg-info"))
 
 
 def _iter_python_files(root: Path, exclude_paths: tuple[str, ...]) -> list[tuple[Path, str]]:
     found: list[tuple[Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d for d in sorted(dirnames) if d not in SKIP_DIRS and not d.endswith(".egg-info")
-        ]
+        cur = Path(dirpath)
+        at_root = cur == root
+        dirnames[:] = [d for d in sorted(dirnames) if not _should_skip_dir(d, at_root)]
         for name in sorted(filenames):
             if not name.endswith(".py"):
                 continue
-            full = Path(dirpath) / name
+            full = cur / name
             rel = full.relative_to(root).as_posix()
-            if any(rel == ex or rel.startswith(ex + "/") for ex in exclude_paths):
+            if full.is_symlink() or any(
+                rel == ex or rel.startswith(ex + "/") for ex in exclude_paths
+            ):
                 continue
             found.append((full, rel))
     return found
 
 
 def _is_test_rel(rel: str) -> bool:
-    return rel.startswith("tests/") or Path(rel).name.startswith("test_")
+    """Classify tests strictly by root tests/ directory (never source modules named test_*.py)."""
+    return rel.startswith("tests/")
 
 
-def _find_duplicate_clones(
-    windows: list[tuple[str, str, int]],
+def _sanitize_targets(root: Path, changed_files: list[str] | None) -> tuple[list[str], list[str]]:
+    """Validate target paths stay inside root and cannot be parsed as CLI flags."""
+    if not changed_files:
+        return [], []
+    safe: list[str] = []
+    errors: list[str] = []
+    for raw in changed_files:
+        if not raw.endswith(".py"):
+            continue
+        if raw.startswith(("-", "/")) or ".." in Path(raw).parts:
+            errors.append(f"unsafe_target_path: {raw}")
+            continue
+        cand = root / raw
+        if not cand.is_file() or cand.is_symlink():
+            continue
+        if not cand.resolve().is_relative_to(root):
+            errors.append(f"target_escapes_repo: {raw}")
+            continue
+        safe.append(cand.relative_to(root).as_posix())
+    return safe, errors
+
+
+def _run_subprocess_gate(
+    cmd: list[str], cwd: Path, label: str, timeout_s: float = 60.0
 ) -> list[str]:
-    seen: dict[str, tuple[str, int]] = {}
-    reported: set[tuple[str, str]] = set()
-    violations: list[str] = []
-    for digest, label, line in windows:
-        prev = seen.get(digest)
-        if prev is None:
-            seen[digest] = (label, line)
-            continue
-        prev_label, prev_line = prev
-        if prev_label == label and abs(prev_line - line) < 12:
-            continue
-        pair = (min(prev_label, label), max(prev_label, label))
-        if pair in reported:
-            continue
-        reported.add(pair)
-        violations.append(f"ast_clone_detected: {prev_label}:{prev_line} duplicates {label}:{line}")
-    return violations
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(cwd), capture_output=True, text=True, check=False, timeout=timeout_s
+        )
+    except subprocess.TimeoutExpired:
+        return [f"{label}: timed_out_after_{int(timeout_s)}s"]
+    if proc.returncode == 0:
+        return []
+    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    if not lines:
+        return [f"{label}: exited_nonzero_code_{proc.returncode}"]
+    return [f"{label}: {ln}" for ln in lines[:20]]
 
 
 def run_complexipy_check(
@@ -284,12 +207,14 @@ def run_complexipy_check(
     diff_ref: str | None = None,
     targets: list[str] | None = None,
 ) -> list[str]:
-    """Run Rust complexipy cognitive complexity check if installed."""
+    """Run Rust complexipy cognitive complexity check (fail-closed, isolated, no inline ignores)."""
     exe = shutil.which("complexipy")
     if not exe:
         return ["complexipy_missing: install complexipy to enforce cognitive complexity"]
     cmd = [
         exe,
+        "--isolated",
+        "--no-ignore",
         "--max-complexity-allowed",
         str(max_complexity),
         "--failed",
@@ -301,29 +226,25 @@ def run_complexipy_check(
     ]
     if diff_ref:
         cmd.extend(["--diff", diff_ref])
+    cmd.append("--")
     cmd.extend(targets if targets else ["."])
-    proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, check=False)
-    if proc.returncode == 0:
-        return []
-    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
-    return [f"cognitive_complexity_exceeded: {ln}" for ln in lines[:20]]
+    return _run_subprocess_gate(cmd, repo_dir, "cognitive_complexity_exceeded")
 
 
 def run_ruff_format_check(repo_dir: Path, targets: list[str] | None = None) -> list[str]:
-    """Run ruff format --check so line-count cannot be gamed by formatting compression."""
+    """Run ruff format --check (fail-closed) so line-count cannot be gamed by cramming."""
     exe = shutil.which("ruff")
     if not exe:
         return ["ruff_missing: install ruff to enforce canonical formatting"]
-    cmd = [exe, "format", "--check", *(targets if targets else ["."])]
-    proc = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, check=False)
-    if proc.returncode == 0:
-        return []
-    lines = [ln.strip() for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
-    return [f"format_not_canonical: {ln}" for ln in lines[:10]]
+    cmd = [exe, "format", "--check", "--", *(targets if targets else ["."])]
+    return _run_subprocess_gate(cmd, repo_dir, "format_not_canonical")
 
 
 def _check_source_file(info: dict[str, Any], cfg: dict[str, Any], violations: list[str]) -> None:
     rel = info["rel"]
+    if "parse_error" in info:
+        violations.append(f"unparsable_source: {rel} ({info['parse_error']})")
+        return
     file_cap = cfg["file_statement_overrides"].get(rel, cfg["max_file_statements"])
     if info["statements"] > file_cap:
         violations.append(
@@ -346,32 +267,44 @@ def _check_source_file(info: dict[str, Any], cfg: dict[str, Any], violations: li
         )
 
 
+def _check_test_file_shape(info: dict[str, Any], cfg: dict[str, Any], violations: list[str]) -> int:
+    rel = info["rel"]
+    if "parse_error" in info:
+        violations.append(f"unparsable_test: {rel} ({info['parse_error']})")
+        return 0
+    if info["nbnc_lines"] > cfg["max_test_file_lines"]:
+        violations.append(
+            f"test_file_cap_exceeded: {rel} has {info['nbnc_lines']} lines "
+            f"(limit {cfg['max_test_file_lines']})"
+        )
+    if cfg["forbid_multi_stmt_lines"] and info["multi_stmt_lines"]:
+        sample = ",".join(str(n) for n in info["multi_stmt_lines"][:5])
+        violations.append(f"multi_stmt_line_forbidden: {rel} lines {sample}")
+    return int(info["nbnc_lines"])
+
+
 def _scan_repo_files(
     root: Path, cfg: dict[str, Any]
-) -> tuple[int, int, int, int, list[tuple[str, str, int]], list[str]]:
+) -> tuple[int, int, int, int, list[tuple[str, str, int, int]], list[str]]:
     violations: list[str] = []
     src_statements, src_lines, test_lines, max_file_stmts = 0, 0, 0, 0
-    all_windows: list[tuple[str, str, int]] = []
+    all_windows: list[tuple[str, str, int, int]] = []
     for full, rel in _iter_python_files(root, cfg["exclude_paths"]):
-        if _is_test_rel(rel):
-            t_lines = _count_nbnc_lines(full.read_text(encoding="utf-8"))
-            test_lines += t_lines
-            if t_lines > cfg["max_test_file_lines"]:
-                violations.append(
-                    f"test_file_cap_exceeded: {rel} has {t_lines} lines "
-                    f"(limit {cfg['max_test_file_lines']})"
-                )
-            continue
         info = analyze_python_file(
             full,
             rel,
             max_blob_lines=cfg["max_inline_blob_lines"],
             clone_window=cfg["min_clone_statements"],
         )
+        if _is_test_rel(rel):
+            test_lines += _check_test_file_shape(info, cfg, violations)
+            continue
+        _check_source_file(info, cfg, violations)
+        if "parse_error" in info:
+            continue
         src_statements += info["statements"]
         src_lines += info["nbnc_lines"]
         max_file_stmts = max(max_file_stmts, info["statements"])
-        _check_source_file(info, cfg, violations)
         all_windows.extend(info["clone_windows"])
     return src_statements, src_lines, test_lines, max_file_stmts, all_windows, violations
 
@@ -390,15 +323,18 @@ def check_quality_gate(
     src_statements, src_lines, test_lines, max_file_stmts, all_windows, violations = (
         _scan_repo_files(root, cfg)
     )
-    violations.extend(_find_duplicate_clones(all_windows))
+    violations.extend(find_duplicate_clones(all_windows, cfg["min_clone_statements"]))
     stmt_cap = compute_statement_cap(cfg)
     if cfg["mode"] == "capability_budget" and src_statements > stmt_cap:
         violations.append(
             f"capability_budget_exceeded: {src_statements} stmts (cap {stmt_cap} "
             f"for {len(cfg['capabilities'])} capabilities)"
         )
+    if cfg["max_test_lines"] > 0 and test_lines > cfg["max_test_lines"]:
+        violations.append(f"test_cap_exceeded: {test_lines} lines (limit {cfg['max_test_lines']})")
 
-    targets = [f for f in (changed_files or []) if f.endswith(".py") and (root / f).is_file()]
+    targets, target_errs = _sanitize_targets(root, changed_files)
+    violations.extend(target_errs)
     if run_complexipy:
         violations.extend(
             run_complexipy_check(
@@ -426,6 +362,7 @@ def check_quality_gate(
             "max_func_statements": cfg["max_func_statements"],
             "max_cognitive_complexity": cfg["max_cognitive_complexity"],
             "max_test_file_lines": cfg["max_test_file_lines"],
+            "max_test_lines": cfg["max_test_lines"],
             "max_inline_blob_lines": cfg["max_inline_blob_lines"],
             "min_clone_statements": cfg["min_clone_statements"],
             "statement_cap": cap_out,

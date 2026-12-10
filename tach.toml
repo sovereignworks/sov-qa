@@ -2,8 +2,12 @@ source_roots = ["."]
 exclude = ["tests", ".venv", "venv", "__pycache__"]
 
 [[modules]]
-path = "sov_qa.quality_gate"
+path = "sov_qa.ast_metrics"
 depends_on = []
+
+[[modules]]
+path = "sov_qa.quality_gate"
+depends_on = ["sov_qa.ast_metrics"]
 
 [[modules]]
 path = "sov_qa.policy"

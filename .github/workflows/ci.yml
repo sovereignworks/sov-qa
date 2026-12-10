@@ -25,7 +25,7 @@ jobs:
           pyright --pythonpath "$(which python3)" sov_qa
           tach check
           vulture sov_qa --min-confidence 80
-          complexipy sov_qa --max-complexity-allowed 15 --failed --plain
+          complexipy --isolated --no-ignore --max-complexity-allowed 15 --failed --plain -- sov_qa
       - name: Hard AST quality & capability-budget gate
         run: python3 -W error -m sov_qa.policy size-gate --repo .
       - name: AST test integrity gate

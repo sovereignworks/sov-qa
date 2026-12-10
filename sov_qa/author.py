@@ -176,7 +176,7 @@ def _check_static_product_gates(work: Path, safe_files: list[str]) -> tuple[bool
     if (work / "sov_budget.toml").is_file():
         size_rep = check_quality_gate(
             work,
-            run_complexipy=shutil.which("complexipy") is not None,
+            run_complexipy=True,
             changed_files=safe_files,
         )
     else:
