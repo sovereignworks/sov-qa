@@ -435,7 +435,7 @@ class TestE2ERegressions(unittest.TestCase):
                 if op == "lint_story":
                     return {"ok": True}
                 if op == "story_history":
-                    return {"story": {"id": sid}, "deliveries": [], "reviews": [{"id": "rev-open", "status": "requested", "target_sha": sha}]}
+                    return {"story": {"id": sid}, "deliveries": [], "reviews": [{"id": "rev-open", "status": "open", "target_sha": sha}]}
                 return {"ok": True}
 
         class StubGh:

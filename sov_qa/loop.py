@@ -193,7 +193,7 @@ def run_active_sprint(
                         try:
                             hist = agile.rpc("story_history", story_id=sid)
                             for r in reversed((hist.get("reviews") or []) if isinstance(hist, dict) else []):
-                                if isinstance(r, dict) and r.get("status") in ("requested", "claimed") and r.get("target_sha") in (None, "", head_sha):
+                                if isinstance(r, dict) and r.get("status") in ("open", "claimed") and r.get("target_sha") in (None, "", head_sha):
                                     open_rev_id = r.get("id")
                                     break
                         except Exception:  # noqa: BLE001
