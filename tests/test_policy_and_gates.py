@@ -275,8 +275,8 @@ class TestPolicyAndGates(unittest.TestCase):
             _git(repo, "init", "-b", "main")
             (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
             (repo / "tests").mkdir()
-            # Pre-existing unrelated test that fails on base unless a marker file exists
-            (repo / "tests" / "test_unrelated.py").write_text(
+            # Pre-existing unrelated test named alphabetically BEFORE the PR's changed test (tests/test_alpha_unrelated.py)
+            (repo / "tests" / "test_alpha_unrelated.py").write_text(
                 "import unittest\nfrom pathlib import Path\n"
                 "class U(unittest.TestCase):\n"
                 "    def test_preexisting(self):\n"

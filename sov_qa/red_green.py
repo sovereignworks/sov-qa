@@ -89,24 +89,26 @@ def _run_cmd(
     return proc.returncode, out[-16000:]
 
 
+def _is_block_start(stripped: str) -> bool:
+    return stripped.startswith(("FAIL:", "ERROR:", "ERROR ", "FAILED ")) or (
+        stripped.startswith("===") and any(tok in stripped for tok in ("FAILURES", "ERRORS", "short test summary"))
+    )
+
+
 def _extract_failure_evidence(output: str) -> str:
     """Extract unittest/pytest failure and error blocks, ignoring passing test lines."""
     chunks: list[str] = []
     in_block = False
     for line in output.splitlines():
         stripped = line.strip()
-        if stripped.startswith(("FAIL:", "ERROR:", "ERROR ", "FAILED ")) or stripped.endswith(("... FAIL", "... ERROR")):
+        if stripped.endswith(("... FAIL", "... ERROR")):
+            chunks.append(line)
+        elif _is_block_start(stripped):
             in_block = True
             chunks.append(line)
-            continue
-        if stripped.startswith("===") and any(tok in stripped for tok in ("FAILURES", "ERRORS", "short test summary")):
-            in_block = True
-            chunks.append(line)
-            continue
-        if in_block:
-            if stripped.startswith("Ran ") and " test" in stripped:
-                in_block = False
-                continue
+        elif in_block and stripped.startswith("Ran ") and " test" in stripped:
+            in_block = False
+        elif in_block and not stripped.endswith(("... ok", "... skipped")) and " PASSED" not in stripped:
             chunks.append(line)
     return "\n".join(chunks)
 
