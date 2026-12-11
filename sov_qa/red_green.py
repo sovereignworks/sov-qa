@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,7 +86,42 @@ def _run_cmd(
         timeout=timeout_s,
     )
     out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    return proc.returncode, out[-2000:]
+    return proc.returncode, out[-16000:]
+
+
+def _extract_failure_evidence(output: str) -> str:
+    """Extract unittest/pytest failure and error blocks, ignoring passing test lines."""
+    chunks: list[str] = []
+    in_block = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("FAIL:", "ERROR:", "ERROR ", "FAILED ")) or stripped.endswith(("... FAIL", "... ERROR")):
+            in_block = True
+            chunks.append(line)
+            continue
+        if stripped.startswith("===") and any(tok in stripped for tok in ("FAILURES", "ERRORS", "short test summary")):
+            in_block = True
+            chunks.append(line)
+            continue
+        if in_block:
+            if stripped.startswith("Ran ") and " test" in stripped:
+                in_block = False
+                continue
+            chunks.append(line)
+    return "\n".join(chunks)
+
+
+def _changed_test_failed_on_base(base_out: str, changed_tests: list[str]) -> bool:
+    """Return True only when base test output shows a failure/error in at least one changed test file."""
+    evidence = _extract_failure_evidence(base_out)
+    if not evidence:
+        return False
+    for rel in changed_tests:
+        norm = rel.replace("\\", "/")
+        tokens = (norm, Path(norm).name, Path(norm).stem)
+        if any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", evidence) for tok in tokens if tok):
+            return True
+    return False
 
 
 def check_red_green(
@@ -128,10 +164,13 @@ def check_red_green(
         base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s, cmd_wrapper=cmd_wrapper)
         head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s, cmd_wrapper=cmd_wrapper)
 
-    ok = (base_rc != 0) and (head_rc == 0)
+    changed_failed = (base_rc != 0) and _changed_test_failed_on_base(base_out, changed_tests)
+    ok = changed_failed and (head_rc == 0)
     reason = "ok"
     if base_rc == 0:
         reason = "tests_passed_on_base_not_red"
+    elif not changed_failed:
+        reason = "base_failure_unrelated_to_changed_tests"
     elif head_rc != 0:
         reason = "tests_failed_on_head_not_green"
     return {

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from sov_qa.http_util import GitHubClient
 from sov_qa.policy import (
     INTERNAL_FORBIDDEN_REPOS,
     assert_external_product_repo,
@@ -266,6 +267,80 @@ class TestPolicyAndGates(unittest.TestCase):
             good = root / "author.md"
             good.write_text("# Author Rules\nBe exact.\n", encoding="utf-8")
             self.assertEqual(load_required_skill(good), "# Author Rules\nBe exact.")
+
+    def test_red_green_rejects_unrelated_base_failure_and_infra_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (repo / "tests").mkdir()
+            # Pre-existing unrelated test that fails on base unless a marker file exists
+            (repo / "tests" / "test_unrelated.py").write_text(
+                "import unittest\nfrom pathlib import Path\n"
+                "class U(unittest.TestCase):\n"
+                "    def test_preexisting(self):\n"
+                "        self.assertTrue(Path('unrelated.ok').exists())\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            # PR adds a weak test that ALREADY passes on base, while also fixing the unrelated file on head.
+            (repo / "unrelated.ok").write_text("ok\n", encoding="utf-8")
+            (repo / "tests" / "test_new.py").write_text(
+                "import unittest\nfrom calc import add\n"
+                "class N(unittest.TestCase):\n"
+                "    def test_already_passing(self):\n"
+                "        self.assertEqual(add(2, 2), 4)\n",
+                encoding="utf-8",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "weak new test plus unrelated fix")
+
+            # Verbose unittest prints `test_already_passing (test_new.N...) ... ok` and fails test_unrelated.
+            # red_green MUST reject this because test_new itself did NOT fail on base!
+            res = check_red_green(repo, base_sha, [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"])
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(res["reason"], "base_failure_unrelated_to_changed_tests")
+
+            # Infra failure (non-zero exit with no changed-test failure) must also be rejected.
+            infra = check_red_green(
+                repo,
+                base_sha,
+                [sys.executable, "-c", "import pathlib, sys; sys.exit(0 if pathlib.Path('unrelated.ok').exists() else 2)"],
+            )
+            self.assertFalse(infra["ok"], infra)
+            self.assertEqual(infra["reason"], "base_failure_unrelated_to_changed_tests")
+
+    def test_github_list_open_prs_paginates_all_pages_and_respects_etag(self):
+        gh = GitHubClient("tok", api_base="http://127.0.0.1:9")
+        calls: list[tuple[str, bool]] = []
+        page1 = [{"number": i} for i in range(1, 101)]
+        page2 = [{"number": 101}, {"number": 102}]
+
+        def fake_req(method: str, path: str, payload=None, *, use_etag: bool = False):
+            _ = (method, payload)
+            calls.append((path, use_etag))
+            if path.endswith("&page=1"):
+                return 200, page1
+            if path.endswith("&page=2"):
+                return 200, page2
+            return 200, []
+
+        gh._req = fake_req  # type: ignore[method-assign]
+        res = gh.list_open_prs("sovereignworks", "demo", use_etag=True)
+        self.assertEqual(len(res or []), 102)
+        self.assertEqual(res[-1]["number"], 102)  # type: ignore[index]
+        self.assertEqual(calls, [
+            ("/repos/sovereignworks/demo/pulls?state=open&per_page=100&page=1", True),
+            ("/repos/sovereignworks/demo/pulls?state=open&per_page=100&page=2", False),
+        ])
+
+        # Single-page 304 Not Modified still returns None cleanly.
+        gh._req = lambda *_a, **_kw: (304, None)  # type: ignore[method-assign]
+        self.assertIsNone(gh.list_open_prs("sovereignworks", "demo", use_etag=True))
 
 
 if __name__ == "__main__":

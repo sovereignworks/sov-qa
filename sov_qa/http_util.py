@@ -142,9 +142,20 @@ class GitHubClient:
             self._etags[url] = new_etag
         return status, data
 
-    def list_open_prs(self, owner: str, repo: str, *, use_etag: bool = True) -> list[dict] | None:
-        status, data = self._req("GET", f"/repos/{owner}/{repo}/pulls?state=open&per_page=50", use_etag=use_etag)
-        return None if status == 304 else list(data or [])
+    def list_open_prs(self, owner: str, repo: str, *, use_etag: bool = True, max_pages: int = 10) -> list[dict] | None:
+        prs: list[dict] = []
+        for page in range(1, max(1, max_pages) + 1):
+            path = f"/repos/{owner}/{repo}/pulls?state=open&per_page=100&page={page}"
+            status, data = self._req("GET", path, use_etag=use_etag and page == 1)
+            if page == 1 and status == 304:
+                return None
+            batch = list(data or [])
+            if page == 1 and len(batch) >= 100:
+                self._etags.pop(self.api_base + path, None)
+            prs.extend(batch)
+            if len(batch) < 100:
+                return prs
+        return prs
 
     def get_pr(self, owner: str, repo: str, number: int) -> dict:
         _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")
@@ -156,18 +167,12 @@ class GitHubClient:
         return dict(data or {})
 
     def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
-        files: list[str] = []
-        for page in range(1, 31):
-            _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/files?per_page=100&page={page}")
-            batch = list(data or [])
-            for item in batch:
-                if item.get("filename"):
-                    files.append(str(item["filename"]))
-                if item.get("previous_filename"):
-                    files.append(str(item["previous_filename"]))
-            if len(batch) < 100:
-                return files
-        raise PermissionError("pr_files_truncated_over_3000")
+        return [
+            name
+            for item in self.list_pr_file_patches(owner, repo, number)
+            for name in (item["filename"], item["previous_filename"])
+            if name
+        ]
 
     @staticmethod
     def _parse_patch_item(item: dict) -> dict | None:
