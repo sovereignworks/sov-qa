@@ -9,8 +9,15 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
-from .http_util import AgentClient, GitHubClient, load_token_file, validate_sha
+from .http_util import (
+    AgentClient,
+    GitHubClient,
+    HttpClientError,
+    load_token_file,
+    validate_sha,
+)
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     load_required_skill,
@@ -211,6 +218,53 @@ def _select_for_seat(
     return {"family": next_fam, "review_tier": "top"}
 
 
+def _invoke_agent_safe(agent: AgentClient, payload: dict) -> dict:
+    try:
+        return agent.call_and_wait(payload)
+    except (HttpClientError, TimeoutError) as exc:
+        return {
+            "id": None,
+            "state": "failed",
+            "family": str((payload.get("select") or {}).get("family") or "").strip().lower(),
+            "error": str(exc),
+        }
+
+
+def _call_seat_with_failover(
+    agent: AgentClient,
+    base_payload: dict,
+    *,
+    seat_idx: int,
+    primary_alias: str | None,
+    used_families: set[str],
+    failed_families: set[str],
+    candidate_families: tuple[str, ...],
+) -> tuple[dict, str]:
+    try:
+        select = _select_for_seat(
+            seat_idx,
+            alias=primary_alias,
+            used_families=used_families | failed_families,
+            candidate_families=candidate_families,
+        )
+    except RuntimeError as exc:
+        return {"id": None, "state": "failed", "family": "", "error": str(exc)}, ""
+    run = _invoke_agent_safe(agent, {**base_payload, "select": select})
+    while run.get("state") != "done":
+        for raw_f in (run.get("family"), select.get("family")):
+            if fam_val := str(raw_f or "").strip().lower():
+                failed_families.add(fam_val)
+        nxt = next(
+            (fn for f in candidate_families if (fn := f.strip().lower()) and fn not in (used_families | failed_families)),
+            None,
+        )
+        if not nxt:
+            break
+        select = {"family": nxt, "review_tier": "top"}
+        run = _invoke_agent_safe(agent, {**base_payload, "select": select})
+    return run, str(run.get("family") or "").strip().lower()
+
+
 def _run_review_seats(
     *,
     agent: AgentClient,
@@ -224,30 +278,34 @@ def _run_review_seats(
     primary_alias: str | None,
     candidate_families: tuple[str, ...],
 ) -> tuple[list[dict], bool]:
-    seats: list[dict] = []
-    used_families: set[str] = {author_family}
-    infra_error = False
+    seats, used_families, failed_families, infra_error = [], {author_family}, set(), False
+    base_payload: dict = {
+        "prompt": prompt,
+        "input_tiers": ["external_ok"],
+        "writable_workspace": False,
+        "exclude_family": author_family,
+        "target_repo": full_repo,
+        "timeout_s": 300,
+        "wait_s": 60,
+        **({"workspace_repo": short, "workspace_ref": head_sha} if has_workspace else {}),
+    }
     for seat_idx in range(needed):
-        payload: dict = {
-            "prompt": prompt,
-            "input_tiers": ["external_ok"],
-            "writable_workspace": False,
-            "exclude_family": author_family,
-            "target_repo": full_repo,
-            "select": _select_for_seat(
-                seat_idx, alias=primary_alias, used_families=used_families, candidate_families=candidate_families
-            ),
-            "timeout_s": 300,
-            "wait_s": 60,
-        }
-        if has_workspace:
-            payload["workspace_repo"] = short
-            payload["workspace_ref"] = head_sha
-        run = agent.call_and_wait(payload)
-        fam = str(run.get("family") or "").strip().lower()
+        run, fam = _call_seat_with_failover(
+            agent,
+            base_payload,
+            seat_idx=seat_idx,
+            primary_alias=primary_alias,
+            used_families=used_families,
+            failed_families=failed_families,
+            candidate_families=candidate_families,
+        )
         if run.get("state") != "done" or fam not in CANONICAL_FAMILIES or fam in used_families:
             infra_error = True
-            reason = f"reviewer_same_or_invalid_family:{fam}" if run.get("state") == "done" else f"reviewer_infra_failed:{run.get('error') or run.get('state')}"
+            reason = (
+                f"reviewer_same_or_invalid_family:{fam}"
+                if run.get("state") == "done"
+                else f"reviewer_infra_failed:{run.get('error') or run.get('state')}"
+            )
             seats.append({
                 "call_id": run.get("id"),
                 "family": fam,
@@ -257,8 +315,7 @@ def _run_review_seats(
             })
             break
         used_families.add(fam)
-        verdict = parse_verdict_json(str(run.get("answer") or ""))
-        seats.append({"call_id": run.get("id"), "family": fam, **verdict})
+        seats.append({"call_id": run.get("id"), "family": fam, **parse_verdict_json(str(run.get("answer") or ""))})
     return seats, infra_error
 
 
@@ -405,8 +462,7 @@ def review_direct_pr(
 
     ledger_file = Path(ledger_path) if ledger_path else None
     with _ledger_lock(ledger_file):
-        ledger = _load_ledger(ledger_file)
-        pr_key = f"{full_repo}#{pr_number}"
+        ledger, pr_key = _load_ledger(ledger_file), f"{full_repo}#{pr_number}"
         prev = ledger.get(pr_key) or {}
         if prev.get("rejected_sha") == head_sha:
             return {"ok": False, "approved": False, "reason": "rework_shopping_blocked", "head_sha": head_sha}
@@ -456,24 +512,27 @@ def review_direct_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review-direct")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--author-family", required=True, choices=CANONICAL_FAMILIES)
-    parser.add_argument("--alias", default="review_standard")
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--github-api", default="https://api.github.com")
-    parser.add_argument("--github-token-file", required=True)
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/direct_review_ledger.json")
-    parser.add_argument("--mirror-root", default=str(DEFAULT_MIRROR_ROOT))
+    arg_specs: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("--repo", {"required": True}),
+        ("--pr", {"type": int, "required": True}),
+        ("--author-family", {"required": True, "choices": CANONICAL_FAMILIES}),
+        ("--alias", {"default": "review_standard"}),
+        ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--github-api", {"default": "https://api.github.com"}),
+        ("--github-token-file", {"required": True}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}),
+        ("--agent-token-file", {"required": True}),
+        ("--ledger-file", {"default": "/var/lib/sovworks/qa/direct_review_ledger.json"}),
+        ("--mirror-root", {"default": str(DEFAULT_MIRROR_ROOT)}),
+    )
+    for flag, kw in arg_specs:
+        parser.add_argument(flag, **kw)
     args = parser.parse_args(argv)
 
-    enrolled = load_direct_review_repos(args.enrolled_repos)
     result = review_direct_pr(
         repo_slug=args.repo,
         pr_number=args.pr,
-        enrolled=enrolled,
+        enrolled=load_direct_review_repos(args.enrolled_repos),
         gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
         agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
         author_family=args.author_family,
