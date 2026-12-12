@@ -107,7 +107,7 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
                 gh=gh,
                 agent=agent_exc,
                 author_family="google",
-                candidate_families=("anthropic", "openai", "xai"),
+                candidate_families=("Anthropic", "OpenAI", "xai"),
                 ledger_path=Path(td) / "ledger3.json",
                 mirror_root=Path(td) / "no-mirrors",
             )

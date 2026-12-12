@@ -254,7 +254,10 @@ def _call_seat_with_failover(
         for raw_f in (run.get("family"), select.get("family")):
             if fam_val := str(raw_f or "").strip().lower():
                 failed_families.add(fam_val)
-        nxt = next((f for f in candidate_families if f not in (used_families | failed_families)), None)
+        nxt = next(
+            (fn for f in candidate_families if (fn := f.strip().lower()) and fn not in (used_families | failed_families)),
+            None,
+        )
         if not nxt:
             break
         select = {"family": nxt, "review_tier": "top"}
