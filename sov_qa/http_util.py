@@ -157,6 +157,11 @@ class GitHubClient:
                 return prs
         return prs
 
+    def list_prs_for_head(self, owner: str, repo: str, head_branch: str, *, state: str = "all") -> list[dict]:
+        q = urllib.parse.urlencode({"state": state, "head": f"{owner}:{head_branch}", "per_page": 20})
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls?{q}", use_etag=False)
+        return list(data or []) if isinstance(data, list) else []
+
     def get_pr(self, owner: str, repo: str, number: int) -> dict:
         _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")
         return dict(data or {})

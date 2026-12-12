@@ -158,6 +158,39 @@ def _enqueue_and_wait(gh: GitHubClient, owner: str, short: str, pr_number: int, 
                 print(f"[sov-qa] dequeue_pr warning: {exc}", file=sys.stderr)
 
 
+def _merge_via_queue(
+    gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str,
+    *, timeout_s: float, poll_s: float,
+) -> tuple[str | None, dict | None]:
+    mq_sha = _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, timeout_s=timeout_s, poll_s=poll_s)
+    return (mq_sha, None) if mq_sha else (None, {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha})
+
+
+def _merge_or_reconcile(
+    gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str, full_repo: str,
+    mirror_dir: str | Path, *, merge_cmd: list[str] | None, use_merge_queue: bool,
+    merge_queue_timeout_s: float, merge_queue_poll_s: float,
+) -> tuple[str | None, dict | None]:
+    if pr.get("merged") and pr.get("merge_commit_sha"):
+        return validate_sha(str(pr["merge_commit_sha"])), None
+    if merge_cmd:
+        rc, out = _run_hook(merge_cmd, sha=head_sha, repo=full_repo, cwd=Path(mirror_dir), timeout_s=60.0)
+        if rc == MERGE_REVOKED_EXIT_CODE:
+            return None, {"ok": False, "reason": "merge_revoked", "head_sha": head_sha, "detail": out}
+        if rc != 0:
+            return None, {"ok": False, "reason": f"merge_cmd_failed_rc_{rc}", "head_sha": head_sha, "detail": out}
+        return validate_sha(out.splitlines()[-1].strip()), None
+    if use_merge_queue:
+        return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
+    try:
+        merged = gh.merge_pr(owner, short, pr_number, sha=head_sha)
+    except HttpClientError as exc:
+        if exc.status in (405, 422) and "merge queue" in str(exc).lower():
+            return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
+        raise
+    return (validate_sha(str(merged["sha"])), None) if merged.get("merged") else (None, {"ok": False, "reason": "github_merge_refused", "head_sha": head_sha})
+
+
 def ship_pr(
     *, repo_slug: str, pr_number: int, enrolled: dict, gh: GitHubClient, mirror_dir: str | Path,
     required_checks: dict[str, set[int]], agile: AgileClient | None = None, story_id: str | None = None,
@@ -165,7 +198,7 @@ def ship_pr(
     provenance_dir: str | Path | None = None, use_merge_queue: bool = False,
     merge_queue_timeout_s: float = 300.0, merge_queue_poll_s: float = 5.0,
 ) -> dict:
-    """Gate, merge, deploy, smoke-verify live SHA, record provenance, and ONLY THEN mark delivered."""
+    """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo = f"{owner}/{short}"
     pr = gh.get_pr(owner, short, pr_number)
@@ -182,34 +215,15 @@ def ship_pr(
     if not checks_ok:
         return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": head_sha}
 
-    # 3. Merge PR (merge_cmd, GitHub Merge Queue, or direct squash with auto-fallback to Merge Queue on 405/422).
-    if merge_cmd:
-        rc, out = _run_hook(merge_cmd, sha=head_sha, repo=full_repo, cwd=Path(mirror_dir), timeout_s=60.0)
-        if rc == MERGE_REVOKED_EXIT_CODE:
-            return {"ok": False, "reason": "merge_revoked", "head_sha": head_sha, "detail": out}
-        if rc != 0:
-            return {"ok": False, "reason": f"merge_cmd_failed_rc_{rc}", "head_sha": head_sha, "detail": out}
-        merge_sha = validate_sha(out.splitlines()[-1].strip())
-    elif use_merge_queue:
-        mq_sha = _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
-        if not mq_sha:
-            return {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha}
-        merge_sha = mq_sha
-    else:
-        try:
-            merged = gh.merge_pr(owner, short, pr_number, sha=head_sha)
-        except HttpClientError as exc:
-            if exc.status in (405, 422) and "merge queue" in str(exc).lower():
-                mq_sha = _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
-                if not mq_sha:
-                    return {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha}
-                merge_sha = mq_sha
-            else:
-                raise
-        else:
-            if not merged.get("merged"):
-                return {"ok": False, "reason": "github_merge_refused", "head_sha": head_sha}
-            merge_sha = validate_sha(str(merged["sha"]))
+    # 3. Merge PR or reconcile already-merged PR after mid-ship crash.
+    reconciled_merge = bool(pr.get("merged") and pr.get("merge_commit_sha"))
+    merge_sha, merge_err = _merge_or_reconcile(
+        gh, owner, short, pr_number, pr, head_sha, full_repo, mirror_dir,
+        merge_cmd=merge_cmd, use_merge_queue=use_merge_queue,
+        merge_queue_timeout_s=merge_queue_timeout_s, merge_queue_poll_s=merge_queue_poll_s,
+    )
+    if merge_err is not None or merge_sha is None:
+        return merge_err or {"ok": False, "reason": "merge_failed", "head_sha": head_sha}
 
     # 4. Load .sovworks/deploy.toml at merge_sha (or explicit override).
     with tempfile.TemporaryDirectory(prefix="sov-ship-") as tmp:
@@ -265,7 +279,11 @@ def ship_pr(
             )
             delivery_id = delivery["id"]
             if review_id:
-                agile.rpc("record_review_merge", review_id=review_id, merge_sha=merge_sha, current_target_sha=head_sha)
+                try:
+                    agile.rpc("record_review_merge", review_id=review_id, merge_sha=merge_sha, current_target_sha=head_sha)
+                except HttpClientError as exc:
+                    if not (reconciled_merge and exc.status in (400, 409)):
+                        raise
             agile.rpc(
                 "record_observation", delivery_id=delivery_id, kind="observation", severity="info",
                 summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]} smoke={smoke_hash[:12]}",
@@ -284,9 +302,9 @@ def ship_pr(
                 provenance_error = str(exc)
 
     return {
-        "ok": True, "delivered": True, "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
-        "merge_sha": merge_sha, "story_id": resolved_story, "delivery_id": delivery_id, "smoke_output": smoke_out,
-        "provenance": provenance, "provenance_path": provenance_path, "provenance_error": provenance_error,
+        "ok": True, "delivered": True, "reconciled_merge": reconciled_merge, "repo": full_repo, "pr_number": pr_number,
+        "head_sha": head_sha, "merge_sha": merge_sha, "story_id": resolved_story, "delivery_id": delivery_id,
+        "smoke_output": smoke_out, "provenance": provenance, "provenance_path": provenance_path, "provenance_error": provenance_error,
     }
 
 

@@ -104,6 +104,65 @@ def _review_feedback(rev: dict) -> str:
     return "\n".join(line for line in lines if line)[:1500] or str(rev.get("reason") or "changes_requested")
 
 
+def select_active_sprint(sprints: list[dict], *, bound_sprint_id: str | None = None) -> tuple[dict | None, str]:
+    """Select the exact bound active sprint (or sole active sprint); fail closed on ambiguity or mismatch."""
+    active = [s for s in sprints if isinstance(s, dict) and s.get("status") == "active"]
+    if bound_sprint_id:
+        match = next((s for s in active if s.get("id") == bound_sprint_id), None)
+        return (match, "ok") if match is not None else (None, f"bound_sprint_not_active:{bound_sprint_id}")
+    if not active:
+        return None, "no_active_approved_sprint"
+    if len(active) > 1:
+        return None, "multiple_active_sprints"
+    return active[0], "ok"
+
+
+def _matching_review(agile: AgileClient, story_id: str, head_sha: str, statuses: tuple[str, ...]) -> tuple[str | None, str | None]:
+    try:
+        hist = agile.rpc("story_history", story_id=story_id)
+        for r in reversed((hist.get("reviews") or []) if isinstance(hist, dict) else []):
+            if isinstance(r, dict) and r.get("status") in statuses and r.get("target_sha") in (None, "", head_sha):
+                return r.get("id"), r.get("author_family")
+    except Exception:  # noqa: BLE001
+        return None, None
+    return None, None
+
+
+def _match_story_pr(cand: dict, branch_ref: str, full_repo: str) -> tuple[str, bool] | None:
+    head = cand.get("head") or {}
+    head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
+    head_sha = str(head.get("sha") or "")
+    if str(head.get("ref") or "") != branch_ref or head_repo != full_repo or not head_sha:
+        return None
+    is_merged = bool(cand.get("merged_at") or cand.get("merged")) and bool(cand.get("merge_commit_sha"))
+    if cand.get("state") == "closed" and not is_merged:
+        return None
+    return head_sha, is_merged
+
+
+def recover_story_pr(gh: GitHubClient, agile: AgileClient, owner: str, short: str, story_id: str) -> dict | None:
+    """Single canonical PR + review recovery (handles both open PRs and post-merge mid-ship crashes)."""
+    branch_ref, full_repo = f"story/{story_id[:12]}", f"{owner}/{short}".lower()
+    cands = list(gh.list_open_prs(owner, short, use_etag=False) or []) if hasattr(gh, "list_open_prs") else []
+    if hasattr(gh, "list_prs_for_head"):
+        cands.extend(gh.list_prs_for_head(owner, short, branch_ref, state="closed") or [])
+    for cand in cands:
+        matched = _match_story_pr(cand, branch_ref, full_repo)
+        if matched is None:
+            continue
+        head_sha, is_merged = matched
+        statuses = ("approved", "open", "claimed") if is_merged else ("open", "claimed")
+        rev_id, author_family = _matching_review(agile, story_id, head_sha, statuses)
+        return {
+            "ok": True, "pr_number": int(cand["number"]), "commit_sha": head_sha,
+            "review_id": rev_id, "merged": is_merged, "author_family": author_family,
+        }
+    return None
+
+
+already_delivered = _already_delivered
+
+
 def run_active_sprint(
     *,
     program_code: str,
@@ -131,6 +190,7 @@ def run_active_sprint(
     ci_timeout_s: float = 300.0,
     max_story_attempts: int = 2,
     require_bwrap: bool = True,
+    bound_sprint_id: str | None = None,
 ) -> dict:
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -142,10 +202,9 @@ def run_active_sprint(
     if oracle_contract_path:
         load_validated_contract(Path(oracle_contract_path))
     sprints = agile.rpc("list_sprints", program_code=program_code)
-    active = [s for s in sprints if s.get("status") == "active"]
-    if not active:
-        return {"ok": True, "idle": True, "reason": "no_active_approved_sprint"}
-    sprint = active[0]
+    sprint, sprint_reason = select_active_sprint(sprints, bound_sprint_id=bound_sprint_id)
+    if sprint is None:
+        return {"ok": sprint_reason == "no_active_approved_sprint", "idle": sprint_reason == "no_active_approved_sprint", "reason": sprint_reason}
     sprint_id = sprint["id"]
     stories = agile.rpc("list_sprint_stories", sprint_id=sprint_id)
     sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}
@@ -173,69 +232,52 @@ def run_active_sprint(
                 if story.get("status") == "backlog":
                     agile.rpc("transition_story", story_id=sid, new_status="ready")
                     story = {**story, "status": "ready"}
-                branch_ref = f"story/{sid[:12]}"
-                full_repo = f"{owner}/{short}"
-                open_pr = None
-                if story.get("status") == "in_review" and hasattr(gh_builder, "list_open_prs"):
-                    for cand in gh_builder.list_open_prs(owner, short, use_etag=False) or []:
-                        head = cand.get("head") or {}
-                        head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
-                        head_sha_cand = str(head.get("sha") or "")
-                        if str(head.get("ref") or "") == branch_ref and head_repo == full_repo.lower() and head_sha_cand:
-                            open_pr = cand
-                            break
+                recovered = recover_story_pr(gh_builder, agile, owner, short, sid) if story.get("status") == "in_review" else None
                 feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
-                for attempt in range(1, max(1, max_story_attempts) + 1):
-                    if attempt == 1 and open_pr is not None:
-                        pr_number = int(open_pr["number"])
-                        head_sha = str((open_pr.get("head") or {}).get("sha") or "")
-                        open_rev_id = None
-                        try:
-                            hist = agile.rpc("story_history", story_id=sid)
-                            for r in reversed((hist.get("reviews") or []) if isinstance(hist, dict) else []):
-                                if isinstance(r, dict) and r.get("status") in ("open", "claimed") and r.get("target_sha") in (None, "", head_sha):
-                                    open_rev_id = r.get("id")
-                                    break
-                        except Exception:  # noqa: BLE001
-                            open_rev_id = None
-                        auth = {"ok": True, "pr_number": pr_number, "commit_sha": head_sha, "review_id": open_rev_id}
-                    else:
-                        auth = author_story(
-                            story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
-                            agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
-                            require_bwrap=require_bwrap, initial_feedback=feedback,
-                        )
-                        if not auth.get("ok"):
-                            last_fail_reason = str(auth.get("reason") or "author_failed")
+                if recovered is not None and recovered.get("merged"):
+                    auth, pr_number = recovered, int(recovered["pr_number"])
+                    rev = {"approved": True, "author_family": recovered.get("author_family")}
+                else:
+                    for attempt in range(1, max(1, max_story_attempts) + 1):
+                        if attempt == 1 and recovered is not None:
+                            auth, pr_number = recovered, int(recovered["pr_number"])
+                        else:
+                            auth = author_story(
+                                story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
+                                agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
+                                require_bwrap=require_bwrap, initial_feedback=feedback,
+                            )
+                            if not auth.get("ok"):
+                                last_fail_reason = str(auth.get("reason") or "author_failed")
+                                break
+                            raw_pr = auth.get("pr_number")
+                            pr_number = int(raw_pr) if raw_pr is not None else None
+                            if pr_number is None:
+                                last_fail_reason = "missing_pr_number"
+                                break
+                            story = {**story, "status": "in_review"}
+                        sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+                        if not sync_ok:
+                            return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
+                        ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
+                        if not ci_ok:
+                            last_fail_reason, feedback, rev = "ci_failed", ci_detail, None
+                            continue
+                        rev = None
+                        for _rev_try in range(2):
+                            rev = review_pr(
+                                repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
+                                agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"), reviewer_id=reviewer_id, ledger_path=ledger_path,
+                            )
+                            if rev.get("approved") or not rev.get("retryable"):
+                                break
+                        assert rev is not None
+                        if rev.get("approved"):
                             break
-                        raw_pr = auth.get("pr_number")
-                        pr_number = int(raw_pr) if raw_pr is not None else None
-                        if pr_number is None:
-                            last_fail_reason = "missing_pr_number"
+                        last_fail_reason = str(rev.get("reason") or "changes_requested")
+                        if rev.get("retryable") or attempt >= max(1, max_story_attempts):
                             break
-                        story = {**story, "status": "in_review"}
-                    sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
-                    if not sync_ok:
-                        return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
-                    ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
-                    if not ci_ok:
-                        last_fail_reason, feedback, rev = "ci_failed", ci_detail, None
-                        continue
-                    rev = None
-                    for _rev_try in range(2):
-                        rev = review_pr(
-                            repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
-                            agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"), reviewer_id=reviewer_id, ledger_path=ledger_path,
-                        )
-                        if rev.get("approved") or not rev.get("retryable"):
-                            break
-                    assert rev is not None
-                    if rev.get("approved"):
-                        break
-                    last_fail_reason = str(rev.get("reason") or "changes_requested")
-                    if rev.get("retryable") or attempt >= max(1, max_story_attempts):
-                        break
-                    feedback = _review_feedback(rev)
+                        feedback = _review_feedback(rev)
                 if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
                     if pr_number is not None:
                         gh_builder.add_labels(owner, short, pr_number, ["needs-mark"])
@@ -253,18 +295,18 @@ def run_active_sprint(
             if not sync_ok:
                 return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
 
-            oracle_res = None
             cur_code = _story_code(story.get("title"))
-            if uat_url:
-                deferred_codes = sprint_codes - verified_codes - ({cur_code} if cur_code else set())
-                oracle_res = run_oracle(
-                    repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=rev_agent, agile=rev_agile,
-                    story_id=sid, delivery_id=delivery_id, author_family=author_family,
-                    plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
-                    deferred_story_codes=deferred_codes or None,
-                )
-                if not oracle_res.get("ok") or not oracle_res.get("passed"):
-                    return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
+            if not uat_url:
+                return _pause(agile, sprint_id, sid, "verification_incomplete_no_uat_url", processed, pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
+            deferred_codes = sprint_codes - verified_codes - ({cur_code} if cur_code else set())
+            oracle_res = run_oracle(
+                repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=rev_agent, agile=rev_agile,
+                story_id=sid, delivery_id=delivery_id, author_family=author_family,
+                plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
+                deferred_story_codes=deferred_codes or None,
+            )
+            if not oracle_res.get("ok") or not oracle_res.get("passed"):
+                return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             agile.rpc("transition_story", story_id=sid, new_status="verified")
             if cur_code:

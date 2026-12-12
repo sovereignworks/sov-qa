@@ -449,6 +449,7 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                 mock.patch("sov_qa.loop._wait_for_ci", return_value=(True, "ok")),
                 mock.patch("sov_qa.loop.review_pr", side_effect=retry_rev) as m_rev,
                 mock.patch("sov_qa.loop.ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "b" * 40, "delivery_id": "d-1"}) as m_ship,
+                mock.patch("sov_qa.loop.run_oracle", return_value={"ok": True, "passed": True}),
             ):
                 rev_agile_client = mock.Mock()
                 loop_res = run_active_sprint(
@@ -456,6 +457,7 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                     push_url=str(remote), enrolled=enrolled, agent=mock.Mock(), agile=fake_agile,
                     agile_reviewer=rev_agile_client, mirror_sync_cmd=[sys.executable, "-c", "pass"],
                     gh_builder=mock.Mock(), gh_reviewer=mock.Mock(), review_app_id=6105695,
+                    uat_url="http://127.0.0.1:9999",
                 )
             self.assertTrue(loop_res["ok"], loop_res)
             self.assertEqual(auth_calls["n"], 1)
