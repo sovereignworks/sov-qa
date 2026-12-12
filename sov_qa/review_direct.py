@@ -10,7 +10,13 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from .http_util import AgentClient, GitHubClient, load_token_file, validate_sha
+from .http_util import (
+    AgentClient,
+    GitHubClient,
+    HttpClientError,
+    load_token_file,
+    validate_sha,
+)
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     load_required_skill,
@@ -211,6 +217,18 @@ def _select_for_seat(
     return {"family": next_fam, "review_tier": "top"}
 
 
+def _invoke_agent_safe(agent: AgentClient, payload: dict) -> dict:
+    try:
+        return agent.call_and_wait(payload)
+    except (HttpClientError, TimeoutError) as exc:
+        return {
+            "id": None,
+            "state": "failed",
+            "family": str((payload.get("select") or {}).get("family") or "").strip().lower(),
+            "error": str(exc),
+        }
+
+
 def _call_seat_with_failover(
     agent: AgentClient,
     base_payload: dict,
@@ -221,13 +239,16 @@ def _call_seat_with_failover(
     failed_families: set[str],
     candidate_families: tuple[str, ...],
 ) -> tuple[dict, str]:
-    select = _select_for_seat(
-        seat_idx,
-        alias=primary_alias,
-        used_families=used_families | failed_families,
-        candidate_families=candidate_families,
-    )
-    run = agent.call_and_wait({**base_payload, "select": select})
+    try:
+        select = _select_for_seat(
+            seat_idx,
+            alias=primary_alias,
+            used_families=used_families | failed_families,
+            candidate_families=candidate_families,
+        )
+    except RuntimeError as exc:
+        return {"id": None, "state": "failed", "family": "", "error": str(exc)}, ""
+    run = _invoke_agent_safe(agent, {**base_payload, "select": select})
     while run.get("state") != "done":
         for raw_f in (run.get("family"), select.get("family")):
             if fam_val := str(raw_f or "").strip().lower():
@@ -236,7 +257,7 @@ def _call_seat_with_failover(
         if not nxt:
             break
         select = {"family": nxt, "review_tier": "top"}
-        run = agent.call_and_wait({**base_payload, "select": select})
+        run = _invoke_agent_safe(agent, {**base_payload, "select": select})
     return run, str(run.get("family") or "").strip().lower()
 
 
@@ -253,10 +274,7 @@ def _run_review_seats(
     primary_alias: str | None,
     candidate_families: tuple[str, ...],
 ) -> tuple[list[dict], bool]:
-    seats: list[dict] = []
-    used_families: set[str] = {author_family}
-    failed_families: set[str] = set()
-    infra_error = False
+    seats, used_families, failed_families, infra_error = [], {author_family}, set(), False
     base_payload: dict = {
         "prompt": prompt,
         "input_tiers": ["external_ok"],
@@ -440,8 +458,7 @@ def review_direct_pr(
 
     ledger_file = Path(ledger_path) if ledger_path else None
     with _ledger_lock(ledger_file):
-        ledger = _load_ledger(ledger_file)
-        pr_key = f"{full_repo}#{pr_number}"
+        ledger, pr_key = _load_ledger(ledger_file), f"{full_repo}#{pr_number}"
         prev = ledger.get(pr_key) or {}
         if prev.get("rejected_sha") == head_sha:
             return {"ok": False, "approved": False, "reason": "rework_shopping_blocked", "head_sha": head_sha}

@@ -87,6 +87,64 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
             self.assertEqual(res_down["reason"], "reviewer_infra_failure")
             gh.create_check_run.assert_not_called()
 
+            # Real HttpClientError(429) and TimeoutError exceptions also fail over cleanly!
+            gh.reset_mock()
+            agent_exc = mock.Mock(spec=AgentClient)
+            agent_exc.call_and_wait.side_effect = [
+                HttpClientError(429, "rate_limited"),
+                TimeoutError("agent poll timed out"),
+                {
+                    "id": "c-xai-ok",
+                    "state": "done",
+                    "family": "xai",
+                    "answer": json.dumps({"verdict": "APPROVE", "summary": "OK after 429+timeout", "findings": []}),
+                },
+            ]
+            res_exc = review_direct_pr(
+                repo_slug="sovereignworks/sov-pub-kit",
+                pr_number=21,
+                enrolled=enrolled,
+                gh=gh,
+                agent=agent_exc,
+                author_family="google",
+                candidate_families=("anthropic", "openai", "xai"),
+                ledger_path=Path(td) / "ledger3.json",
+                mirror_root=Path(td) / "no-mirrors",
+            )
+            self.assertTrue(res_exc["approved"], res_exc)
+            self.assertEqual(res_exc["reviewer_families"], ["xai"])
+
+            # 2-seat review where Seat 1 fails over and exhausts remaining families returns retryable infra_error (not RuntimeError!)
+            gh.reset_mock()
+            gh.list_pr_file_patches.return_value = [
+                {"filename": "codex_app/api/auth.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}
+            ]
+            agent_2seat = mock.Mock(spec=AgentClient)
+            agent_2seat.call_and_wait.side_effect = [
+                {"id": "c-a-down", "state": "failed", "family": "anthropic", "error": "OAuth revoked"},
+                {
+                    "id": "c-o-ok",
+                    "state": "done",
+                    "family": "openai",
+                    "answer": json.dumps({"verdict": "APPROVE", "summary": "Seat 1 OK", "findings": []}),
+                },
+            ]
+            res_2seat = review_direct_pr(
+                repo_slug="sovereignworks/sov-pub-kit",
+                pr_number=21,
+                enrolled=enrolled,
+                gh=gh,
+                agent=agent_2seat,
+                author_family="google",
+                candidate_families=("anthropic", "openai"),
+                ledger_path=Path(td) / "ledger4.json",
+                mirror_root=Path(td) / "no-mirrors",
+            )
+            self.assertFalse(res_2seat["approved"])
+            self.assertTrue(res_2seat["retryable"])
+            self.assertEqual(res_2seat["reason"], "reviewer_infra_failure")
+            gh.create_check_run.assert_not_called()
+
     def test_post_merge_crash_and_deploy_smoke_failure_injection_boundaries(self) -> None:
         enrolled = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}
         merged_pr = {
