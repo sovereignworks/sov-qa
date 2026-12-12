@@ -9,6 +9,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from .http_util import (
     AgentClient,
@@ -508,7 +509,7 @@ def review_direct_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review-direct")
-    for flag, kw in (
+    arg_specs: tuple[tuple[str, dict[str, Any]], ...] = (
         ("--repo", {"required": True}),
         ("--pr", {"type": int, "required": True}),
         ("--author-family", {"required": True, "choices": CANONICAL_FAMILIES}),
@@ -520,15 +521,15 @@ def main(argv: list[str] | None = None) -> int:
         ("--agent-token-file", {"required": True}),
         ("--ledger-file", {"default": "/var/lib/sovworks/qa/direct_review_ledger.json"}),
         ("--mirror-root", {"default": str(DEFAULT_MIRROR_ROOT)}),
-    ):
+    )
+    for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)
     args = parser.parse_args(argv)
 
-    enrolled = load_direct_review_repos(args.enrolled_repos)
     result = review_direct_pr(
         repo_slug=args.repo,
         pr_number=args.pr,
-        enrolled=enrolled,
+        enrolled=load_direct_review_repos(args.enrolled_repos),
         gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
         agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
         author_family=args.author_family,
