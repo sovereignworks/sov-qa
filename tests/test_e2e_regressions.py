@@ -128,13 +128,27 @@ class TestE2ERegressions(unittest.TestCase):
             state["stale_rework"] = False
 
             marker = Path(td) / "synced"
-            res = run_active_sprint(
+            # Without uat_url, loop MUST pause fail-closed instead of falsely marking story verified
+            res_no_uat = run_active_sprint(
                 program_code="P1", repo_slug="sov-canary", mirror_dir=td, push_url="https://example.invalid/x.git",
                 enrolled=enrolled, agent=agent, agile=agile, gh_builder=GitHubClient("t"), gh_reviewer=GitHubClient("t"),
                 review_app_id=6105695, mirror_sync_cmd=["touch", str(marker)], uat_url=None,
             )
-            self.assertTrue(res["ok"], res)
+            self.assertFalse(res_no_uat["ok"], res_no_uat)
+            self.assertEqual(res_no_uat["reason"], "verification_incomplete_no_uat_url")
+            self.assertEqual(state["transitions"], [])
             self.assertTrue(marker.is_file())
+
+            # With uat_url and passing Oracle, story transitions cleanly to verified
+            from unittest import mock
+
+            with mock.patch("sov_qa.loop.run_oracle", return_value={"ok": True, "passed": True}):
+                res = run_active_sprint(
+                    program_code="P1", repo_slug="sov-canary", mirror_dir=td, push_url="https://example.invalid/x.git",
+                    enrolled=enrolled, agent=agent, agile=agile, gh_builder=GitHubClient("t"), gh_reviewer=GitHubClient("t"),
+                    review_app_id=6105695, mirror_sync_cmd=["touch", str(marker)], uat_url="http://127.0.0.1:9999",
+                )
+            self.assertTrue(res["ok"], res)
             self.assertEqual(state["transitions"], ["verified"])
             self.assertEqual(res["processed"][0]["delivery_id"], "d1")
 
@@ -447,12 +461,14 @@ class TestE2ERegressions(unittest.TestCase):
             mock.patch.object(loop_mod, "_wait_for_ci", return_value=(True, "ci_passed")),
             mock.patch.object(loop_mod, "review_pr", return_value={"ok": True, "approved": True, "author_family": "openai"}) as m_rev,
             mock.patch.object(loop_mod, "ship_pr", return_value={"delivered": True, "merge_sha": "d" * 40, "delivery_id": "del1"}),
+            mock.patch.object(loop_mod, "run_oracle", return_value={"ok": True, "passed": True}),
         ):
             res = loop_mod.run_active_sprint(
                 program_code="CANARY", repo_slug="sov-canary", mirror_dir="/tmp",
                 push_url="https://github.com/sovereignworks/sov-canary.git",
                 enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
                 agent=object(), agile=StubAgile(), gh_builder=StubGh(), gh_reviewer=StubGh(), review_app_id=6105695,  # type: ignore[arg-type]
+                uat_url="http://127.0.0.1:9999",
             )
         self.assertTrue(res["ok"], res)
         self.assertEqual(m_rev.call_args.kwargs["pr_number"], 42)

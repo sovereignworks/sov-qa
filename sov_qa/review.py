@@ -102,8 +102,8 @@ def _normalize_finding(item: object) -> tuple[str, bool]:
         evidence = str(item.get("evidence") or item.get("repro") or "").strip()
         if not issue:
             issue = json.dumps(item, sort_keys=True)
-        grounded = len(evidence) >= 4 and len(issue) >= 4
         text = f"{issue} [evidence: {evidence}]" if evidence else issue
+        grounded = bool(len(issue) >= 4 and evidence and _EVIDENCE_RE.search(f"{evidence} {issue}"))
         return text[:500], grounded
     text = str(item or "").strip()[:500]
     return text, bool(text and _EVIDENCE_RE.search(text))

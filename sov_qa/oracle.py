@@ -119,6 +119,11 @@ def load_uat_auth(path: str | Path) -> dict[str, str]:
     return {"login_path": login_path, "username": username, "password": password}
 
 
+def _missing_expectation(chk: dict, contains: list[str]) -> list[str]:
+    has_any = chk.get("expect_status") is not None or bool(contains) or bool(chk.get("expect_json_keys")) or bool(chk.get("expect_json_subset"))
+    return [] if has_any else ["missing_expectation"]
+
+
 def replay_qa_plan(
     plan: dict, base_url: str, *, timeout_s: float = 15.0, uat_auth: dict[str, str] | None = None,
 ) -> dict:
@@ -137,9 +142,7 @@ def replay_qa_plan(
         if not isinstance(raw_path, str) or not raw_path.strip():
             results.append({"name": name, "ok": False, "error": "missing_path"})
             continue
-        path = raw_path.strip()
-        if not path.startswith("/"):
-            path = "/" + path
+        path = raw_path.strip() if raw_path.strip().startswith("/") else "/" + raw_path.strip()
         payload_obj = chk.get("json")
         if chk.get("use_uat_auth"):
             if uat_auth is None:
@@ -187,6 +190,7 @@ def replay_qa_plan(
                 contains.extend(val)
             else:
                 errs.append(f"invalid {field}")
+        errs.extend(_missing_expectation(chk, contains))
         for needle in contains:
             if needle not in raw:
                 errs.append(f"missing substring {needle!r}")
@@ -435,7 +439,11 @@ def run_oracle(
             call_id=str(run.get("id") or ""), deferred_story_codes=deferred_story_codes,
         )
 
-    replay_ok = (bool(freeze_res and freeze_res["frozen"])) if plan_out else True
+    replay_ok = (
+        bool(freeze_res and freeze_res["frozen"]) if plan_out
+        else bool(replay_qa_plan(parsed["qa_plan"], uat_url, uat_auth=uat_auth)["ok"]) if parsed["qa_plan"]["checks"]
+        else contract_update is not None
+    )
     contract_ok = (
         bool(contract_update["eval_ok"]) and not bool(contract_update.get("needs_human_review"))
     ) if contract_update is not None else True
