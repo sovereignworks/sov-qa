@@ -163,13 +163,15 @@ class GitHubClient:
         return list(data or []) if isinstance(data, list) else []
 
     def get_pr(self, owner: str, repo: str, number: int) -> dict:
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")
-        return dict(data or {})
+        return dict(self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")[1] or {})
+
+    def list_pr_reviews(self, owner: str, repo: str, number: int) -> list[dict]:
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/reviews?per_page=100")
+        return [r for r in (data or []) if isinstance(r, dict)]
 
     def get_commit(self, owner: str, repo: str, sha: str) -> dict:
         validate_sha(sha)
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}")
-        return dict(data or {})
+        return dict(self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}")[1] or {})
 
     def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
         return [

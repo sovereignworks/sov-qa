@@ -19,6 +19,15 @@ RECURSIVE_SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".ruff_ca
 # Skipped ONLY at repo root so nested package dirs like pkg/build/ or pkg/dist/ cannot evade gates.
 ROOT_SKIP_DIRS = frozenset({".venv", "venv", "node_modules", "build", "dist"})
 
+HUMAN_GATE_APPROVERS = frozenset({"markcromwell"})
+GATE_CONFIG_EXACT = frozenset({
+    "sov_budget.toml", "sov-program.toml", "complexipy-snapshot.json", "complexipy.toml",
+    ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
+    "setup.cfg", "tach.toml", "codeowners", "scripts/quality_gate.py",
+})
+GATE_CONFIG_PREFIXES = (".github/workflows/", ".github/codeowners", ".sovworks/", ".sov-qa/", "rules/", "skills/")
+PYPROJECT_GATE_KEYS = ("ruff", "pyright", "complexipy", "pytest", "sov", "tach", "mypy")
+
 DEFAULT_BUDGET: dict[str, Any] = {
     "schema_version": 1,
     "mode": "capability_budget",
@@ -391,12 +400,59 @@ def check_quality_gate(
     }
 
 
+def _gate_tamper_label(raw: str, patch: str) -> str | None:
+    if not raw:
+        return None
+    low = raw.replace("\\", "/").lstrip("/").lower()
+    if low in GATE_CONFIG_EXACT or any(low.startswith(p) for p in GATE_CONFIG_PREFIXES):
+        return raw
+    if low == "pyproject.toml" and (not patch or any(f"tool.{k}" in patch.lower() or f"[{k}]" in patch.lower() for k in PYPROJECT_GATE_KEYS)):
+        return "pyproject.toml:gate_config"
+    return None
+
+
+def find_gate_tamper_paths(items: list[dict[str, Any]] | list[str]) -> list[str]:
+    """Return sorted gate/budget/quality/CI config paths touched by a PR diff or file list."""
+    found: set[str] = set()
+    for it in items:
+        names = (it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or ""))
+        patch = "" if isinstance(it, str) else str(it.get("patch") or "")
+        found.update(lbl for n in names if (lbl := _gate_tamper_label(n, patch)))
+    return sorted(found)
+
+
+def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
+    proc = subprocess.run(["git", "show", f"{ref}:pyproject.toml"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {}
+    tools = tomllib.loads(proc.stdout).get("tool") or {}
+    return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
+
+
+def check_gate_tamper(
+    repo_dir: str | Path, base_ref: str, head_ref: str = "HEAD", *, human_approved_by: str = "",
+) -> dict[str, Any]:
+    """Fail closed if git diff base_ref...head_ref modifies gate/budget/quality/CI config without human approval."""
+    root = Path(repo_dir).resolve()
+    proc = subprocess.run(["git", "diff", "--name-status", f"{base_ref}...{head_ref}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
+    if proc.returncode != 0:
+        return {"ok": False, "reason": "gate_guard_git_diff_failed", "tampered_files": []}
+    paths = [p for ln in proc.stdout.splitlines() if ln.strip() for p in ln.split("\t")[1:]]
+    tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
+    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and (
+        _load_git_pyproject_gates(root, base_ref) != _load_git_pyproject_gates(root, head_ref)
+    ):
+        tampered.append("pyproject.toml:gate_config")
+    approver = human_approved_by.strip().lower()
+    if tampered and approver not in HUMAN_GATE_APPROVERS:
+        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered))}
+    return {"ok": True, "reason": "human_approved_gate_edit" if tampered else "clean", "approved_by": approver or None, "tampered_files": sorted(set(tampered))}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-quality-gate")
-    parser.add_argument("--repo", default=".")
-    parser.add_argument("--with-complexipy", action="store_true")
-    parser.add_argument("--diff", dest="diff_ref", default=None)
-    parser.add_argument("--with-format", action="store_true")
+    for flag, kw in (("--repo", {"default": "."}), ("--with-complexipy", {"action": "store_true"}), ("--diff", {"dest": "diff_ref", "default": None}), ("--with-format", {"action": "store_true"})):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     report = check_quality_gate(
         args.repo,

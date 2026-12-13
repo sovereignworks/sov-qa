@@ -260,19 +260,22 @@ def _exit_code(report: dict[str, Any], fail_on: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="SovWorks forensic execution-trace & diff auditor")
-    p.add_argument("--db", default="/var/lib/sovworks/agent/ledger.sqlite")
-    p.add_argument("--traces-dir", default="")
-    p.add_argument("--story", default="")
-    p.add_argument("--run", default="")
-    p.add_argument("--repo", default="")
-    p.add_argument("--last", type=int, default=50)
-    p.add_argument("--markdown", action="store_true")
-    p.add_argument("--out", default="")
-    p.add_argument("--judge", action="store_true")
-    p.add_argument("--judge-family", default="anthropic")
-    p.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    p.add_argument("--agent-token-file", default="/etc/sovworks/agent_token_review")
-    p.add_argument("--fail-on", choices=("none", "high", "medium"), default="none")
+    for flag, kw in (
+        ("--db", {"default": "/var/lib/sovworks/agent/ledger.sqlite"}),
+        ("--traces-dir", {"default": ""}),
+        ("--story", {"default": ""}),
+        ("--run", {"default": ""}),
+        ("--repo", {"default": ""}),
+        ("--last", {"type": int, "default": 50}),
+        ("--markdown", {"action": "store_true"}),
+        ("--out", {"default": ""}),
+        ("--judge", {"action": "store_true"}),
+        ("--judge-family", {"default": "anthropic"}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}),
+        ("--agent-token-file", {"default": "/etc/sovworks/agent_token_review"}),
+        ("--fail-on", {"choices": ("none", "high", "medium"), "default": "none"}),
+    ):
+        p.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = p.parse_args(argv)
     traces = Path(args.traces_dir) if args.traces_dir else (Path(args.db).parent / "traces")
     runs = load_runs_from_db(args.db, story_id=args.story or None, run_id=args.run or None, repo=args.repo or None, limit=args.last)

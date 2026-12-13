@@ -188,15 +188,13 @@ def check_red_green(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-red-green")
-    parser.add_argument("--repo", default=".")
-    parser.add_argument("--base", required=True)
-    parser.add_argument("--head", default="HEAD")
-    parser.add_argument("--timeout-s", type=float, default=120.0)
-    parser.add_argument("--test-cmd", nargs=argparse.REMAINDER, required=True)
+    for flag, kw in (
+        ("--repo", {"default": "."}), ("--base", {"required": True}), ("--head", {"default": "HEAD"}),
+        ("--timeout-s", {"type": float, "default": 120.0}), ("--test-cmd", {"nargs": argparse.REMAINDER, "required": True}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
-    cmd = list(args.test_cmd)
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
+    cmd = list(args.test_cmd[1:] if args.test_cmd and args.test_cmd[0] == "--" else args.test_cmd)
     if not cmd:
         print("empty --test-cmd", file=sys.stderr)
         return 2
