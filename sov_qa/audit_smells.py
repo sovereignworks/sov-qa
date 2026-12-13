@@ -67,9 +67,7 @@ def _step_thrash_event(
 
 
 def check_thrashing(run_id: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    calls_by_ref: dict[str, tuple[str, str]] = {}
-    streaks: Counter[tuple[str, str]] = Counter()
-    max_streaks: Counter[tuple[str, str]] = Counter()
+    calls_by_ref, streaks, max_streaks = {}, Counter(), Counter()
     for ev in events:
         _step_thrash_event(ev, calls_by_ref, streaks, max_streaks)
     return [
@@ -110,10 +108,7 @@ def _has_passing_test_after_edits(events: list[dict[str, Any]]) -> bool:
 
 
 def _has_positive_pass_claim(answer: str) -> bool:
-    for clause in re.split(r"[.!?\n;]+", answer):
-        if _PASS_CLAIM_RE.search(clause) and not _CLAUSE_NEG_RE.search(clause):
-            return True
-    return False
+    return any(_PASS_CLAIM_RE.search(c) and not _CLAUSE_NEG_RE.search(c) for c in re.split(r"[.!?\n;]+", answer))
 
 
 def check_unverified_claim(run: dict[str, Any], events: list[dict[str, Any]]) -> list[dict[str, Any]]:

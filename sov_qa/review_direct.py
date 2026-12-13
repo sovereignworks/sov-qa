@@ -19,6 +19,8 @@ from .http_util import (
 )
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
+    find_gate_tamper_paths,
+    latest_human_gate_approver,
     load_required_skill,
     parse_repo_slug,
     required_reviewer_families,
@@ -93,12 +95,12 @@ def _assert_direct_pr_eligible(pr: dict) -> None:
     if pr.get("draft") is True:
         raise ValueError("pr_is_draft")
     login = str((pr.get("user") or {}).get("login") or "").strip().lower()
-    if any(tok in login for tok in _FACTORY_LOGIN_TOKENS):
-        raise PermissionError("factory_pr_must_use_review_pr")
     head_ref = str((pr.get("head") or {}).get("ref") or "").strip().lower()
-    if "sovworks-builder" in login and head_ref.startswith(_FACTORY_BRANCH_PREFIXES):
-        raise PermissionError("factory_pr_must_use_review_pr")
-    if _CALL_TRAILER_RE.search(str(pr.get("body") or "")):
+    if (
+        any(tok in login for tok in _FACTORY_LOGIN_TOKENS)
+        or ("sovworks-builder" in login and head_ref.startswith(_FACTORY_BRANCH_PREFIXES))
+        or _CALL_TRAILER_RE.search(str(pr.get("body") or ""))
+    ):
         raise PermissionError("factory_pr_must_use_review_pr")
 
 
@@ -192,13 +194,10 @@ def _direct_prompt(
         parts.append("Review the real files on disk and run the repo test suite inside your read-only workspace.")
     else:
         parts.append(f"PR Diff:\n{diff_text}")
-    parts.extend([
-        end_tag,
-        (
-            'Reply ONLY with JSON: {"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", '
-            '"findings": [{"issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
-        ),
-    ])
+    parts.append(
+        f'{end_tag}\nReply ONLY with JSON: {{"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", '
+        '"findings": [{"issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
+    )
     return "\n".join(parts)
 
 
@@ -363,8 +362,7 @@ def _record_retryable(
     with _ledger_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
         entry = dict(ledger.get(pr_key) or {})
-        retries = dict(entry.get("retryable_by_sha") or {})
-        retries[head_sha] = int(retries.get(head_sha, 0)) + 1
+        retries = {**dict(entry.get("retryable_by_sha") or {}), head_sha: int((entry.get("retryable_by_sha") or {}).get(head_sha, 0)) + 1}
         ledger[pr_key] = {**entry, "retryable_by_sha": retries}
         _save_ledger(ledger_file, ledger)
     return _retryable_result(reason, full_repo, pr_number, head_sha, clean_author, seats)
@@ -405,10 +403,9 @@ def _record_check_and_ledger(
         if not approved:
             prev_attempts = int((ledger.get(pr_key) or {}).get("attempts", 0))
             ledger[pr_key] = {"rejected_sha": head_sha, "attempts": prev_attempts + 1, "findings": all_findings[:25]}
-            _save_ledger(ledger_file, ledger)
-        elif pr_key in ledger:
+        else:
             ledger.pop(pr_key, None)
-            _save_ledger(ledger_file, ledger)
+        _save_ledger(ledger_file, ledger)
 
 
 def _resolve_alias(alias: str | None, needed: int) -> str | None:
@@ -426,6 +423,10 @@ def _retryable_reason(
     if changed_lines is not None and not _filter_rereview_seats(seats, changed_lines=changed_lines, prior_files=prior_files):
         return "out_of_scope_rereview_findings"
     return None
+
+
+def _has_human_gate_approval(gh: GitHubClient, owner: str, short: str, pr_number: int, head_sha: str) -> bool:
+    return bool(latest_human_gate_approver(gh.list_pr_reviews(owner, short, pr_number), head_sha))
 
 
 def review_direct_pr(
@@ -452,6 +453,11 @@ def review_direct_pr(
     head_sha = validate_sha(str(pr["head"]["sha"]))
     patches = gh.list_pr_file_patches(owner, short, pr_number)
     files, policy_paths = _collect_policy_paths(patches)
+    tampered = find_gate_tamper_paths(patches)
+    if tampered and not _has_human_gate_approval(gh, owner, short, pr_number, head_sha):
+        summary = f"Gate/budget/CI config self-edit blocked (requires @markcromwell approval on `{head_sha[:12]}`): {', '.join(tampered)}"
+        gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Gate config self-edit requires human approval", summary=summary)
+        return {"ok": False, "approved": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": tampered, "head_sha": head_sha}
 
     ledger_file = Path(ledger_path) if ledger_path else None
     pr_key = f"{full_repo}#{pr_number}"

@@ -12,7 +12,15 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from .ast_metrics import analyze_python_file, find_duplicate_clones
+from .ast_metrics import (
+    HUMAN_GATE_APPROVERS,  # noqa: F401
+    analyze_python_file,
+    check_gate_tamper,  # noqa: F401
+    find_duplicate_clones,
+    find_gate_tamper_paths,  # noqa: F401
+    github_pr_human_approver,  # noqa: F401
+    latest_human_gate_approver,  # noqa: F401
+)
 
 # Skipped anywhere (VCS / Python bytecode / tool caches).
 RECURSIVE_SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".ruff_cache"})
@@ -393,10 +401,8 @@ def check_quality_gate(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-quality-gate")
-    parser.add_argument("--repo", default=".")
-    parser.add_argument("--with-complexipy", action="store_true")
-    parser.add_argument("--diff", dest="diff_ref", default=None)
-    parser.add_argument("--with-format", action="store_true")
+    for flag, kw in (("--repo", {"default": "."}), ("--with-complexipy", {"action": "store_true"}), ("--diff", {"dest": "diff_ref", "default": None}), ("--with-format", {"action": "store_true"})):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     report = check_quality_gate(
         args.repo,

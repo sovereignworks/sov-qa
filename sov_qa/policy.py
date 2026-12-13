@@ -10,7 +10,14 @@ import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .quality_gate import check_quality_gate
+from .quality_gate import (
+    HUMAN_GATE_APPROVERS,  # noqa: F401
+    check_gate_tamper,
+    check_quality_gate,
+    find_gate_tamper_paths,  # noqa: F401
+    github_pr_human_approver,
+    latest_human_gate_approver,  # noqa: F401
+)
 
 # Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.
 INTERNAL_FORBIDDEN_REPOS = frozenset({
@@ -40,10 +47,16 @@ PROTECTED_EXACT = frozenset({
     "complexipy-snapshot.json",
     "complexipy.toml",
     ".complexipy.toml",
+    "ruff.toml",
+    ".ruff.toml",
+    "pyrightconfig.json",
+    ".flake8",
     "AGENTS.md",
     "tach.toml",
     "CODEOWNERS",
+    "docs/CODEOWNERS",
     ".gitattributes",
+    "scripts/quality_gate.py",
 })
 
 # Sensitive paths requiring 2 distinct non-author model families in review.
@@ -239,6 +252,18 @@ def _count_lines(path: Path) -> int:
         return sum(1 for line in handle if (s := line.strip()) and not s.startswith("#"))
 
 
+def _ci_gate_tamper_violations(root: Path) -> list[str]:
+    base = os.environ.get("SOV_GATE_GUARD_BASE", "").strip()
+    ws, bref = os.environ.get("GITHUB_WORKSPACE", "").strip(), os.environ.get("GITHUB_BASE_REF", "").strip()
+    if not base and os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref and (root / ".git").exists() and (not ws or root == Path(ws).resolve()):
+        base = f"origin/{bref}"
+    if not base:
+        return []
+    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver())
+    tampered = [str(x) for x in (rep.get("tampered_files") or [])]
+    return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(tampered) or 'diff_error'}"]
+
+
 def check_size_gate(
     repo_dir: str | Path,
     *,
@@ -248,27 +273,18 @@ def check_size_gate(
 ) -> dict:
     """Enforce sov_budget.toml (SOTA AST statement/capability gate) or legacy sov-program.toml caps."""
     root = Path(repo_dir).resolve()
-    if (
-        (root / "sov_budget.toml").is_file()
-        and hard_max_file is None
-        and hard_max_src is None
-        and hard_max_test is None
-    ):
-        return check_quality_gate(root)
+    tamper_viol = _ci_gate_tamper_violations(root)
+    if (root / "sov_budget.toml").is_file() and hard_max_file is None and hard_max_src is None and hard_max_test is None:
+        rep = check_quality_gate(root)
+        return {**rep, "violations": [*rep["violations"], *tamper_viol], "ok": not (rep["violations"] or tamper_viol)}
     cfg = load_program_config(root)
     limits = dict(cfg["limits"])
-    if cfg["name"] == "sov-qa" or (root / "sov_qa").is_dir():
-        hard_max_file = 500 if hard_max_file is None else hard_max_file
-        hard_max_src = 3000 if hard_max_src is None else hard_max_src
-        hard_max_test = 2000 if hard_max_test is None else hard_max_test
-    if hard_max_file is not None:
-        limits["max_file_lines"] = min(limits["max_file_lines"], hard_max_file)
-    if hard_max_src is not None:
-        limits["max_src_lines"] = min(limits["max_src_lines"], hard_max_src)
-    if hard_max_test is not None:
-        limits["max_test_lines"] = min(limits["max_test_lines"], hard_max_test)
-    src_lines, test_lines = 0, 0
-    violations: list[str] = []
+    defaults = (500, 3000, 2000) if (cfg["name"] == "sov-qa" or (root / "sov_qa").is_dir()) else (None, None, None)
+    for key, val, dval in zip(("max_file_lines", "max_src_lines", "max_test_lines"), (hard_max_file, hard_max_src, hard_max_test), defaults, strict=True):
+        cap = dval if val is None else val
+        if cap is not None:
+            limits[key] = min(limits[key], cap)
+    src_lines, test_lines, violations = 0, 0, list(tamper_viol)
     skip_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".ruff_cache", "build", "dist"}
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -286,10 +302,9 @@ def check_size_gate(
             else:
                 src_lines += lines
 
-    if src_lines > limits["max_src_lines"]:
-        violations.append(f"src_cap_exceeded: {src_lines} lines (limit {limits['max_src_lines']})")
-    if test_lines > limits["max_test_lines"]:
-        violations.append(f"test_cap_exceeded: {test_lines} lines (limit {limits['max_test_lines']})")
+    for flag_val, lim_key, label in ((src_lines, "max_src_lines", "src"), (test_lines, "max_test_lines", "test")):
+        if flag_val > limits[lim_key]:
+            violations.append(f"{label}_cap_exceeded: {flag_val} lines (limit {limits[lim_key]})")
     return {
         "ok": not violations,
         "src_lines": src_lines,
@@ -302,10 +317,9 @@ def check_size_gate(
 def sanitize_prompt_str(val: object, max_len: int) -> str:
     """Collapse whitespace/newlines, neutralize fence markers, and cap length for prompt safety."""
     text = " ".join(str(val or "").split()).replace("```", "'''")
-    while "<<" in text:
-        text = text.replace("<<", "< <")
-    while ">>" in text:
-        text = text.replace(">>", "> >")
+    for seq, rep in (("<<", "< <"), (">>", "> >")):
+        while seq in text:
+            text = text.replace(seq, rep)
     return text[:max_len]
 
 
@@ -411,14 +425,16 @@ def apply_contract_amendments(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-policy")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sg = sub.add_parser("size-gate")
-    sg.add_argument("--repo", default=".")
+    sub.add_parser("size-gate").add_argument("--repo", default=".")
+    gg = sub.add_parser("gate-guard")
+    for fl, df in (("--repo", "."), ("--base", ""), ("--head", "HEAD"), ("--human-approver", "")):
+        gg.add_argument(fl, default=df, required=(fl == "--base"))
     args = parser.parse_args(argv)
-    if args.cmd == "size-gate":
-        report = check_size_gate(args.repo)
-        print(json.dumps(report, indent=2))
-        return 0 if report["ok"] else 1
-    return 2
+    report = check_size_gate(args.repo) if args.cmd == "size-gate" else check_gate_tamper(
+        args.repo, args.base, args.head, human_approved_by=args.human_approver
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":

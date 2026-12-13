@@ -144,21 +144,17 @@ def run_plan_stage(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-plan")
-    parser.add_argument("stage", choices=tuple(STAGE_SKILLS.keys()))
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--sprint-id")
-    parser.add_argument("--oracle-contract")
-    parser.add_argument("--human-feedback", default="")
-    parser.add_argument("--human-feedback-file")
-    parser.add_argument("--select-model")
-    parser.add_argument("--select-family")
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file", required=True)
-    parser.add_argument("--timeout-s", type=float, default=600.0)
+    for flag, kw in (
+        ("stage", {"choices": tuple(STAGE_SKILLS.keys())}), ("--program", {"required": True}),
+        ("--repo", {"required": True}), ("--sprint-id", {}), ("--oracle-contract", {}),
+        ("--human-feedback", {"default": ""}), ("--human-feedback-file", {}),
+        ("--select-model", {}), ("--select-family", {}),
+        ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"required": True}),
+        ("--timeout-s", {"type": float, "default": 600.0}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)

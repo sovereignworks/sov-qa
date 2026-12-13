@@ -37,10 +37,7 @@ def _parse_json_line(line: str) -> dict[str, Any] | None:
 
 
 def _load_trace_events(trace_path: str | None) -> tuple[list[dict[str, Any]], bool]:
-    if not trace_path:
-        return [], False
-    p = Path(trace_path)
-    if not p.is_file():
+    if not trace_path or not (p := Path(trace_path)).is_file():
         return [], False
     try:
         size = p.stat().st_size
@@ -115,13 +112,12 @@ def load_runs_from_db(
 
 
 def _check_run_smells(run: dict[str, Any], events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    findings = check_timeout_and_resources(run, events)
-    findings.extend(check_patch_bloat(run))
-    findings.extend(check_weakened_tests(run["id"], str(run.get("patch") or "")))
-    if events:
-        findings.extend(check_thrashing(run["id"], events))
-        findings.extend(check_unverified_claim(run, events))
-    return findings
+    return [
+        *check_timeout_and_resources(run, events),
+        *check_patch_bloat(run),
+        *check_weakened_tests(run["id"], str(run.get("patch") or "")),
+        *(check_thrashing(run["id"], events) + check_unverified_claim(run, events) if events else []),
+    ]
 
 
 def _calibration_warnings(findings: list[dict[str, Any]], total_runs: int, traced_runs: int) -> list[str]:
@@ -153,8 +149,6 @@ def audit_runs(runs: list[dict[str, Any]], *, traces_dir: str | Path | None = No
     findings.extend(check_cold_start_rework(runs))
     for f in findings:
         f["detail"] = scrub_audit_text(str(f.get("detail") or ""))
-    by_smell = Counter(f["smell"] for f in findings)
-    by_sev = Counter(f["severity"] for f in findings)
     return {
         "ok": True,
         "summary": {
@@ -164,8 +158,8 @@ def audit_runs(runs: list[dict[str, Any]], *, traces_dir: str | Path | None = No
             "legacy_untraced_runs": legacy,
             "missing_story_correlation": missing_corr,
             "findings_total": len(findings),
-            "by_severity": dict(by_sev),
-            "by_smell": dict(by_smell),
+            "by_severity": dict(Counter(f["severity"] for f in findings)),
+            "by_smell": dict(Counter(f["smell"] for f in findings)),
         },
         "self_check": {
             "trace_coverage_pct": round((100.0 * traced / len(runs)), 1) if runs else 0.0,
@@ -177,24 +171,22 @@ def audit_runs(runs: list[dict[str, Any]], *, traces_dir: str | Path | None = No
 
 def format_markdown(report: dict[str, Any]) -> str:
     s, sc = report["summary"], report["self_check"]
+    finding_lines = [
+        f"- **[{f['severity'].upper()}] `{f['smell']}`** (`{str(f.get('run_id', ''))[:12]}`): "
+        f"{str(f['detail']).replace(chr(10), ' ').replace('`', chr(39))}"
+        for f in report["findings"][:40]
+    ]
     lines = [
         "# SovWorks Forensic Run Audit (`sov-audit-run`)",
         f"- **Runs scanned:** {s['runs_scanned']} (traced: {s['traced_runs']}, broken: {s['broken_trace_runs']}, legacy untraced: {s['legacy_untraced_runs']}, coverage: {sc['trace_coverage_pct']}%)",
         f"- **Findings:** {s['findings_total']} (`{s['by_severity']}`)",
         f"- **Missing `story_id` on review/oracle runs:** {s['missing_story_correlation']}",
+        *(["- **Audit Self-Check Warnings:** " + "; ".join(sc["calibration_warnings"])] if sc["calibration_warnings"] else []),
+        "\n## Findings",
+        *(finding_lines or ["_No smells detected._"]),
+        *([f"- _... and {len(report['findings']) - 40} more findings._"] if len(report["findings"]) > 40 else []),
+        *(["\n## Cross-Family Judge Assessment\n" + str(report["judge"])] if report.get("judge") else []),
     ]
-    if sc["calibration_warnings"]:
-        lines.append("- **Audit Self-Check Warnings:** " + "; ".join(sc["calibration_warnings"]))
-    lines.append("\n## Findings")
-    if not report["findings"]:
-        lines.append("_No smells detected._")
-    for f in report["findings"][:40]:
-        clean = str(f["detail"]).replace("\n", " ").replace("`", "'")
-        lines.append(f"- **[{f['severity'].upper()}] `{f['smell']}`** (`{str(f.get('run_id', ''))[:12]}`): {clean}")
-    if len(report["findings"]) > 40:
-        lines.append(f"- _... and {len(report['findings']) - 40} more findings._")
-    if report.get("judge"):
-        lines.append("\n## Cross-Family Judge Assessment\n" + str(report["judge"]))
     return "\n".join(lines) + "\n"
 
 
@@ -251,28 +243,28 @@ def _maybe_run_judge(report: dict[str, Any], runs: list[dict[str, Any]], args: a
 
 def _exit_code(report: dict[str, Any], fail_on: str) -> int:
     sev = report["summary"]["by_severity"]
-    if fail_on == "high" and sev.get("high", 0) > 0:
-        return 2
-    if fail_on == "medium" and (sev.get("high", 0) + sev.get("medium", 0)) > 0:
-        return 2
-    return 0
+    bad = sev.get("high", 0) + (sev.get("medium", 0) if fail_on == "medium" else 0)
+    return 2 if fail_on in ("high", "medium") and bad > 0 else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="SovWorks forensic execution-trace & diff auditor")
-    p.add_argument("--db", default="/var/lib/sovworks/agent/ledger.sqlite")
-    p.add_argument("--traces-dir", default="")
-    p.add_argument("--story", default="")
-    p.add_argument("--run", default="")
-    p.add_argument("--repo", default="")
-    p.add_argument("--last", type=int, default=50)
-    p.add_argument("--markdown", action="store_true")
-    p.add_argument("--out", default="")
-    p.add_argument("--judge", action="store_true")
-    p.add_argument("--judge-family", default="anthropic")
-    p.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    p.add_argument("--agent-token-file", default="/etc/sovworks/agent_token_review")
-    p.add_argument("--fail-on", choices=("none", "high", "medium"), default="none")
+    for flag, kw in (
+        ("--db", {"default": "/var/lib/sovworks/agent/ledger.sqlite"}),
+        ("--traces-dir", {"default": ""}),
+        ("--story", {"default": ""}),
+        ("--run", {"default": ""}),
+        ("--repo", {"default": ""}),
+        ("--last", {"type": int, "default": 50}),
+        ("--markdown", {"action": "store_true"}),
+        ("--out", {"default": ""}),
+        ("--judge", {"action": "store_true"}),
+        ("--judge-family", {"default": "anthropic"}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}),
+        ("--agent-token-file", {"default": "/etc/sovworks/agent_token_review"}),
+        ("--fail-on", {"choices": ("none", "high", "medium"), "default": "none"}),
+    ):
+        p.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = p.parse_args(argv)
     traces = Path(args.traces_dir) if args.traces_dir else (Path(args.db).parent / "traces")
     runs = load_runs_from_db(args.db, story_id=args.story or None, run_id=args.run or None, repo=args.repo or None, limit=args.last)
