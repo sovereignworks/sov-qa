@@ -96,10 +96,10 @@ def _finding_in_rereview_scope(
 
 
 _NON_BLOCKING_SEVERITIES = frozenset({"nit", "style", "cosmetic", "info", "suggestion", "minor_style"})
+_EXPLICIT_NIT_RE = re.compile(r"^\s*\[?\s*(?:nit|nitpick|style|cosmetic)\s*\]?\s*[:\-]", re.IGNORECASE)
 _NIT_TEXT_RE = re.compile(
-    r"(?:^\s*\[?\s*(?:nit|nitpick|style|cosmetic)\s*\]?\s*[:\-]|"
     r"\b(?:variable name|rename\s+[`'\"]?\w+[`'\"]?\s+(?:to|for)|naming\s+(?:convention|clarity|style)|"
-    r"cosmetic|formatting|whitespace|docstring\s+style|minor\s+style)\b)",
+    r"cosmetic|formatting|whitespace|docstring\s+style|minor\s+style)\b",
     re.IGNORECASE,
 )
 _DEFECT_TEXT_RE = re.compile(
@@ -110,11 +110,11 @@ _DEFECT_TEXT_RE = re.compile(
 
 def _is_non_blocking_nit(item: object, issue: str) -> bool:
     if isinstance(item, dict):
-        if item.get("blocking") is False:
-            return True
+        if isinstance(item.get("blocking"), bool):
+            return not item["blocking"]
         if sev := str(item.get("severity") or "").strip().lower():
             return sev in _NON_BLOCKING_SEVERITIES
-    return bool(_NIT_TEXT_RE.search(issue) and not _RUNTIME_FAIL_RE.search(issue) and not _DEFECT_TEXT_RE.search(issue))
+    return bool(not _RUNTIME_FAIL_RE.search(issue) and (_EXPLICIT_NIT_RE.search(issue) or (_NIT_TEXT_RE.search(issue) and not _DEFECT_TEXT_RE.search(issue))))
 
 
 def _extract_verdict_dict(text: str) -> dict | None:
@@ -471,7 +471,7 @@ def review_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review")
-    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+    for flag, kw in (
         ("--repo", {"required": True}), ("--pr", {"type": int, "required": True}),
         ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
         ("--github-api", {"default": "https://api.github.com"}), ("--github-token-file", {"required": True}),
@@ -479,8 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
         ("--review-id", {}), ("--reviewer-id", {}),
         ("--ledger-file", {"default": "/var/lib/sovworks/qa/review_ledger.json"}),
-    )
-    for flag, kw in arg_specs:
+    ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 

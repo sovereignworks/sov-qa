@@ -200,7 +200,7 @@ def _timed_review_pr(
             repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh,
             agent=agent, agile=agile, review_id=review_id, reviewer_id=reviewer_id, ledger_path=ledger_path,
         )
-        tel["model_calls"]["review"] += max(1, len(rev.get("seats") or []))
+        tel["model_calls"]["review"] += len(rev.get("seats") or [])
         if rev.get("approved") or not rev.get("retryable"):
             break
     _add_phase_time(tel, "review", t0)

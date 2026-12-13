@@ -289,29 +289,31 @@ class TestAuditFixes20261213(unittest.TestCase):
         self.assertEqual(fenced_res["verdict"], "APPROVE")
         self.assertTrue(fenced_res["evidence_valid"])
 
-        # Explicit nit severity or naming-only nit must NOT produce grounded blocking findings even with file:line.
+        # Explicit nit severity, Nit: prefix (even with verb 'strip'), or naming-only nit must NOT block.
         nit_payload = json.dumps({
             "verdict": "CHANGES_REQUESTED", "summary": "minor naming",
             "findings": [
                 {"severity": "nit", "issue": "Consider renaming x to total", "evidence": "app.py:12"},
                 {"issue": "Variable name tmp is unclear", "evidence": "app.py:14"},
+                {"issue": "Nit: strip trailing whitespace", "evidence": "app.py:16"},
             ],
         })
         nit_res = parse_verdict_json(nit_payload)
         self.assertEqual(nit_res["grounded_findings"], [])
-        self.assertEqual(len(nit_res["nits"]), 2)
+        self.assertEqual(len(nit_res["nits"]), 3)
         self.assertFalse(nit_res["evidence_valid"])
 
-        # Explicit blocker mentioning "whitespace" and inflected defect verbs MUST remain grounded and blocking!
+        # Explicit blocker, blocking=True, and inflected defect verbs MUST remain grounded and blocking!
         bug_payload = json.dumps({
             "verdict": "CHANGES_REQUESTED", "summary": "real bugs",
             "findings": [
                 {"severity": "blocker", "issue": "CSV writer strips significant whitespace from quoted values", "evidence": "app.py:19"},
+                {"blocking": True, "issue": "CSV reader removes significant whitespace from quoted values", "evidence": "app.py:21"},
                 {"issue": "Parser crashes on whitespace formatting edge case", "evidence": "app.py:24"},
             ],
         })
         bug_res = parse_verdict_json(bug_payload)
-        self.assertEqual(len(bug_res["grounded_findings"]), 2)
+        self.assertEqual(len(bug_res["grounded_findings"]), 3)
         self.assertTrue(bug_res["evidence_valid"])
 
     def test_run_active_sprint_emits_autonomous_and_recovered_telemetry(self) -> None:
