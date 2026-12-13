@@ -106,7 +106,7 @@ class TestGateTamperGuard(unittest.TestCase):
         self.assertTrue(policy.is_protected_path("ruff.toml"))
         self.assertTrue(policy.is_protected_path("pyrightconfig.json"))
         self.assertTrue(policy.is_protected_path("docs/CODEOWNERS"))
-        self.assertTrue(policy.is_protected_path("pyproject.toml"))
+        self.assertFalse(policy.is_protected_path("pyproject.toml"))
 
     def test_size_gate_enforces_gate_guard_when_env_base_is_set(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -123,6 +123,36 @@ class TestGateTamperGuard(unittest.TestCase):
                 policy.main(["gate-guard", "--repo", str(repo), "--base", base, "--human-approver", "markcromwell"]),
                 0,
             )
+
+            # CI size-gate unblocks when GitHub PR reviews API shows exact-SHA approval by markcromwell
+            head = _git(repo, "rev-parse", "HEAD")
+            ev_file = Path(td) / "event.json"
+            ev_file.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": head}}}), encoding="utf-8")
+
+            class _Resp:
+                def __init__(self, body: list[dict]) -> None:
+                    self._b = json.dumps(body).encode("utf-8")
+
+                def __enter__(self) -> _Resp:
+                    return self
+
+                def __exit__(self, *a: object) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return self._b
+
+            env_ci = {
+                "SOV_GATE_GUARD_BASE": base,
+                "GITHUB_TOKEN": "ghs_test",
+                "GITHUB_REPOSITORY": "sovereignworks/demo",
+                "GITHUB_EVENT_PATH": str(ev_file),
+            }
+            with (
+                mock.patch.dict(os.environ, env_ci, clear=False),
+                mock.patch("urllib.request.urlopen", return_value=_Resp([{"state": "APPROVED", "commit_id": head, "user": {"login": "markcromwell"}}])),
+            ):
+                self.assertTrue(policy.check_size_gate(repo)["ok"])
 
     def test_review_direct_pr_blocks_gate_self_edit_unless_mark_approved_head_sha(self) -> None:
         head_sha = "a" * 40

@@ -166,8 +166,13 @@ class GitHubClient:
         return dict(self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}")[1] or {})
 
     def list_pr_reviews(self, owner: str, repo: str, number: int) -> list[dict]:
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/reviews?per_page=100")
-        return [r for r in (data or []) if isinstance(r, dict)]
+        out: list[dict] = []
+        for page in range(1, 11):
+            batch = list(self._req("GET", f"/repos/{owner}/{repo}/pulls/{int(number)}/reviews?per_page=100&page={page}")[1] or [])
+            out.extend(r for r in batch if isinstance(r, dict))
+            if len(batch) < 100:
+                return out
+        return out
 
     def get_commit(self, owner: str, repo: str, sha: str) -> dict:
         validate_sha(sha)
@@ -231,19 +236,18 @@ class GitHubClient:
         validate_sha(sha)
         _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100")
         payload = data if isinstance(data, dict) else {}
-        runs = []
-        for item in payload.get("check_runs", []):
-            app = item.get("app") or {}
-            runs.append({
+        return [
+            {
                 "id": int(item.get("id") or 0),
                 "name": str(item.get("name") or ""),
                 "status": str(item.get("status") or ""),
                 "conclusion": item.get("conclusion"),
-                "app_id": app.get("id"),
+                "app_id": (item.get("app") or {}).get("id"),
                 "completed_at": str(item.get("completed_at") or ""),
                 "output_summary": str((item.get("output") or {}).get("summary") or ""),
-            })
-        return runs
+            }
+            for item in payload.get("check_runs", [])
+        ]
 
     def create_check_run(self, owner: str, repo: str, *, name: str, head_sha: str, conclusion: str, title: str, summary: str) -> dict:
         validate_sha(head_sha)

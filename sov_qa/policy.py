@@ -15,6 +15,7 @@ from .quality_gate import (
     check_gate_tamper,
     check_quality_gate,
     find_gate_tamper_paths,  # noqa: F401
+    github_pr_human_approver,
 )
 
 # Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.
@@ -49,8 +50,6 @@ PROTECTED_EXACT = frozenset({
     ".ruff.toml",
     "pyrightconfig.json",
     ".flake8",
-    "setup.cfg",
-    "pyproject.toml",
     "AGENTS.md",
     "tach.toml",
     "CODEOWNERS",
@@ -257,8 +256,11 @@ def _ci_gate_tamper_violations(root: Path) -> list[str]:
     ws, bref = os.environ.get("GITHUB_WORKSPACE", "").strip(), os.environ.get("GITHUB_BASE_REF", "").strip()
     if not base and os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref and (root / ".git").exists() and (not ws or root == Path(ws).resolve()):
         base = f"origin/{bref}"
-    rep = check_gate_tamper(root, base) if base else {"ok": True}
-    return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(rep['tampered_files']) or 'diff_error'}"]
+    if not base:
+        return []
+    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver())
+    tampered = [str(x) for x in (rep.get("tampered_files") or [])]
+    return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(tampered) or 'diff_error'}"]
 
 
 def check_size_gate(

@@ -12,22 +12,19 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from .ast_metrics import analyze_python_file, find_duplicate_clones
+from .ast_metrics import (
+    HUMAN_GATE_APPROVERS,  # noqa: F401
+    analyze_python_file,
+    check_gate_tamper,  # noqa: F401
+    find_duplicate_clones,
+    find_gate_tamper_paths,  # noqa: F401
+    github_pr_human_approver,  # noqa: F401
+)
 
 # Skipped anywhere (VCS / Python bytecode / tool caches).
 RECURSIVE_SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".ruff_cache"})
 # Skipped ONLY at repo root so nested package dirs like pkg/build/ or pkg/dist/ cannot evade gates.
 ROOT_SKIP_DIRS = frozenset({".venv", "venv", "node_modules", "build", "dist"})
-
-HUMAN_GATE_APPROVERS = frozenset({"markcromwell"})
-GATE_CONFIG_EXACT = frozenset({
-    "sov_budget.toml", "sov-program.toml", "complexipy-snapshot.json", "complexipy.toml",
-    ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
-    "setup.cfg", "tach.toml", "codeowners", ".github/codeowners", "docs/codeowners",
-    "scripts/quality_gate.py",
-})
-GATE_CONFIG_PREFIXES = (".github/workflows/", ".github/codeowners", ".sovworks/", ".sov-qa/", "rules/", "skills/")
-PYPROJECT_GATE_KEYS = ("ruff", "pyright", "complexipy", "pytest", "sov", "tach", "mypy")
 
 DEFAULT_BUDGET: dict[str, Any] = {
     "schema_version": 1,
@@ -399,55 +396,6 @@ def check_quality_gate(
         },
         "violations": violations,
     }
-
-
-def _gate_tamper_label(raw: str) -> str | None:
-    if not raw:
-        return None
-    low = raw.replace("\\", "/").lstrip("/").lower()
-    if low in GATE_CONFIG_EXACT or any(low.startswith(p) for p in GATE_CONFIG_PREFIXES):
-        return raw
-    return "pyproject.toml:gate_config" if low == "pyproject.toml" else None
-
-
-def find_gate_tamper_paths(items: list[dict[str, Any]] | list[str]) -> list[str]:
-    """Return sorted gate/budget/quality/CI config paths touched by a PR diff or file list."""
-    found: set[str] = set()
-    for it in items:
-        names = (it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or ""))
-        found.update(lbl for n in names if (lbl := _gate_tamper_label(n)))
-    return sorted(found)
-
-
-def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
-    proc = subprocess.run(["git", "show", f"{ref}:pyproject.toml"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return {}
-    try:
-        tools = tomllib.loads(proc.stdout).get("tool") or {}
-    except tomllib.TOMLDecodeError:
-        return {"__invalid_toml__": proc.stdout}
-    return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
-
-
-def check_gate_tamper(
-    repo_dir: str | Path, base_ref: str, head_ref: str = "HEAD", *, human_approved_by: str = "",
-) -> dict[str, Any]:
-    """Fail closed if git diff base_ref...head_ref modifies gate/budget/quality/CI config without human approval."""
-    root = Path(repo_dir).resolve()
-    proc = subprocess.run(["git", "diff", "--name-status", f"{base_ref}...{head_ref}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
-    if proc.returncode != 0:
-        return {"ok": False, "reason": "gate_guard_git_diff_failed", "tampered_files": []}
-    paths = [p for ln in proc.stdout.splitlines() if ln.strip() for p in ln.split("\t")[1:]]
-    tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
-    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and (
-        _load_git_pyproject_gates(root, base_ref) != _load_git_pyproject_gates(root, head_ref)
-    ):
-        tampered.append("pyproject.toml:gate_config")
-    approver = human_approved_by.strip().lower()
-    if tampered and approver not in HUMAN_GATE_APPROVERS:
-        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered))}
-    return {"ok": True, "reason": "human_approved_gate_edit" if tampered else "clean", "approved_by": approver or None, "tampered_files": sorted(set(tampered))}
 
 
 def main(argv: list[str] | None = None) -> int:
