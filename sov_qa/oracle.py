@@ -327,7 +327,9 @@ def _apply_living_oracle_updates(
         _atomic_write_json(contract_path, contract)
         return {
             "updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok,
-            "needs_human_review": has_unreviewed, "http_checks": len(http_results), "deferred_oracles": deferred_ids,
+            "needs_human_review": has_unreviewed, "http_checks": len(http_results),
+            "eval_errors": [e for r in http_results for e in (r.get("errors") or [])][:10],
+            "deferred_oracles": deferred_ids,
         }
 
 

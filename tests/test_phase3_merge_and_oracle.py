@@ -206,6 +206,34 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
             _git(origin, "merge-base", "--is-ancestor", s1_sha, res["commit_sha"])
             self.assertEqual(_git(origin, "rev-parse", "main"), main_sha)
 
+            # Rework round (pr_number=42) on existing stacked PR MUST preserve prior child commit & succeed with push lease!
+            child_sha_1 = res["commit_sha"]
+            _git(work, "fetch", "origin", "story/story-child-:refs/remotes/origin/story/story-child-")
+            _git(work, "checkout", "-B", "story/story-child-", "origin/story/story-child-")
+            (work / "app.py").write_text(
+                'def greet():\n    return "hi"\n\n\ndef probe():\n    return ["/probe", "/echo", "/ready"]\n',
+                encoding="utf-8",
+            )
+            (work / "tests" / "test_app.py").write_text(
+                'import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n'
+                '    def test_greet(self):\n        self.assertEqual(app.greet(), "hi")\n\n'
+                '    def test_probe(self):\n        self.assertIn("/ready", app.probe())\n',
+                encoding="utf-8",
+            )
+            rework_patch = _git(work, "diff") + "\n"
+            _git(work, "checkout", "--", ".")
+            rework_agent = _FakeAgent(rework_patch, ["app.py", "tests/test_app.py"], child_sha_1)
+            rework_res = author_story(
+                {"id": "story-child-002", "title": "Add /echo on top of /probe", "body": "Stacked child", "status": "in_review"},
+                repo_slug="sovereignworks/demo", mirror_dir=origin, push_url=str(origin), enrolled=enrolled,
+                agent=rework_agent, gh=gh, pr_number=42, base_branch="story/s1", parent_commit_sha=s1_sha,  # type: ignore[arg-type]
+                execution_mode="architect_direct", require_red_green=True, require_bwrap=False, max_rounds=1,
+            )
+            self.assertTrue(rework_res["ok"], rework_res)
+            self.assertEqual(rework_agent.payloads[0]["workspace_ref"], "story/story-child-")
+            _git(origin, "merge-base", "--is-ancestor", child_sha_1, rework_res["commit_sha"])
+            _git(origin, "merge-base", "--is-ancestor", s1_sha, rework_res["commit_sha"])
+
             # require_red_green=True in architect_direct MUST reject a test that already passes on base!
             _git(work, "checkout", "main")
             (work / "app.py").write_text('def greet():\n    return "hi"\n\n\ndef noop():\n    return None\n', encoding="utf-8")
@@ -238,7 +266,14 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
             ("env_or_bad_test", False),
         )
         self.assertEqual(
-            classify_oracle_failure({"ok": True, "passed": False, "summary": "bad check", "contract_update": {"errors": ["invalid_or_missing_http_check"]}, "defects": []})[:2],
+            classify_oracle_failure({
+                "ok": True, "passed": False, "summary": "Probe failed",
+                "defects": [{"repro": "GET /x", "expected": "200", "actual": "Connection refused"}],
+            })[:2],
+            ("env_or_bad_test", False),
+        )
+        self.assertEqual(
+            classify_oracle_failure({"ok": True, "passed": False, "summary": "bad check", "contract_update": {"eval_errors": ["invalid_or_missing_http_check"]}, "defects": []})[:2],
             ("env_or_bad_test", False),
         )
         self.assertEqual(

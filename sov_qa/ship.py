@@ -168,7 +168,7 @@ def try_clean_rebase(
     """Deterministic clean replay (0 LLM tokens); returns text_conflict with file list if manual/author resolution is needed."""
     with tempfile.TemporaryDirectory(prefix="sov-rebase-") as td:
         work = Path(td) / "repo"
-        env = _git_env(Path(td), git_token=git_token)
+        env = _git_env(Path(td), safe_dirs=(Path(mirror_dir), work), git_token=git_token)
         g = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "user.name=SovWorks Author", "-c", "user.email=author@sovereignworks.local"]
         def _g(args: list[str], *, cwd: Path = work, check: bool = True) -> subprocess.CompletedProcess[str]:
             return subprocess.run([*g, *args], cwd=str(cwd), env=env, check=check, capture_output=True, text=True, timeout=60)
