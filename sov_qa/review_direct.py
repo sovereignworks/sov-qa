@@ -19,8 +19,8 @@ from .http_util import (
 )
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
-    HUMAN_GATE_APPROVERS,
     find_gate_tamper_paths,
+    latest_human_gate_approver,
     load_required_skill,
     parse_repo_slug,
     required_reviewer_families,
@@ -426,12 +426,7 @@ def _retryable_reason(
 
 
 def _has_human_gate_approval(gh: GitHubClient, owner: str, short: str, pr_number: int, head_sha: str) -> bool:
-    return any(
-        str(r.get("state") or "").upper() == "APPROVED"
-        and str(r.get("commit_id") or "") == head_sha
-        and str((r.get("user") or {}).get("login") or "").strip().lower() in HUMAN_GATE_APPROVERS
-        for r in gh.list_pr_reviews(owner, short, pr_number)
-    )
+    return bool(latest_human_gate_approver(gh.list_pr_reviews(owner, short, pr_number), head_sha))
 
 
 def review_direct_pr(

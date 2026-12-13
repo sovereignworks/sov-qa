@@ -193,18 +193,17 @@ def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
     return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
 
 
-def _find_approver_in_reviews(reviews: list[Any], sha: str) -> str:
-    return next(
-        (
-            login
-            for rev in reviews
-            if isinstance(rev, dict)
-            and str(rev.get("state") or "").upper() == "APPROVED"
-            and rev.get("commit_id") == sha
-            and (login := str((rev.get("user") or {}).get("login") or "").strip().lower()) in HUMAN_GATE_APPROVERS
-        ),
-        "",
-    )
+def latest_human_gate_approver(reviews: list[Any], sha: str) -> str:
+    """Return human approver login iff their latest non-comment review on exact head sha is APPROVED."""
+    latest = {
+        login: state
+        for rev in reviews
+        if isinstance(rev, dict)
+        and rev.get("commit_id") == sha
+        and (login := str((rev.get("user") or {}).get("login") or "").strip().lower()) in HUMAN_GATE_APPROVERS
+        and (state := str(rev.get("state") or "").upper()) in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+    }
+    return next((u for u, st in latest.items() if st == "APPROVED"), "")
 
 
 def github_pr_human_approver() -> str:
@@ -215,19 +214,19 @@ def github_pr_human_approver() -> str:
     try:
         pr = json.loads(Path(ev_path).read_text(encoding="utf-8")).get("pull_request") or {}
         num, sha, api = int(pr.get("number") or 0), str((pr.get("head") or {}).get("sha") or ""), os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        all_reviews: list[Any] = []
         for page in range(1, 11 if (num and len(sha) == 40) else 1):
             req = urllib.request.Request(f"{api}/repos/{repo}/pulls/{num}/reviews?per_page=100&page={page}", headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 batch = json.loads(resp.read())
             if not isinstance(batch, list):
                 break
-            if login := _find_approver_in_reviews(batch, sha):
-                return login
+            all_reviews.extend(batch)
             if len(batch) < 100:
                 break
+        return latest_human_gate_approver(all_reviews, sha)
     except Exception:  # noqa: BLE001
         return ""
-    return ""
 
 
 def check_gate_tamper(

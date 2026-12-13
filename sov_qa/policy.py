@@ -16,6 +16,7 @@ from .quality_gate import (
     check_quality_gate,
     find_gate_tamper_paths,  # noqa: F401
     github_pr_human_approver,
+    latest_human_gate_approver,  # noqa: F401
 )
 
 # Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.

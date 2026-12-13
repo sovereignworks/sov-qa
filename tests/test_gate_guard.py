@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Self
 from unittest import mock
 
 from sov_qa import policy
@@ -133,7 +134,7 @@ class TestGateTamperGuard(unittest.TestCase):
                 def __init__(self, body: list[dict]) -> None:
                     self._b = json.dumps(body).encode("utf-8")
 
-                def __enter__(self) -> _Resp:
+                def __enter__(self) -> Self:
                     return self
 
                 def __exit__(self, *a: object) -> None:
