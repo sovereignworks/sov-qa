@@ -95,65 +95,86 @@ def _finding_in_rereview_scope(
     return False
 
 
-def _normalize_finding(item: object) -> tuple[str, bool]:
-    """Return (formatted_finding, is_grounded_with_concrete_evidence)."""
+_NON_BLOCKING_SEVERITIES = frozenset({"nit", "style", "cosmetic", "info", "suggestion", "minor_style"})
+_EXPLICIT_NIT_RE = re.compile(r"^\s*\[?\s*(?:nit|nitpick|style|cosmetic)\s*\]?\s*[:\-]", re.IGNORECASE)
+_NIT_TEXT_RE = re.compile(
+    r"\b(?:variable name|rename\s+[`'\"]?\w+[`'\"]?\s+(?:to|for)|naming\s+(?:convention|clarity|style)|"
+    r"cosmetic|formatting|whitespace|docstring\s+style|minor\s+style)\b",
+    re.IGNORECASE,
+)
+_DEFECT_TEXT_RE = re.compile(
+    r"\b(bug|crash\w*|fail\w*|error\w*|exception\w*|wrong|broken|leak\w*|race|deadlock|corrupt\w*|overwrit\w*|missing\s+test|security|bypass\w*|regression|timeout|stall\w*|duplicat\w*|mismatch\w*|strip\w*|drop\w*|los[et]\w*)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_blocking_nit(item: object, issue: str) -> bool:
     if isinstance(item, dict):
-        issue = str(item.get("issue") or item.get("detail") or item.get("summary") or "").strip()
+        if isinstance(item.get("blocking"), bool):
+            return not item["blocking"]
+        if sev := str(item.get("severity") or "").strip().lower():
+            return sev in _NON_BLOCKING_SEVERITIES
+    return bool(not _RUNTIME_FAIL_RE.search(issue) and (_EXPLICIT_NIT_RE.search(issue) or (_NIT_TEXT_RE.search(issue) and not _DEFECT_TEXT_RE.search(issue))))
+
+
+def _extract_verdict_dict(text: str) -> dict | None:
+    """Extract the last JSON object containing 'verdict' even when preceded by status JSON lines."""
+    dec, objs, pos = json.JSONDecoder(), [], 0
+    while (idx := text.find("{", pos)) != -1:
+        try:
+            obj, end = dec.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            objs.append(obj)
+        pos = max(end, idx + 1)
+    return next((o for o in reversed(objs) if "verdict" in o), objs[-1] if objs else None)
+
+
+def _normalize_finding(item: object) -> tuple[str, bool]:
+    """Return (formatted_finding, is_grounded_blocking)."""
+    if isinstance(item, dict):
+        issue = str(item.get("issue") or item.get("detail") or item.get("summary") or "").strip() or json.dumps(item, sort_keys=True)
         evidence = str(item.get("evidence") or item.get("repro") or "").strip()
-        if not issue:
-            issue = json.dumps(item, sort_keys=True)
-        text = f"{issue} [evidence: {evidence}]" if evidence else issue
-        grounded = bool(len(issue) >= 4 and evidence and _EVIDENCE_RE.search(f"{evidence} {issue}"))
-        return text[:500], grounded
+        text = (f"{issue} [evidence: {evidence}]" if evidence else issue)[:500]
+        if _is_non_blocking_nit(item, issue):
+            return text, False
+        return text, bool(len(issue) >= 4 and evidence and _EVIDENCE_RE.search(f"{evidence} {issue}"))
     text = str(item or "").strip()[:500]
+    if _is_non_blocking_nit(item, text):
+        return text, False
     return text, bool(text and _EVIDENCE_RE.search(text))
+
+
+def _invalid_verdict(summary: str, finding: str) -> dict:
+    return {"verdict": "CHANGES_REQUESTED", "summary": summary, "findings": [finding], "grounded_findings": [], "nits": [], "evidence_valid": False}
 
 
 def parse_verdict_json(raw_answer: str) -> dict:
     """Fail-closed strict JSON verdict parser enforcing concrete evidence for blocking findings."""
     text = (raw_answer or "").strip()
-    if "```" in text:
-        blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-        if blocks:
-            text = blocks[-1].strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
-        return {
-            "verdict": "CHANGES_REQUESTED", "summary": "malformed_review_output",
-            "findings": ["No JSON verdict found"], "grounded_findings": [], "evidence_valid": False,
-        }
-    try:
-        parsed = json.loads(text[start : end + 1])
-    except ValueError:
-        return {
-            "verdict": "CHANGES_REQUESTED", "summary": "malformed_review_json",
-            "findings": ["Invalid JSON verdict"], "grounded_findings": [], "evidence_valid": False,
-        }
+    if "{" not in text or "}" not in text:
+        return _invalid_verdict("malformed_review_output", "No JSON verdict found")
+    parsed = _extract_verdict_dict(text)
+    if parsed is None:
+        return _invalid_verdict("malformed_review_json", "Invalid JSON verdict")
     verdict = str(parsed.get("verdict") or "").strip().upper()
     if verdict not in ("APPROVE", "CHANGES_REQUESTED"):
-        return {
-            "verdict": "CHANGES_REQUESTED", "summary": "invalid_verdict_value",
-            "findings": [f"Unexpected verdict: {verdict!r}"], "grounded_findings": [], "evidence_valid": False,
-        }
-    raw_findings = parsed.get("findings")
-    if not isinstance(raw_findings, list):
-        raw_findings = []
-    findings: list[str] = []
-    grounded: list[str] = []
-    for item in raw_findings[:25]:
+        return _invalid_verdict("invalid_verdict_value", f"Unexpected verdict: {verdict!r}")
+    findings, grounded, nits = [], [], []
+    for item in (raw_f[:25] if isinstance(raw_f := parsed.get("findings"), list) else []):
         fmt, ok_ev = _normalize_finding(item)
         if fmt:
             findings.append(fmt)
             if ok_ev:
                 grounded.append(fmt)
-    evidence_valid = (verdict == "APPROVE") or bool(grounded)
+            elif _is_non_blocking_nit(item, fmt):
+                nits.append(fmt)
     return {
-        "verdict": verdict,
-        "summary": str(parsed.get("summary") or "").strip()[:1000],
-        "findings": findings,
-        "grounded_findings": grounded,
-        "evidence_valid": evidence_valid,
+        "verdict": verdict, "summary": str(parsed.get("summary") or "").strip()[:1000],
+        "findings": findings, "grounded_findings": grounded, "nits": nits,
+        "evidence_valid": (verdict == "APPROVE") or bool(grounded),
     }
 
 
@@ -450,39 +471,27 @@ def review_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--github-api", default="https://api.github.com")
-    parser.add_argument("--github-token-file", required=True)
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file")
-    parser.add_argument("--review-id")
-    parser.add_argument("--reviewer-id")
-    parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
+    for flag, kw in (
+        ("--repo", {"required": True}), ("--pr", {"type": int, "required": True}),
+        ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--github-api", {"default": "https://api.github.com"}), ("--github-token-file", {"required": True}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
+        ("--review-id", {}), ("--reviewer-id", {}),
+        ("--ledger-file", {"default": "/var/lib/sovworks/qa/review_ledger.json"}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
-    enrolled = load_enrolled_repos(args.enrolled_repos)
-    gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
-    agent = AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url)
-    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     result = review_pr(
-        repo_slug=args.repo,
-        pr_number=args.pr,
-        enrolled=enrolled,
-        gh=gh,
-        agent=agent,
-        agile=agile,
-        review_id=args.review_id,
-        reviewer_id=args.reviewer_id,
-        ledger_path=args.ledger_file,
+        repo_slug=args.repo, pr_number=args.pr, enrolled=load_enrolled_repos(args.enrolled_repos),
+        gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
+        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
+        review_id=args.review_id, reviewer_id=args.reviewer_id, ledger_path=args.ledger_file,
     )
     print(json.dumps(result, indent=2))
-    if result.get("approved"):
-        return 0
-    return 2 if result.get("retryable") else 1
+    return 0 if result.get("approved") else (2 if result.get("retryable") else 1)
 
 
 if __name__ == "__main__":

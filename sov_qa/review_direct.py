@@ -9,7 +9,6 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
 from .http_util import (
     AgentClient,
@@ -104,11 +103,11 @@ def _assert_direct_pr_eligible(pr: dict) -> None:
 
 
 @contextmanager
-def _ledger_lock(ledger_file: Path | None):
+def _ledger_lock(ledger_file: Path | None, *, scope_name: str | None = None):
     if ledger_file is None:
         yield
         return
-    lock_path = ledger_file.with_suffix(ledger_file.suffix + ".lock")
+    lock_path = (ledger_file.parent / "pr_locks" / f"{scope_name}.lock") if scope_name else ledger_file.with_suffix(ledger_file.suffix + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -358,14 +357,16 @@ def _collect_policy_paths(patches: list[dict]) -> tuple[list[str], list[str]]:
 
 
 def _record_retryable(
-    ledger: dict, ledger_file: Path | None, pr_key: str, head_sha: str, reason: str,
+    ledger_file: Path | None, pr_key: str, head_sha: str, reason: str,
     full_repo: str, pr_number: int, clean_author: str, seats: list[dict],
 ) -> dict:
-    entry = dict(ledger.get(pr_key) or {})
-    retries = dict(entry.get("retryable_by_sha") or {})
-    retries[head_sha] = int(retries.get(head_sha, 0)) + 1
-    ledger[pr_key] = {**entry, "retryable_by_sha": retries}
-    _save_ledger(ledger_file, ledger)
+    with _ledger_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        entry = dict(ledger.get(pr_key) or {})
+        retries = dict(entry.get("retryable_by_sha") or {})
+        retries[head_sha] = int(retries.get(head_sha, 0)) + 1
+        ledger[pr_key] = {**entry, "retryable_by_sha": retries}
+        _save_ledger(ledger_file, ledger)
     return _retryable_result(reason, full_repo, pr_number, head_sha, clean_author, seats)
 
 
@@ -382,40 +383,32 @@ def _record_check_and_ledger(
     seats: list[dict],
     approved: bool,
     reviewer_families: list[str],
-    ledger: dict,
     ledger_file: Path | None,
-    prev: dict,
 ) -> None:
-    ws_label = "bwrap-mirror" if has_workspace else "pr-diff"
     summary_lines = [
-        f"Direct PR review (author family: `{clean_author}`, workspace: `{ws_label}`)",
+        f"Direct PR review (author family: `{clean_author}`, workspace: `{'bwrap-mirror' if has_workspace else 'pr-diff'}`)",
         f"Required non-author families: `{needed}` | Reviewer families: `{', '.join(reviewer_families)}`",
-    ]
-    all_findings: list[str] = []
-    for idx, seat in enumerate(seats, 1):
-        summary_lines.append(
+        *(
             f"- Seat {idx} (`{seat['family']}`, call `{seat.get('call_id')}`): **{seat['verdict']}** — {seat['summary'][:800]}"
-        )
-        all_findings.extend(seat.get("grounded_findings") or seat["findings"])
-
+            for idx, seat in enumerate(seats, 1)
+        ),
+    ]
+    all_findings = [f for seat in seats for f in (seat.get("grounded_findings") or seat["findings"])]
     gh.create_check_run(
-        owner, short,
-        name=REVIEW_CHECK_NAME,
-        head_sha=head_sha,
+        owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
         conclusion="success" if approved else "action_required",
         title="Cross-family direct review approved" if approved else "Changes requested",
         summary="\n".join(summary_lines)[:MAX_CHECK_SUMMARY_CHARS],
     )
-    if not approved:
-        ledger[pr_key] = {
-            "rejected_sha": head_sha,
-            "attempts": int(prev.get("attempts", 0)) + 1,
-            "findings": all_findings[:25],
-        }
-        _save_ledger(ledger_file, ledger)
-    elif pr_key in ledger:
-        ledger.pop(pr_key, None)
-        _save_ledger(ledger_file, ledger)
+    with _ledger_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        if not approved:
+            prev_attempts = int((ledger.get(pr_key) or {}).get("attempts", 0))
+            ledger[pr_key] = {"rejected_sha": head_sha, "attempts": prev_attempts + 1, "findings": all_findings[:25]}
+            _save_ledger(ledger_file, ledger)
+        elif pr_key in ledger:
+            ledger.pop(pr_key, None)
+            _save_ledger(ledger_file, ledger)
 
 
 def _resolve_alias(alias: str | None, needed: int) -> str | None:
@@ -461,9 +454,10 @@ def review_direct_pr(
     files, policy_paths = _collect_policy_paths(patches)
 
     ledger_file = Path(ledger_path) if ledger_path else None
-    with _ledger_lock(ledger_file):
-        ledger, pr_key = _load_ledger(ledger_file), f"{full_repo}#{pr_number}"
-        prev = ledger.get(pr_key) or {}
+    pr_key = f"{full_repo}#{pr_number}"
+    with _ledger_lock(ledger_file, scope_name=f"{owner}__{short}__{pr_number}"):
+        with _ledger_lock(ledger_file):
+            prev = dict((_load_ledger(ledger_file)).get(pr_key) or {})
         if prev.get("rejected_sha") == head_sha:
             return {"ok": False, "approved": False, "reason": "rework_shopping_blocked", "head_sha": head_sha}
         if int((prev.get("retryable_by_sha") or {}).get(head_sha, 0)) >= MAX_RETRYABLE_PER_SHA:
@@ -474,34 +468,30 @@ def review_direct_pr(
         has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
         diff_text, unseen = ("", []) if has_workspace else _build_complete_diff(patches)
         if unseen:
-            return {
-                "ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror",
-                "head_sha": head_sha, "unseen_files": unseen[:50],
-            }
+            return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
 
-        prompt = _direct_prompt(
-            full_repo, pr, files, load_required_skill(SKILLS_DIR / "review.md"),
-            has_workspace=has_workspace, diff_text=diff_text,
-            prior_sha=prior_sha if changed_lines is not None else None,
-            prior_findings=prior_findings,
-            incremental_files=sorted(changed_lines) if changed_lines is not None else None,
-        )
         seats, infra_error = _run_review_seats(
             agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
-            prompt=prompt, author_family=clean_author, needed=needed,
-            has_workspace=has_workspace, primary_alias=_resolve_alias(alias, needed),
-            candidate_families=candidate_families,
+            prompt=_direct_prompt(
+                full_repo, pr, files, load_required_skill(SKILLS_DIR / "review.md"),
+                has_workspace=has_workspace, diff_text=diff_text,
+                prior_sha=prior_sha if changed_lines is not None else None,
+                prior_findings=prior_findings,
+                incremental_files=sorted(changed_lines) if changed_lines is not None else None,
+            ),
+            author_family=clean_author, needed=needed, has_workspace=has_workspace,
+            primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
         )
         retry_reason = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_files=prior_files)
         if retry_reason is not None:
-            return _record_retryable(ledger, ledger_file, pr_key, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
+            return _record_retryable(ledger_file, pr_key, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
 
         reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != clean_author]
         approved = len(set(reviewer_families)) >= needed and all(s["verdict"] == "APPROVE" for s in seats)
         _record_check_and_ledger(
             gh=gh, owner=owner, short=short, pr_key=pr_key, head_sha=head_sha, clean_author=clean_author,
             needed=needed, has_workspace=has_workspace, seats=seats, approved=approved,
-            reviewer_families=reviewer_families, ledger=ledger, ledger_file=ledger_file, prev=prev,
+            reviewer_families=reviewer_families, ledger_file=ledger_file,
         )
         return {
             "ok": True, "approved": approved, "repo": full_repo, "pr_number": pr_number,
@@ -512,7 +502,7 @@ def review_direct_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review-direct")
-    arg_specs: tuple[tuple[str, dict[str, Any]], ...] = (
+    for flag, kw in (
         ("--repo", {"required": True}),
         ("--pr", {"type": int, "required": True}),
         ("--author-family", {"required": True, "choices": CANONICAL_FAMILIES}),
@@ -524,9 +514,8 @@ def main(argv: list[str] | None = None) -> int:
         ("--agent-token-file", {"required": True}),
         ("--ledger-file", {"default": "/var/lib/sovworks/qa/direct_review_ledger.json"}),
         ("--mirror-root", {"default": str(DEFAULT_MIRROR_ROOT)}),
-    )
-    for flag, kw in arg_specs:
-        parser.add_argument(flag, **kw)
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
     result = review_direct_pr(

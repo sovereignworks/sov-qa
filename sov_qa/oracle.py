@@ -491,23 +491,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-oracle")
     sub = parser.add_subparsers(dest="cmd", required=True)
     exp = sub.add_parser("explore")
-    exp.add_argument("--repo", required=True)
-    exp.add_argument("--uat-url", required=True)
-    exp.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    exp.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    exp.add_argument("--agent-token-file", required=True)
-    exp.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    exp.add_argument("--agile-token-file")
-    exp.add_argument("--story-id")
-    exp.add_argument("--delivery-id")
-    exp.add_argument("--author-family")
-    exp.add_argument("--plan-out")
-    exp.add_argument("--uat-auth-file")
-    exp.add_argument("--oracle-contract")
+    for flag, kw in (
+        ("--repo", {"required": True}), ("--uat-url", {"required": True}),
+        ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
+        ("--story-id", {}), ("--delivery-id", {}), ("--author-family", {}),
+        ("--plan-out", {}), ("--uat-auth-file", {}), ("--oracle-contract", {}),
+    ):
+        exp.add_argument(flag, **kw)  # type: ignore[arg-type]
     rep = sub.add_parser("replay")
-    rep.add_argument("--plan", required=True)
-    rep.add_argument("--uat-url", required=True)
-    rep.add_argument("--uat-auth-file")
+    for flag, kw in (("--plan", {"required": True}), ("--uat-url", {"required": True}), ("--uat-auth-file", {})):
+        rep.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     uat_auth = load_uat_auth(args.uat_auth_file) if args.uat_auth_file else None
     if args.cmd == "replay":

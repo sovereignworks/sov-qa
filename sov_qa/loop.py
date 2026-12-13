@@ -60,11 +60,37 @@ def _wait_for_ci(
             detail = log_tail or summary
             return False, f"CI check '{ci_check}' failed:\n{detail[-2000:]}"
         time.sleep(poll_s)
-    return False, f"CI check '{ci_check}' timed out"
+    return False, f"ci_timeout: CI check '{ci_check}' timed out"
 
 
-def _pause(agile: AgileClient, sprint_id: str, story_id: str, reason: str, processed: list[dict], **extra: object) -> dict:
+def _is_ci_timeout(detail: str) -> bool:
+    return (detail or "").strip().lower().startswith("ci_timeout:")
+
+
+def _new_telemetry() -> dict:
+    return {
+        "autonomous_completions": 0,
+        "auto_recovered_failures": 0,
+        "escalations_paused": 0,
+        "neon_interventions": 0,
+        "human_interventions": 0,
+        "phase_timings_s": {"coding": 0.0, "ci_wait": 0.0, "review": 0.0, "ship": 0.0, "oracle": 0.0},
+        "model_calls": {"author": 0, "review": 0, "oracle": 0},
+    }
+
+
+def _add_phase_time(tel: dict, phase: str, t0: float) -> None:
+    tel["phase_timings_s"][phase] = round(float(tel["phase_timings_s"][phase]) + (time.monotonic() - t0), 4)
+
+
+def _pause(
+    agile: AgileClient, sprint_id: str, story_id: str, reason: str, processed: list[dict],
+    telemetry: dict | None = None, **extra: object,
+) -> dict:
     agile.rpc("pause_sprint", sprint_id=sprint_id, reason=f"{reason}:{story_id}")
+    if telemetry is not None:
+        telemetry["escalations_paused"] = int(telemetry["escalations_paused"]) + 1
+        extra["sprint_telemetry"] = telemetry
     return {"ok": False, "paused": True, "sprint_id": sprint_id, "story_id": story_id, "reason": reason, "processed": processed, **extra}
 
 
@@ -163,6 +189,25 @@ def recover_story_pr(gh: GitHubClient, agile: AgileClient, owner: str, short: st
 already_delivered = _already_delivered
 
 
+def _timed_review_pr(
+    tel: dict, *, repo_slug: str, pr_number: int, enrolled: dict, gh: GitHubClient,
+    agent: AgentClient, agile: AgileClient, review_id: str | None, reviewer_id: str, ledger_path: str | Path | None,
+) -> dict:
+    rev: dict | None = None
+    t0 = time.monotonic()
+    for _ in range(2):
+        rev = review_pr(
+            repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh,
+            agent=agent, agile=agile, review_id=review_id, reviewer_id=reviewer_id, ledger_path=ledger_path,
+        )
+        tel["model_calls"]["review"] += len(rev.get("seats") or [])
+        if rev.get("approved") or not rev.get("retryable"):
+            break
+    _add_phase_time(tel, "review", t0)
+    assert rev is not None
+    return rev
+
+
 def run_active_sprint(
     *,
     program_code: str,
@@ -210,15 +255,17 @@ def run_active_sprint(
     sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}
     verified_codes = {_story_code(s.get("title")) for s in stories if s.get("status") in ("verified", "done")} - {""}
     processed: list[dict] = []
+    tel = _new_telemetry()
 
     for story in stories:
         if story.get("status") in ("verified", "done"):
             continue
         sid = story["id"]
+        recovered_in_story = False
         try:
             lint = agile.rpc("lint_story", story_id=sid)
             if not lint.get("ok"):
-                return _pause(agile, sprint_id, sid, "story_lint_failed", processed, lint=lint)
+                return _pause(agile, sprint_id, sid, "story_lint_failed", processed, telemetry=tel, lint=lint)
 
             prior = _already_delivered(agile, sid, f"{owner}/{short}") if story.get("status") == "in_review" else None
             pr_number: int | None = None
@@ -228,6 +275,7 @@ def run_active_sprint(
 
             if prior is not None:
                 merge_sha, delivery_id, author_family = prior["merge_sha"], prior["delivery_id"], prior["author_family"]
+                recovered_in_story = True
             else:
                 if story.get("status") == "backlog":
                     agile.rpc("transition_story", story_id=sid, new_status="ready")
@@ -235,18 +283,23 @@ def run_active_sprint(
                 recovered = recover_story_pr(gh_builder, agile, owner, short, sid) if story.get("status") == "in_review" else None
                 feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
                 if recovered is not None and recovered.get("merged"):
-                    auth, pr_number = recovered, int(recovered["pr_number"])
+                    auth, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
                     rev = {"approved": True, "author_family": recovered.get("author_family")}
                 else:
                     for attempt in range(1, max(1, max_story_attempts) + 1):
                         if attempt == 1 and recovered is not None:
-                            auth, pr_number = recovered, int(recovered["pr_number"])
+                            auth, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
                         else:
+                            t0 = time.monotonic()
                             auth = author_story(
                                 story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
                                 agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
                                 require_bwrap=require_bwrap, initial_feedback=feedback,
                             )
+                            _add_phase_time(tel, "coding", t0)
+                            tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
+                            if attempt > 1 or int(auth.get("rounds") or 1) > 1:
+                                recovered_in_story = True
                             if not auth.get("ok"):
                                 last_fail_reason = str(auth.get("reason") or "author_failed")
                                 break
@@ -258,20 +311,20 @@ def run_active_sprint(
                             story = {**story, "status": "in_review"}
                         sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
                         if not sync_ok:
-                            return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
+                            return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, telemetry=tel, pr_number=pr_number, detail=sync_err)
+                        t0 = time.monotonic()
                         ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
+                        _add_phase_time(tel, "ci_wait", t0)
                         if not ci_ok:
+                            if _is_ci_timeout(ci_detail):
+                                return _pause(agile, sprint_id, sid, "ci_timeout", processed, telemetry=tel, pr_number=pr_number, commit_sha=auth["commit_sha"], detail=ci_detail)
                             last_fail_reason, feedback, rev = "ci_failed", ci_detail, None
                             continue
-                        rev = None
-                        for _rev_try in range(2):
-                            rev = review_pr(
-                                repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
-                                agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"), reviewer_id=reviewer_id, ledger_path=ledger_path,
-                            )
-                            if rev.get("approved") or not rev.get("retryable"):
-                                break
-                        assert rev is not None
+                        rev = _timed_review_pr(
+                            tel, repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
+                            agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"),
+                            reviewer_id=reviewer_id, ledger_path=ledger_path,
+                        )
                         if rev.get("approved"):
                             break
                         last_fail_reason = str(rev.get("reason") or "changes_requested")
@@ -281,81 +334,80 @@ def run_active_sprint(
                 if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
                     if pr_number is not None:
                         gh_builder.add_labels(owner, short, pr_number, ["needs-mark"])
-                    return _pause(agile, sprint_id, sid, last_fail_reason, processed, pr_number=pr_number, author=auth, review=rev)
+                    return _pause(agile, sprint_id, sid, last_fail_reason, processed, telemetry=tel, pr_number=pr_number, author=auth, review=rev)
+                t0 = time.monotonic()
                 shipped = ship_pr(
                     repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_builder, mirror_dir=mirror_dir,
                     required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
                     agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
                 )
+                _add_phase_time(tel, "ship", t0)
                 if not shipped.get("delivered"):
-                    return _pause(agile, sprint_id, sid, str(shipped.get("reason") or "ship_failed"), processed, ship=shipped)
+                    return _pause(agile, sprint_id, sid, str(shipped.get("reason") or "ship_failed"), processed, telemetry=tel, ship=shipped)
                 merge_sha, delivery_id, author_family = shipped["merge_sha"], shipped.get("delivery_id"), rev.get("author_family")
 
             sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
             if not sync_ok:
-                return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, pr_number=pr_number, detail=sync_err)
+                return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, telemetry=tel, pr_number=pr_number, detail=sync_err)
 
             cur_code = _story_code(story.get("title"))
             if not uat_url:
-                return _pause(agile, sprint_id, sid, "verification_incomplete_no_uat_url", processed, pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
+                return _pause(agile, sprint_id, sid, "verification_incomplete_no_uat_url", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
             deferred_codes = sprint_codes - verified_codes - ({cur_code} if cur_code else set())
+            t0 = time.monotonic()
+            tel["model_calls"]["oracle"] += 1
             oracle_res = run_oracle(
                 repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=rev_agent, agile=rev_agile,
                 story_id=sid, delivery_id=delivery_id, author_family=author_family,
                 plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
                 deferred_story_codes=deferred_codes or None,
             )
+            _add_phase_time(tel, "oracle", t0)
             if not oracle_res.get("ok") or not oracle_res.get("passed"):
-                return _pause(agile, sprint_id, sid, "oracle_failed", processed, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
+                return _pause(agile, sprint_id, sid, "oracle_failed", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             agile.rpc("transition_story", story_id=sid, new_status="verified")
             if cur_code:
                 verified_codes.add(cur_code)
+            tel["autonomous_completions"] += 1
+            if recovered_in_story:
+                tel["auto_recovered_failures"] += 1
             processed.append({"story_id": sid, "pr_number": pr_number, "merge_sha": merge_sha, "delivery_id": delivery_id, "oracle": oracle_res})
         except Exception as exc:  # noqa: BLE001
-            return _pause(agile, sprint_id, sid, f"exception:{type(exc).__name__}", processed, detail=str(exc))
+            return _pause(agile, sprint_id, sid, f"exception:{type(exc).__name__}", processed, telemetry=tel, detail=str(exc))
 
     return {
         "ok": True, "sprint_id": sprint_id, "completed_count": len(processed),
-        "reviewer_agent_isolated": reviewer_agent is not None, "processed": processed,
+        "reviewer_agent_isolated": reviewer_agent is not None, "processed": processed, "sprint_telemetry": tel,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-loop")
-    parser.add_argument("--program", required=True)
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--mirror-dir", required=True)
-    parser.add_argument("--push-url", required=True)
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--reviewer-agent-token-file")
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file", required=True)
-    parser.add_argument("--reviewer-agile-token-file")
-    parser.add_argument("--builder-github-token-file", required=True)
-    parser.add_argument("--reviewer-github-token-file", required=True)
-    parser.add_argument("--review-app-id", type=int, required=True)
-    parser.add_argument("--mirror-sync-cmd")
-    parser.add_argument("--uat-url")
-    parser.add_argument("--uat-auth-file")
-    parser.add_argument("--oracle-contract")
-    parser.add_argument("--plan-out")
-    parser.add_argument("--ledger-file", default="/var/lib/sovworks/qa/review_ledger.json")
-    parser.add_argument("--provenance-dir", default="/var/lib/sovworks/qa/provenance")
-    parser.add_argument("--max-story-attempts", type=int, default=2)
-    parser.add_argument("--select-model")
-    parser.add_argument("--ci-check", default="test")
+    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+        ("--program", {"required": True}), ("--repo", {"required": True}),
+        ("--mirror-dir", {"required": True}), ("--push-url", {"required": True}),
+        ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
+        ("--reviewer-agent-token-file", {}), ("--agile-url", {"default": "http://127.0.0.1:18780"}),
+        ("--agile-token-file", {"required": True}), ("--reviewer-agile-token-file", {}),
+        ("--builder-github-token-file", {"required": True}), ("--reviewer-github-token-file", {"required": True}),
+        ("--review-app-id", {"type": int, "required": True}), ("--mirror-sync-cmd", {}),
+        ("--uat-url", {}), ("--uat-auth-file", {}), ("--oracle-contract", {}), ("--plan-out", {}),
+        ("--ledger-file", {"default": "/var/lib/sovworks/qa/review_ledger.json"}),
+        ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
+        ("--max-story-attempts", {"type": int, "default": 2}), ("--select-model", {}), ("--ci-check", {"default": "test"}),
+    )
+    for flag, kw in arg_specs:
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
-
-    enrolled = load_enrolled_repos(args.enrolled_repos)
-    rev_agent = AgentClient(load_token_file(args.reviewer_agent_token_file), base_url=args.agent_url) if args.reviewer_agent_token_file is not None else None
-    rev_agile = AgileClient(load_token_file(args.reviewer_agile_token_file), base_url=args.agile_url) if args.reviewer_agile_token_file is not None else None
     res = run_active_sprint(
         program_code=args.program, repo_slug=args.repo, mirror_dir=args.mirror_dir, push_url=args.push_url,
-        enrolled=enrolled, agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
-        reviewer_agent=rev_agent, agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url), agile_reviewer=rev_agile,
+        enrolled=load_enrolled_repos(args.enrolled_repos),
+        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        reviewer_agent=AgentClient(load_token_file(args.reviewer_agent_token_file), base_url=args.agent_url) if args.reviewer_agent_token_file is not None else None,
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url),
+        agile_reviewer=AgileClient(load_token_file(args.reviewer_agile_token_file), base_url=args.agile_url) if args.reviewer_agile_token_file is not None else None,
         mirror_sync_cmd=shlex.split(args.mirror_sync_cmd) if args.mirror_sync_cmd else None,
         gh_builder=GitHubClient(load_token_file(args.builder_github_token_file)),
         gh_reviewer=GitHubClient(load_token_file(args.reviewer_github_token_file)),

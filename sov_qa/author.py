@@ -195,7 +195,9 @@ def _check_static_product_gates(work: Path, safe_files: list[str]) -> tuple[bool
     return True, ""
 
 
-def _author_prompt(story: dict, repo_slug: str, skill_text: str, feedback: str = "") -> str:
+def _author_prompt(
+    story: dict, repo_slug: str, skill_text: str, feedback: str = "", *, has_prior_patch: bool = False,
+) -> str:
     parts = [
         skill_text.strip(),
         f"\nTarget external product repo: {repo_slug}",
@@ -204,12 +206,57 @@ def _author_prompt(story: dict, repo_slug: str, skill_text: str, feedback: str =
         f"Description:\n{story.get('body', '')}",
     ]
     if feedback:
-        parts.append(f"\nPrevious attempt failed local verification. Fix these exact issues:\n{feedback}")
+        note = "Your previous changes are already applied in this workspace; fix in place rather than starting from scratch.\n" if has_prior_patch else ""
+        parts.append(f"\nPrevious attempt failed local verification. {note}Fix these exact issues:\n{feedback}")
     parts.append(
         "\nEdit the repo files directly, run the test suite from sov-program.toml (or unittest), "
         "verify all tests pass, and summarize your changes."
     )
     return "\n".join(parts)
+
+
+def _apply_and_capture_patch(
+    work: Path,
+    base_sha: str,
+    patch: str,
+    *,
+    prior_patch: str,
+    prior_base_sha: str,
+    run_base_sha: str,
+) -> tuple[list[str], str]:
+    """Apply prior + incremental candidate patches cleanly and return (safe_changed_files, cumulative_patch)."""
+    if prior_patch and run_base_sha and run_base_sha != prior_base_sha:
+        _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=prior_patch)
+    _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
+    actual_files = check_changed_paths(_actual_changed_files(work))
+    if not prior_patch:
+        return actual_files, patch
+    _run_git(work, ["add", "-N", "--", *actual_files])
+    combined = _run_git(work, ["diff", "--no-ext-diff", "--no-textconv", base_sha, "--", *actual_files])
+    return actual_files, (combined or patch)
+
+
+def _build_author_call_payload(
+    *, prompt: str, short: str, full_repo: str, branch: str, base_branch: str, story_id: str,
+    pr_number: int | None, prior_patch: str, prior_base_sha: str, select: dict | None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "prompt": prompt,
+        "input_tiers": ["external_ok"],
+        "writable_workspace": True,
+        "workspace_repo": short,
+        "workspace_ref": prior_base_sha or (branch if pr_number is not None else base_branch),
+        "target_repo": full_repo,
+        "target_branch": branch,
+        "story_id": story_id,
+        "timeout_s": 600,
+        "wait_s": 60,
+    }
+    if prior_patch:
+        payload["workspace_patch"] = prior_patch
+    if select:
+        payload["select"] = select
+    return payload
 
 
 def author_story(
@@ -237,25 +284,14 @@ def author_story(
     story_id = str(story["id"])
     branch = validate_branch(f"story/{story_id[:12]}")
     skill_text = load_required_skill(SKILLS_DIR / "author.md")
-    feedback = initial_feedback
-    last_error = "author_failed"
+    feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
 
     for round_idx in range(1, max_rounds + 1):
-        prompt = _author_prompt(story, full_repo, skill_text, feedback=feedback)
-        call_payload = {
-            "prompt": prompt,
-            "input_tiers": ["external_ok"],
-            "writable_workspace": True,
-            "workspace_repo": short,
-            "workspace_ref": branch if pr_number is not None else base_branch,
-            "target_repo": full_repo,
-            "target_branch": branch,
-            "story_id": story_id,
-            "timeout_s": 600,
-            "wait_s": 60,
-        }
-        if select:
-            call_payload["select"] = select
+        prompt = _author_prompt(story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch))
+        call_payload = _build_author_call_payload(
+            prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
+            story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha, select=select,
+        )
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         if run.get("state") != "done":
@@ -283,16 +319,19 @@ def author_story(
                     git_token=gh.token if gh is not None else None,
                 )
             default_ref = f"origin/{branch}" if pr_number is not None else f"origin/{base_branch}"
-            checkout_ref = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else default_ref
+            run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
+            checkout_ref = prior_base_sha or run_base_sha or default_ref
             _run_git(work, ["checkout", "-B", branch, checkout_ref])
             base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
             main_base_sha = validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
             # Load sov-program.toml from UNPATCHED base tree so patches cannot hijack test commands.
             cfg = load_program_config(work)
-            _run_git(work, ["apply", "--whitespace=nowarn", "-"], input_text=patch)
-            actual_files = check_changed_paths(_actual_changed_files(work))
+            actual_files, combined_patch = _apply_and_capture_patch(
+                work, base_sha, patch, prior_patch=prior_patch, prior_base_sha=prior_base_sha, run_base_sha=run_base_sha,
+            )
 
             rc, test_out = _run_local_tests(work, cfg, require_bwrap=require_bwrap)
+            att_base_sha = run_base_sha or base_sha
             patch_sha = hashlib.sha256(patch.encode("utf-8")).hexdigest()
             if agile is not None:
                 agile.rpc(
@@ -305,14 +344,12 @@ def author_story(
                     artifact_sha256=patch_sha,
                 )
             if rc != 0:
-                last_error = f"local_tests_failed_rc_{rc}"
-                feedback = test_out
+                last_error, feedback, prior_patch, prior_base_sha = f"local_tests_failed_rc_{rc}", test_out, combined_patch, base_sha
                 continue
 
             gates_ok, gate_err = _check_static_product_gates(work, actual_files)
             if not gates_ok:
-                last_error = gate_err.split(":", 1)[0]
-                feedback = gate_err
+                last_error, feedback, prior_patch, prior_base_sha = gate_err.split(":", 1)[0], gate_err, combined_patch, base_sha
                 continue
 
             safe_files = check_changed_paths(_actual_changed_files(work))
@@ -323,7 +360,7 @@ def author_story(
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
                 f"Sov-Story-Id: {story_id}\n"
                 f"Sov-Author-Call-Id: {call_id}\n"
-                f"Sov-Base-Sha: {base_sha}\n"
+                f"Sov-Base-Sha: {att_base_sha}\n"
                 f"Sov-Patch-Sha256: {patch_sha}\n"
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
@@ -344,11 +381,11 @@ def author_story(
                 cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
             )
             if has_py_src and rg.get("skipped"):
-                last_error = "missing_tests_for_code_change"
+                last_error, prior_patch, prior_base_sha = "missing_tests_for_code_change", combined_patch, base_sha
                 feedback = "Python source files changed without adding or updating any test file. Add tests covering the change."
                 continue
             if not rg["ok"]:
-                last_error = f"red_green_failed:{rg['reason']}"
+                last_error, prior_patch, prior_base_sha = f"red_green_failed:{rg['reason']}", combined_patch, base_sha
                 feedback = f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
                 continue
 
@@ -365,7 +402,7 @@ def author_story(
                 f"Automated external-product change for story `{story_id}`.\n\n"
                 f"Sov-Story-Id: {story_id}\n"
                 f"Sov-Author-Call-Id: {call_id}\n"
-                f"Sov-Base-Sha: {base_sha}\n"
+                f"Sov-Base-Sha: {att_base_sha}\n"
                 f"Sov-Patch-Sha256: {patch_sha}\n"
                 f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
             )
@@ -414,23 +451,17 @@ def author_story(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-author")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--story-id", required=True)
-    parser.add_argument("--story-title", required=True)
-    parser.add_argument("--story-body", default="")
-    parser.add_argument("--mirror-dir", required=True)
-    parser.add_argument("--push-url", required=True)
-    parser.add_argument("--base-branch", default="main")
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
-    parser.add_argument("--agent-token-file", required=True)
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file")
-    parser.add_argument("--github-api", default="https://api.github.com")
-    parser.add_argument("--github-token-file")
-    parser.add_argument("--max-rounds", type=int, default=2)
-    parser.add_argument("--select-model")
-    parser.add_argument("--select-family")
+    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+        ("--repo", {"required": True}), ("--story-id", {"required": True}), ("--story-title", {"required": True}),
+        ("--story-body", {"default": ""}), ("--mirror-dir", {"required": True}), ("--push-url", {"required": True}),
+        ("--base-branch", {"default": "main"}), ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
+        ("--github-api", {"default": "https://api.github.com"}), ("--github-token-file", {}),
+        ("--max-rounds", {"type": int, "default": 2}), ("--select-model", {}), ("--select-family", {}),
+    )
+    for flag, kw in arg_specs:
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
     enrolled = load_enrolled_repos(args.enrolled_repos)
