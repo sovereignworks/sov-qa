@@ -289,13 +289,11 @@ def ship_pr(
                 summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]} smoke={smoke_hash[:12]}",
             )
 
-        provenance_path = None
-        provenance_error = None
+        provenance_path, provenance_error = None, None
         if provenance_dir is not None:
             try:
-                pdir = Path(provenance_dir)
-                pdir.mkdir(parents=True, exist_ok=True)
-                pfile = pdir / f"{short}-{merge_sha[:12]}.provenance.json"
+                pfile = Path(provenance_dir) / f"{short}-{merge_sha[:12]}.provenance.json"
+                pfile.parent.mkdir(parents=True, exist_ok=True)
                 pfile.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
                 provenance_path = str(pfile)
             except OSError as exc:
@@ -327,16 +325,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ci_app_id <= 0 or args.review_app_id <= 0:
         raise ValueError("positive_app_id_required")
-    enrolled = load_enrolled_repos(args.enrolled_repos)
-    gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
-    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
-    ci_checks = args.ci_check or ["test"]
-    req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in ci_checks}
+    req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in (args.ci_check or ["test"])}
     req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
     result = ship_pr(
-        repo_slug=args.repo, pr_number=args.pr, enrolled=enrolled, gh=gh, mirror_dir=args.mirror_dir,
-        required_checks=req_checks, agile=agile, story_id=args.story_id, review_id=args.review_id,
-        merge_cmd=args.merge_cmd, provenance_dir=args.provenance_dir, use_merge_queue=args.merge_queue,
+        repo_slug=args.repo, pr_number=args.pr, enrolled=load_enrolled_repos(args.enrolled_repos),
+        gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
+        mirror_dir=args.mirror_dir, required_checks=req_checks,
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
+        story_id=args.story_id, review_id=args.review_id, merge_cmd=args.merge_cmd,
+        provenance_dir=args.provenance_dir, use_merge_queue=args.merge_queue,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1

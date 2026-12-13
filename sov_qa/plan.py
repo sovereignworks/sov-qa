@@ -60,12 +60,12 @@ def run_plan_stage(
     if oracle_contract_path:
         cdata = load_validated_contract(Path(oracle_contract_path))
         raw_evals = cdata.get("evaluations")
-        evals = raw_evals if isinstance(raw_evals, list) else []
+        evals: list = raw_evals if isinstance(raw_evals, list) else []
         latest_raw = evals[-1] if evals and isinstance(evals[-1], dict) else None
         latest_eval = None
         if latest_raw is not None:
             raw_res = latest_raw.get("results")
-            res_list = raw_res if isinstance(raw_res, list) else []
+            res_list: list = raw_res if isinstance(raw_res, list) else []
             def _opt_int(v: object) -> int | None:
                 return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
             def _opt_errs(v: object) -> list[str]:
@@ -87,7 +87,7 @@ def run_plan_stage(
                 "omitted_results": max(0, len(res_list) - 25),
             }
         raw_amds_val = cdata.get("amendments")
-        raw_amds = raw_amds_val if isinstance(raw_amds_val, list) else []
+        raw_amds: list = raw_amds_val if isinstance(raw_amds_val, list) else []
         recent_amds = [
             {
                 "id": sanitize_prompt_str(a.get("amendment_id"), 24),
@@ -157,29 +157,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
-    enrolled = load_enrolled_repos(args.enrolled_repos)
-    agent = AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url)
-    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)
-    select: dict[str, str] = {"review_tier": "top"}
-    if args.select_model:
-        select["model"] = args.select_model
-    if args.select_family:
-        select["family"] = args.select_family
-    fb_text = args.human_feedback
-    if args.human_feedback_file:
-        fb_text = (fb_text + "\n" + Path(args.human_feedback_file).read_text(encoding="utf-8")).strip()
+    select: dict[str, str] = {"review_tier": "top", **{k: v for k, v in (("model", args.select_model), ("family", args.select_family)) if v}}
+    fb_text = (args.human_feedback + "\n" + Path(args.human_feedback_file).read_text(encoding="utf-8")).strip() if args.human_feedback_file else args.human_feedback
     res = run_plan_stage(
-        args.stage,
-        program_code=args.program,
-        repo_slug=args.repo,
-        enrolled=enrolled,
-        agent=agent,
-        agile=agile,
-        sprint_id=args.sprint_id,
-        select=select,
-        oracle_contract_path=args.oracle_contract,
-        human_feedback=fb_text,
-        timeout_s=args.timeout_s,
+        args.stage, program_code=args.program, repo_slug=args.repo,
+        enrolled=load_enrolled_repos(args.enrolled_repos),
+        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url),
+        sprint_id=args.sprint_id, select=select, oracle_contract_path=args.oracle_contract,
+        human_feedback=fb_text, timeout_s=args.timeout_s,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["ok"] else 1
