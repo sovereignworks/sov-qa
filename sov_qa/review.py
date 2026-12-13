@@ -103,14 +103,17 @@ _NIT_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _DEFECT_TEXT_RE = re.compile(
-    r"\b(bug|crash|fail|error|exception|wrong|broken|leak|race|deadlock|corrupt|overwrite|missing\s+test|security|bypass|regression|timeout|stall|duplicate|mismatch)\b",
+    r"\b(bug|crash\w*|fail\w*|error\w*|exception\w*|wrong|broken|leak\w*|race|deadlock|corrupt\w*|overwrit\w*|missing\s+test|security|bypass\w*|regression|timeout|stall\w*|duplicat\w*|mismatch\w*|strip\w*|drop\w*|los[et]\w*)",
     re.IGNORECASE,
 )
 
 
 def _is_non_blocking_nit(item: object, issue: str) -> bool:
-    if isinstance(item, dict) and (item.get("blocking") is False or str(item.get("severity") or "").strip().lower() in _NON_BLOCKING_SEVERITIES):
-        return True
+    if isinstance(item, dict):
+        if item.get("blocking") is False:
+            return True
+        if sev := str(item.get("severity") or "").strip().lower():
+            return sev in _NON_BLOCKING_SEVERITIES
     return bool(_NIT_TEXT_RE.search(issue) and not _RUNTIME_FAIL_RE.search(issue) and not _DEFECT_TEXT_RE.search(issue))
 
 
@@ -151,8 +154,6 @@ def _invalid_verdict(summary: str, finding: str) -> dict:
 def parse_verdict_json(raw_answer: str) -> dict:
     """Fail-closed strict JSON verdict parser enforcing concrete evidence for blocking findings."""
     text = (raw_answer or "").strip()
-    if "```" in text and (blocks := re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)):
-        text = "\n".join(blocks)
     if "{" not in text or "}" not in text:
         return _invalid_verdict("malformed_review_output", "No JSON verdict found")
     parsed = _extract_verdict_dict(text)

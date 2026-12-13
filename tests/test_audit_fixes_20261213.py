@@ -1,6 +1,7 @@
 """Regression tests for Astra SovWorks Audit findings (High #2, High #3, Medium #1, Medium #2, telemetry)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ from unittest import mock
 
 from sov_qa import author as author_mod
 from sov_qa import loop as loop_mod
-from sov_qa.review import parse_verdict_json
+from sov_qa.review import parse_verdict_json, review_pr
 from sov_qa.review_direct import review_direct_pr
 
 
@@ -158,6 +159,54 @@ class TestAuditFixes20261213(unittest.TestCase):
             pushed = _git(bare, "show", f"{res['commit_sha']}:app.py")
             self.assertIn("return a + b", pushed)
 
+            # End-to-end check: the multi-round authored commit MUST pass review_pr broker attestation!
+            commit_msg = _git(bare, "log", "-1", "--pretty=%B", res["commit_sha"])
+            delta_patch = (
+                "diff --git a/tests/test_app.py b/tests/test_app.py\n"
+                "--- a/tests/test_app.py\n"
+                "+++ b/tests/test_app.py\n"
+                "@@ -2,5 +2,5 @@\n"
+                " from app import add\n"
+                " class T(unittest.TestCase):\n"
+                "     def test_add(self):\n"
+                "-        self.assertEqual(add(2, 3), 6)\n"
+                "+        self.assertEqual(add(2, 3), 5)\n"
+                " if __name__ == '__main__':\n"
+                "     unittest.main()\n"
+            )
+
+            class _ReviewGH:
+                def get_pr(self, *_a: object) -> dict:
+                    return {"number": 5, "title": "Add helper", "body": "", "head": {"ref": res["branch"], "sha": res["commit_sha"]}}
+
+                def list_pr_files(self, *_a: object) -> list[str]:
+                    return list(res["changed_files"])
+
+                def get_commit(self, *_a: object) -> dict:
+                    return {"commit": {"message": commit_msg}}
+
+                def create_check_run(self, *_a: object, **_kw: object) -> dict:
+                    return {"id": 1}
+
+            class _ReviewAgent:
+                def get_attestation(self, call_id: str) -> dict:
+                    self.assertEqual(call_id, "call-r2")
+                    return {
+                        "state": "done", "family": "openai", "target_repo": "sovereignworks/demo",
+                        "target_branch": res["branch"], "workspace_base_sha": "f" * 40,
+                        "workspace_patch_sha256": hashlib.sha256(delta_patch.encode("utf-8")).hexdigest(),
+                    }
+
+                def call_and_wait(self, _p: dict) -> dict:
+                    return {"id": "rev-1", "state": "done", "family": "anthropic", "answer": '{"verdict":"APPROVE","summary":"ok","findings":[]}'}
+
+            _ReviewAgent.assertEqual = self.assertEqual  # type: ignore[attr-defined]
+            rev_res = review_pr(
+                repo_slug="sovereignworks/demo", pr_number=5, enrolled=enrolled,
+                gh=_ReviewGH(), agent=_ReviewAgent(),  # type: ignore[arg-type]
+            )
+            self.assertTrue(rev_res["ok"] and rev_res["approved"], rev_res)
+
     def test_ci_timeout_pauses_without_rewriting_code_and_emits_telemetry(self) -> None:
         class _MiniAgile:
             def __init__(self) -> None:
@@ -232,11 +281,13 @@ class TestAuditFixes20261213(unittest.TestCase):
             self.assertEqual(saved["sovereignworks/repo-a#1"]["rejected_sha"], "1" * 40)
 
     def test_parse_verdict_json_multi_json_preamble_and_non_blocking_nits(self) -> None:
-        # Multi-JSON status preamble before final verdict object must parse cleanly.
+        # Multi-JSON status preamble AND fenced status block before unfenced verdict must parse cleanly.
         preamble = '{"status": "running tests"}\n{"progress": 100}\n{"verdict": "APPROVE", "summary": "all green", "findings": []}'
-        ok_res = parse_verdict_json(preamble)
-        self.assertEqual(ok_res["verdict"], "APPROVE")
-        self.assertTrue(ok_res["evidence_valid"])
+        self.assertEqual(parse_verdict_json(preamble)["verdict"], "APPROVE")
+        fenced_preamble = '```json\n{"status":"running tests"}\n```\n{"verdict":"APPROVE","summary":"green","findings":[]}'
+        fenced_res = parse_verdict_json(fenced_preamble)
+        self.assertEqual(fenced_res["verdict"], "APPROVE")
+        self.assertTrue(fenced_res["evidence_valid"])
 
         # Explicit nit severity or naming-only nit must NOT produce grounded blocking findings even with file:line.
         nit_payload = json.dumps({
@@ -251,13 +302,16 @@ class TestAuditFixes20261213(unittest.TestCase):
         self.assertEqual(len(nit_res["nits"]), 2)
         self.assertFalse(nit_res["evidence_valid"])
 
-        # Real blocker defect with file:line remains grounded and blocking.
+        # Explicit blocker mentioning "whitespace" and inflected defect verbs MUST remain grounded and blocking!
         bug_payload = json.dumps({
-            "verdict": "CHANGES_REQUESTED", "summary": "real bug",
-            "findings": [{"severity": "blocker", "issue": "Null pointer crash on empty list", "evidence": "app.py:19"}],
+            "verdict": "CHANGES_REQUESTED", "summary": "real bugs",
+            "findings": [
+                {"severity": "blocker", "issue": "CSV writer strips significant whitespace from quoted values", "evidence": "app.py:19"},
+                {"issue": "Parser crashes on whitespace formatting edge case", "evidence": "app.py:24"},
+            ],
         })
         bug_res = parse_verdict_json(bug_payload)
-        self.assertEqual(len(bug_res["grounded_findings"]), 1)
+        self.assertEqual(len(bug_res["grounded_findings"]), 2)
         self.assertTrue(bug_res["evidence_valid"])
 
     def test_run_active_sprint_emits_autonomous_and_recovered_telemetry(self) -> None:
@@ -286,7 +340,7 @@ class TestAuditFixes20261213(unittest.TestCase):
         with (
             mock.patch.object(loop_mod, "author_story", side_effect=lambda s, **_kw: {"ok": True, "pr_number": 10, "commit_sha": "b" * 40, "review_id": "r1", "rounds": rounds_map[s["id"]]}),
             mock.patch.object(loop_mod, "_wait_for_ci", return_value=(True, "ci_passed")),
-            mock.patch.object(loop_mod, "review_pr", return_value={"ok": True, "approved": True, "author_family": "openai"}),
+            mock.patch.object(loop_mod, "review_pr", return_value={"ok": True, "approved": True, "author_family": "openai", "seats": [{"family": "anthropic"}, {"family": "xai"}]}),
             mock.patch.object(loop_mod, "ship_pr", return_value={"ok": True, "delivered": True, "merge_sha": "c" * 40, "delivery_id": "del-1"}),
             mock.patch.object(loop_mod, "run_oracle", return_value={"ok": True, "passed": True}),
         ):
@@ -302,7 +356,7 @@ class TestAuditFixes20261213(unittest.TestCase):
         self.assertEqual(tel["escalations_paused"], 0)
         self.assertEqual(tel["neon_interventions"], 0)
         self.assertEqual(tel["human_interventions"], 0)
-        self.assertEqual(tel["model_calls"], {"author": 3, "review": 2, "oracle": 2})
+        self.assertEqual(tel["model_calls"], {"author": 3, "review": 4, "oracle": 2})
 
 
 if __name__ == "__main__":

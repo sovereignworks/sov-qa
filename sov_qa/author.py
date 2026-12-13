@@ -331,7 +331,8 @@ def author_story(
             )
 
             rc, test_out = _run_local_tests(work, cfg, require_bwrap=require_bwrap)
-            patch_sha = hashlib.sha256(combined_patch.encode("utf-8")).hexdigest()
+            att_base_sha = run_base_sha or base_sha
+            patch_sha = hashlib.sha256(patch.encode("utf-8")).hexdigest()
             if agile is not None:
                 agile.rpc(
                     "record_evidence",
@@ -359,7 +360,7 @@ def author_story(
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
                 f"Sov-Story-Id: {story_id}\n"
                 f"Sov-Author-Call-Id: {call_id}\n"
-                f"Sov-Base-Sha: {base_sha}\n"
+                f"Sov-Base-Sha: {att_base_sha}\n"
                 f"Sov-Patch-Sha256: {patch_sha}\n"
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
@@ -401,7 +402,7 @@ def author_story(
                 f"Automated external-product change for story `{story_id}`.\n\n"
                 f"Sov-Story-Id: {story_id}\n"
                 f"Sov-Author-Call-Id: {call_id}\n"
-                f"Sov-Base-Sha: {base_sha}\n"
+                f"Sov-Base-Sha: {att_base_sha}\n"
                 f"Sov-Patch-Sha256: {patch_sha}\n"
                 f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
             )
