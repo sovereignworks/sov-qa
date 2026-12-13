@@ -310,22 +310,19 @@ def ship_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-ship")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--mirror-dir", required=True)
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--github-api", default="https://api.github.com")
-    parser.add_argument("--github-token-file", required=True)
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file")
-    parser.add_argument("--story-id")
-    parser.add_argument("--review-id")
-    parser.add_argument("--ci-check", action="append", default=None)
-    parser.add_argument("--ci-app-id", type=int, default=GITHUB_ACTIONS_APP_ID)
-    parser.add_argument("--review-app-id", type=int, required=True)
-    parser.add_argument("--provenance-dir", default="/var/lib/sovworks/qa/provenance")
-    parser.add_argument("--merge-cmd", nargs="+")
-    parser.add_argument("--merge-queue", action="store_true")
+    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+        ("--repo", {"required": True}), ("--pr", {"type": int, "required": True}),
+        ("--mirror-dir", {"required": True}), ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--github-api", {"default": "https://api.github.com"}), ("--github-token-file", {"required": True}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
+        ("--story-id", {}), ("--review-id", {}), ("--ci-check", {"action": "append", "default": None}),
+        ("--ci-app-id", {"type": int, "default": GITHUB_ACTIONS_APP_ID}),
+        ("--review-app-id", {"type": int, "required": True}),
+        ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
+        ("--merge-cmd", {"nargs": "+"}), ("--merge-queue", {"action": "store_true"}),
+    )
+    for flag, kw in arg_specs:
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
     if args.ci_app_id <= 0 or args.review_app_id <= 0:
