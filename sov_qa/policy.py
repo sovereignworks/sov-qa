@@ -253,11 +253,11 @@ def _count_lines(path: Path) -> int:
 
 
 def _ci_gate_tamper_violations(root: Path) -> list[str]:
-    bref = os.environ.get("GITHUB_BASE_REF", "").strip()
-    base = os.environ.get("SOV_GATE_GUARD_BASE", "").strip() or (f"origin/{bref}" if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref else "")
-    if not base:
-        return []
-    rep = check_gate_tamper(root, base)
+    base = os.environ.get("SOV_GATE_GUARD_BASE", "").strip()
+    ws, bref = os.environ.get("GITHUB_WORKSPACE", "").strip(), os.environ.get("GITHUB_BASE_REF", "").strip()
+    if not base and os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref and (root / ".git").exists() and (not ws or root == Path(ws).resolve()):
+        base = f"origin/{bref}"
+    rep = check_gate_tamper(root, base) if base else {"ok": True}
     return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(rep['tampered_files']) or 'diff_error'}"]
 
 
