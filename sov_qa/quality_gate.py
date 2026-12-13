@@ -387,6 +387,7 @@ def check_quality_gate(
     diff_ref: str | None = None,
     run_format_check: bool = False,
     changed_files: list[str] | None = None,
+    max_complexity_cap: int | None = None,
 ) -> dict[str, Any]:
     """Run SOTA AST statement, anti-golfing, clone, blob, and capability-budget gate."""
     root = Path(repo_dir).resolve()
@@ -407,10 +408,11 @@ def check_quality_gate(
     targets, target_errs = _sanitize_targets(root, changed_files)
     violations.extend(target_errs)
     if run_complexipy:
+        cpx_limit = min(cfg["max_cognitive_complexity"], max_complexity_cap) if max_complexity_cap is not None else cfg["max_cognitive_complexity"]
         violations.extend(
             run_complexipy_check(
                 root,
-                max_complexity=cfg["max_cognitive_complexity"],
+                max_complexity=cpx_limit,
                 diff_ref=diff_ref,
                 targets=targets or None,
             )

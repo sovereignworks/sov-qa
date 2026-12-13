@@ -188,6 +188,7 @@ def _check_static_product_gates(
             run_complexipy=True,
             run_format_check=(execution_mode == "architect_direct"),
             changed_files=safe_files,
+            max_complexity_cap=15 if execution_mode == "architect_direct" else None,
         )
     else:
         size_rep = check_size_gate(work)
@@ -321,10 +322,11 @@ def _verify_test_coverage(
     require_bwrap: bool,
 ) -> tuple[bool, str, str]:
     has_py_src = any(f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_")) for f in safe_files)
-    has_test = any(f.endswith(".py") and (f.startswith("tests/") or Path(f).name.startswith("test_")) for f in safe_files)
-    if has_py_src and not has_test:
-        return False, "missing_tests_for_code_change", "Python source files changed without adding or updating any test file. Add tests covering the change."
     if execution_mode == "architect_direct":
+        amr = [f for f in _run_git(work, ["diff", "--name-only", "--diff-filter=AMR", f"{main_base_sha}..{commit_sha}"]).splitlines() if f]
+        has_test = any(f.endswith(".py") and (f.startswith("tests/") or Path(f).name.startswith("test_")) and (work / f).is_file() for f in amr)
+        if has_py_src and not has_test:
+            return False, "missing_tests_for_code_change", "Python source files changed without adding or updating any test file. Add tests covering the change."
         return True, "", ""
     allow_net = bool((cfg.get("testing") or {}).get("test_network", False))
     rg = check_red_green(
@@ -332,6 +334,8 @@ def _verify_test_coverage(
         setup_cmd=cfg["commands"].get("setup"),
         cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
     )
+    if has_py_src and rg.get("skipped"):
+        return False, "missing_tests_for_code_change", "Python source files changed without adding or updating any test file. Add tests covering the change."
     if not rg["ok"]:
         return False, f"red_green_failed:{rg['reason']}", f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
     return True, "", ""

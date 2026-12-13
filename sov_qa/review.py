@@ -382,10 +382,10 @@ def review_pr(
                 "findings": [f"Reviewer seat {seat_idx + 1} infra failure: state={run.get('state')} error={run.get('error')}"],
             }
             seats.append({
-            "call_id": run.get("id"), "family": fam, "lane_key": run.get("lane_key"), "model": run.get("model"),
-            "input_tokens": run.get("input_tokens"), "output_tokens": run.get("output_tokens"),
-            "cache_read_tokens": run.get("cache_read_tokens"), **verdict,
-        })
+                "call_id": run.get("id"), "family": fam, "lane_key": run.get("lane_key"), "model": run.get("model"),
+                "input_tokens": run.get("input_tokens"), "output_tokens": run.get("output_tokens"),
+                "cache_read_tokens": run.get("cache_read_tokens"), **verdict,
+            })
             break
         elif fam in used_families:
             verdict = {

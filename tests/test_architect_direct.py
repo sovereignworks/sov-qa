@@ -7,7 +7,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from sov_qa.author import author_story
+from sov_qa.author import (
+    _check_static_product_gates,
+    _verify_test_coverage,
+    author_story,
+)
 from sov_qa.quality_gate import (
     extract_decision_brief,
     extract_run_usage,
@@ -279,6 +283,70 @@ class TestArchitectDirect(unittest.TestCase):
             self.assertEqual(res["last_error"], "size_gate_failed")
             self.assertEqual(res["blocker"]["next_owner"], "architect")
             self.assertTrue(res["blocker"]["preserved_patch_sha"])
+
+    def test_architect_direct_enforces_complexity_15_even_if_budget_higher(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sov-arch-cpx50-") as td:
+            root = Path(td)
+            mirror, _, _ = _make_product_repos(root)
+            work = root / "work"
+            _git(root, "clone", "-b", "main", str(mirror), str(work))
+            (work / "sov_budget.toml").write_text(
+                (work / "sov_budget.toml").read_text(encoding="utf-8").replace(
+                    "max_cognitive_complexity = 15", "max_cognitive_complexity = 50",
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "apply", "-"], cwd=str(work), input=_HIGH_COMPLEXITY_PATCH, text=True, check=True)
+            ok, err, _ = _check_static_product_gates(
+                work, ["app/core.py", "tests/test_core.py"], execution_mode="architect_direct",
+            )
+            self.assertFalse(ok)
+            self.assertIn("cognitive_complexity_exceeded", err)
+
+    def test_verify_test_coverage_rejects_deleted_test_and_allows_rework_commit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sov-arch-cov-") as td:
+            root = Path(td)
+            mirror, _, base_sha = _make_product_repos(root)
+            work = root / "work"
+            _git(root, "clone", "-b", "main", str(mirror), str(work))
+            _git(work, "config", "user.name", "Test")
+            _git(work, "config", "user.email", "test@example.com")
+            # 1) Deleting a test file must NEVER satisfy required test coverage.
+            (work / "app" / "core.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+            (work / "tests" / "test_core.py").unlink()
+            _git(work, "add", "-A")
+            _git(work, "commit", "-m", "delete test")
+            del_sha = _git(work, "rev-parse", "HEAD")
+            ok_del, err_del, _ = _verify_test_coverage(
+                work, ["app/core.py", "tests/test_core.py"], execution_mode="architect_direct",
+                main_base_sha=base_sha, commit_sha=del_sha, cfg={"commands": {"test": ["true"]}}, require_bwrap=False,
+            )
+            self.assertFalse(ok_del)
+            self.assertEqual(err_del, "missing_tests_for_code_change")
+
+            # 2) Source-only rework commit on a branch that already changed tests succeeds in both modes.
+            _git(work, "reset", "--hard", base_sha)
+            subprocess.run(["git", "apply", "-"], cwd=str(work), input=_VALID_PATCH, text=True, check=True)
+            _git(work, "add", "-A")
+            _git(work, "commit", "-m", "round 1 with tests")
+            (work / "app" / "core.py").write_text(
+                (work / "app" / "core.py").read_text(encoding="utf-8").replace("adjusted = total + 0", "adjusted = total"),
+                encoding="utf-8",
+            )
+            _git(work, "add", "app/core.py")
+            _git(work, "commit", "-m", "round 2 source-only rework")
+            rework_sha = _git(work, "rev-parse", "HEAD")
+            cfg = {"commands": {"test": ["python3", "-m", "unittest", "discover", "-s", "tests"]}}
+            ok_dir, _, _ = _verify_test_coverage(
+                work, ["app/core.py"], execution_mode="architect_direct",
+                main_base_sha=base_sha, commit_sha=rework_sha, cfg=cfg, require_bwrap=False,
+            )
+            self.assertTrue(ok_dir)
+            ok_auto, _, _ = _verify_test_coverage(
+                work, ["app/core.py"], execution_mode="autonomous_sprint",
+                main_base_sha=base_sha, commit_sha=rework_sha, cfg=cfg, require_bwrap=False,
+            )
+            self.assertTrue(ok_auto)
 
     def test_invalid_execution_mode_raises(self) -> None:
         with self.assertRaises(ValueError):
