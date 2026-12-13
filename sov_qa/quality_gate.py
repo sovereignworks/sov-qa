@@ -23,7 +23,8 @@ HUMAN_GATE_APPROVERS = frozenset({"markcromwell"})
 GATE_CONFIG_EXACT = frozenset({
     "sov_budget.toml", "sov-program.toml", "complexipy-snapshot.json", "complexipy.toml",
     ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
-    "setup.cfg", "tach.toml", "codeowners", "scripts/quality_gate.py",
+    "setup.cfg", "tach.toml", "codeowners", ".github/codeowners", "docs/codeowners",
+    "scripts/quality_gate.py",
 })
 GATE_CONFIG_PREFIXES = (".github/workflows/", ".github/codeowners", ".sovworks/", ".sov-qa/", "rules/", "skills/")
 PYPROJECT_GATE_KEYS = ("ruff", "pyright", "complexipy", "pytest", "sov", "tach", "mypy")
@@ -400,15 +401,13 @@ def check_quality_gate(
     }
 
 
-def _gate_tamper_label(raw: str, patch: str) -> str | None:
+def _gate_tamper_label(raw: str) -> str | None:
     if not raw:
         return None
     low = raw.replace("\\", "/").lstrip("/").lower()
     if low in GATE_CONFIG_EXACT or any(low.startswith(p) for p in GATE_CONFIG_PREFIXES):
         return raw
-    if low == "pyproject.toml" and (not patch or any(f"tool.{k}" in patch.lower() or f"[{k}]" in patch.lower() for k in PYPROJECT_GATE_KEYS)):
-        return "pyproject.toml:gate_config"
-    return None
+    return "pyproject.toml:gate_config" if low == "pyproject.toml" else None
 
 
 def find_gate_tamper_paths(items: list[dict[str, Any]] | list[str]) -> list[str]:
@@ -416,8 +415,7 @@ def find_gate_tamper_paths(items: list[dict[str, Any]] | list[str]) -> list[str]
     found: set[str] = set()
     for it in items:
         names = (it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or ""))
-        patch = "" if isinstance(it, str) else str(it.get("patch") or "")
-        found.update(lbl for n in names if (lbl := _gate_tamper_label(n, patch)))
+        found.update(lbl for n in names if (lbl := _gate_tamper_label(n)))
     return sorted(found)
 
 
@@ -425,7 +423,10 @@ def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
     proc = subprocess.run(["git", "show", f"{ref}:pyproject.toml"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
     if proc.returncode != 0 or not proc.stdout.strip():
         return {}
-    tools = tomllib.loads(proc.stdout).get("tool") or {}
+    try:
+        tools = tomllib.loads(proc.stdout).get("tool") or {}
+    except tomllib.TOMLDecodeError:
+        return {"__invalid_toml__": proc.stdout}
     return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
 
 

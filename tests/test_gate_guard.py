@@ -78,20 +78,35 @@ class TestGateTamperGuard(unittest.TestCase):
             self.assertFalse(blocked["ok"])
             self.assertIn("pyproject.toml:gate_config", blocked["tampered_files"])
 
-    def test_blocks_ci_workflow_codeowners_ruff_and_rename_evasion(self) -> None:
+            # Malformed pyproject.toml must fail closed instead of crashing
+            (repo / "pyproject.toml").write_text("[tool.ruff\nbroken", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "broken toml")
+            broken = check_gate_tamper(repo, base)
+            self.assertFalse(broken["ok"])
+            self.assertIn("pyproject.toml:gate_config", broken["tampered_files"])
+
+    def test_blocks_ci_workflow_codeowners_ruff_deep_pyproject_and_rename_evasion(self) -> None:
         tampered = find_gate_tamper_paths([
             {"filename": "renamed_budget.toml", "previous_filename": "sov_budget.toml", "patch": ""},
             {"filename": ".github/workflows/ci.yml", "previous_filename": "", "patch": ""},
             {"filename": ".github/CODEOWNERS", "previous_filename": "", "patch": ""},
+            {"filename": "docs/CODEOWNERS", "previous_filename": "", "patch": ""},
             {"filename": "ruff.toml", "previous_filename": "", "patch": ""},
             {"filename": "complexipy.toml", "previous_filename": "", "patch": ""},
+            {"filename": "pyproject.toml", "previous_filename": "", "patch": "@@ -40 +40 @@\n-line-length = 100\n+line-length = 240"},
         ])
         self.assertEqual(
             tampered,
-            [".github/CODEOWNERS", ".github/workflows/ci.yml", "complexipy.toml", "ruff.toml", "sov_budget.toml"],
+            [
+                ".github/CODEOWNERS", ".github/workflows/ci.yml", "complexipy.toml",
+                "docs/CODEOWNERS", "pyproject.toml:gate_config", "ruff.toml", "sov_budget.toml",
+            ],
         )
         self.assertTrue(policy.is_protected_path("ruff.toml"))
         self.assertTrue(policy.is_protected_path("pyrightconfig.json"))
+        self.assertTrue(policy.is_protected_path("docs/CODEOWNERS"))
+        self.assertTrue(policy.is_protected_path("pyproject.toml"))
 
     def test_size_gate_enforces_gate_guard_when_env_base_is_set(self) -> None:
         with tempfile.TemporaryDirectory() as td:

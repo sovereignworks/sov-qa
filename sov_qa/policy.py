@@ -50,9 +50,11 @@ PROTECTED_EXACT = frozenset({
     "pyrightconfig.json",
     ".flake8",
     "setup.cfg",
+    "pyproject.toml",
     "AGENTS.md",
     "tach.toml",
     "CODEOWNERS",
+    "docs/CODEOWNERS",
     ".gitattributes",
     "scripts/quality_gate.py",
 })
@@ -255,7 +257,7 @@ def _ci_gate_tamper_violations(root: Path) -> list[str]:
     base = os.environ.get("SOV_GATE_GUARD_BASE", "").strip() or (f"origin/{bref}" if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref else "")
     if not base:
         return []
-    rep = check_gate_tamper(root, base, human_approved_by=os.environ.get("SOV_GATE_HUMAN_APPROVER", ""))
+    rep = check_gate_tamper(root, base)
     return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(rep['tampered_files']) or 'diff_error'}"]
 
 
