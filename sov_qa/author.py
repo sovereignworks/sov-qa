@@ -347,7 +347,7 @@ def _checkout_author_worktree(
         _run_git(work, ["fetch", push_url, *fetch_specs], git_token=git_token)
     default_ref = f"origin/{branch}" if pr_number is not None else (pinned_parent or f"origin/{base_branch}")
     run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
-    _run_git(work, ["checkout", "-B", branch, prior_base_sha or (default_ref if pr_number is not None else (pinned_parent or run_base_sha or default_ref))])
+    _run_git(work, ["checkout", "-B", branch, prior_base_sha or (run_base_sha or default_ref if pr_number is not None else (pinned_parent or run_base_sha or default_ref))])
     base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
     main_base_sha = pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
     return work, base_sha, main_base_sha, run_base_sha

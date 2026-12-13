@@ -234,6 +234,17 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
             _git(origin, "merge-base", "--is-ancestor", child_sha_1, rework_res["commit_sha"])
             _git(origin, "merge-base", "--is-ancestor", s1_sha, rework_res["commit_sha"])
 
+            # Stale workspace_base_sha on PR rework MUST fail push lease instead of overwriting concurrent branch update!
+            stale_agent = _FakeAgent(rework_patch, ["app.py", "tests/test_app.py"], child_sha_1)
+            with self.assertRaises(RuntimeError) as stale_exc:
+                author_story(
+                    {"id": "story-child-002", "title": "Stale rework", "body": "Stale", "status": "in_review"},
+                    repo_slug="sovereignworks/demo", mirror_dir=origin, push_url=str(origin), enrolled=enrolled,
+                    agent=stale_agent, gh=gh, pr_number=42, base_branch="story/s1", parent_commit_sha=s1_sha,  # type: ignore[arg-type]
+                    execution_mode="architect_direct", require_red_green=True, require_bwrap=False, max_rounds=1,
+                )
+            self.assertIn("git_failed:push", str(stale_exc.exception))
+
             # require_red_green=True in architect_direct MUST reject a test that already passes on base!
             _git(work, "checkout", "main")
             (work / "app.py").write_text('def greet():\n    return "hi"\n\n\ndef noop():\n    return None\n', encoding="utf-8")
