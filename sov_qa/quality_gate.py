@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,48 @@ from .ast_metrics import (
 RECURSIVE_SKIP_DIRS = frozenset({".git", "__pycache__", ".mypy_cache", ".ruff_cache"})
 # Skipped ONLY at repo root so nested package dirs like pkg/build/ or pkg/dist/ cannot evade gates.
 ROOT_SKIP_DIRS = frozenset({".venv", "venv", "node_modules", "build", "dist"})
+
+EXECUTION_MODES = ("autonomous_sprint", "architect_direct")
+ADVISORY_SIZE_PREFIXES = (
+    "file_stmt_cap_exceeded:",
+    "func_stmt_cap_exceeded:",
+    "capability_budget_exceeded:",
+    "src_cap_exceeded:",
+    "file_cap_exceeded:",
+    "test_file_cap_exceeded:",
+    "test_cap_exceeded:",
+)
+_BRIEF_HEADER_RE = re.compile(r"(?im)^(?:#+\s*)?ARCHITECT_BRIEF\s*:?\s*$")
+
+
+def split_gate_violations(
+    violations: list[str], *, execution_mode: str = "autonomous_sprint",
+) -> tuple[list[str], list[str]]:
+    """In architect_direct mode, treat size/statement caps as advisory; keep complexity/format/safety hard."""
+    if execution_mode != "architect_direct":
+        return list(violations), []
+    return (
+        [v for v in violations if not v.startswith(ADVISORY_SIZE_PREFIXES)],
+        [v for v in violations if v.startswith(ADVISORY_SIZE_PREFIXES)],
+    )
+
+
+def extract_decision_brief(answer: str, *, max_chars: int = 1600) -> str:
+    """Extract compact ARCHITECT_BRIEF section from an author summary (or trimmed fallback)."""
+    text = (answer or "").strip()
+    if not text:
+        return ""
+    match = _BRIEF_HEADER_RE.search(text)
+    return (text[match.end() :].strip() if match else text)[:max_chars].strip()
+
+
+def extract_run_usage(run: dict[str, Any]) -> dict[str, Any]:
+    """Extract actual lane/model/token usage fields recorded by sov-agent."""
+    return {
+        ("call_id" if k == "id" else k): run[k]
+        for k in ("id", "family", "lane_key", "model", "input_tokens", "output_tokens", "cache_read_tokens")
+        if run.get(k) is not None
+    }
 
 DEFAULT_BUDGET: dict[str, Any] = {
     "schema_version": 1,

@@ -29,7 +29,13 @@ from .policy import (
     load_required_skill,
     validate_push_target,
 )
-from .quality_gate import check_quality_gate
+from .quality_gate import (
+    EXECUTION_MODES,
+    check_quality_gate,
+    extract_decision_brief,
+    extract_run_usage,
+    split_gate_violations,
+)
 from .red_green import check_red_green
 from .test_gate import check_test_file
 
@@ -172,18 +178,22 @@ def _run_local_tests(
         return proc.returncode, out[-2000:]
 
 
-def _check_static_product_gates(work: Path, safe_files: list[str]) -> tuple[bool, str]:
+def _check_static_product_gates(
+    work: Path, safe_files: list[str], *, execution_mode: str = "autonomous_sprint",
+) -> tuple[bool, str, list[str]]:
     """Run deterministic quality/size gate and AST test_gate on product changes before committing."""
-    if (work / "sov_budget.toml").is_file():
+    if (work / "sov_budget.toml").is_file() or execution_mode == "architect_direct":
         size_rep = check_quality_gate(
             work,
             run_complexipy=True,
+            run_format_check=(execution_mode == "architect_direct"),
             changed_files=safe_files,
         )
     else:
         size_rep = check_size_gate(work)
-    if not size_rep["ok"]:
-        return False, "size_gate_failed: " + "; ".join(size_rep["violations"])
+    blocking, advisory = split_gate_violations(list(size_rep["violations"]), execution_mode=execution_mode)
+    if blocking:
+        return False, "size_gate_failed: " + "; ".join(blocking), advisory
     findings: list[str] = []
     for rel in safe_files:
         if rel.endswith(".py") and (rel.startswith("tests/") or Path(rel).name.startswith("test_")):
@@ -191,12 +201,19 @@ def _check_static_product_gates(work: Path, safe_files: list[str]) -> tuple[bool
             if cand.is_file():
                 findings.extend(check_test_file(cand))
     if findings:
-        return False, "test_gate_failed: " + "; ".join(findings[:10])
-    return True, ""
+        return False, "test_gate_failed: " + "; ".join(findings[:10]), advisory
+    return True, "", advisory
 
 
 def _author_prompt(
-    story: dict, repo_slug: str, skill_text: str, feedback: str = "", *, has_prior_patch: bool = False,
+    story: dict,
+    repo_slug: str,
+    skill_text: str,
+    feedback: str = "",
+    *,
+    has_prior_patch: bool = False,
+    execution_mode: str = "autonomous_sprint",
+    decision_brief: str = "",
 ) -> str:
     parts = [
         skill_text.strip(),
@@ -205,6 +222,14 @@ def _author_prompt(
         f"Title: {story.get('title', '')}",
         f"Description:\n{story.get('body', '')}",
     ]
+    if decision_brief.strip():
+        parts.append(f"\nPrior decision brief (honor intent, constraints, and rationale):\n{decision_brief.strip()[:1600]}")
+    if execution_mode == "architect_direct":
+        parts.append(
+            "\nExecution mode: architect_direct. Keep cognitive complexity <= 15 on edited functions, "
+            "run `ruff format` on edited Python files, never edit gate/budget/CI config, and end your final summary with:\n"
+            "ARCHITECT_BRIEF:\n- Intent:\n- Constraints:\n- Rationale:\n- Rejected options:\n- Evidence:"
+        )
     if feedback:
         note = "Your previous changes are already applied in this workspace; fix in place rather than starting from scratch.\n" if has_prior_patch else ""
         parts.append(f"\nPrevious attempt failed local verification. {note}Fix these exact issues:\n{feedback}")
@@ -259,6 +284,59 @@ def _build_author_call_payload(
     return payload
 
 
+def _record_agile_post_author(
+    agile: AgileClient | None,
+    story: dict,
+    *,
+    commit_sha: str,
+    patch_sha: str,
+    brief_out: str,
+    advisory_warnings: list[str],
+) -> dict | None:
+    if agile is None:
+        return None
+    story_id = str(story["id"])
+    if brief_out:
+        agile.rpc("record_evidence", story_id=story_id, kind="brief", passed=True, summary=brief_out[:1500], artifact_sha256=patch_sha)
+    if advisory_warnings:
+        agile.rpc("record_evidence", story_id=story_id, kind="advisory", passed=True, summary="; ".join(advisory_warnings)[:1500], artifact_sha256=patch_sha)
+    cur_status = story.get("status")
+    if cur_status == "ready":
+        agile.rpc("transition_story", story_id=story_id, new_status="in_progress")
+        cur_status = "in_progress"
+    if cur_status == "in_progress":
+        agile.rpc("transition_story", story_id=story_id, new_status="in_review")
+    res = agile.rpc("request_review", story_id=story_id, target_sha=commit_sha)
+    return res if isinstance(res, dict) else None
+
+
+def _verify_test_coverage(
+    work: Path,
+    safe_files: list[str],
+    *,
+    execution_mode: str,
+    main_base_sha: str,
+    commit_sha: str,
+    cfg: dict,
+    require_bwrap: bool,
+) -> tuple[bool, str, str]:
+    has_py_src = any(f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_")) for f in safe_files)
+    has_test = any(f.endswith(".py") and (f.startswith("tests/") or Path(f).name.startswith("test_")) for f in safe_files)
+    if has_py_src and not has_test:
+        return False, "missing_tests_for_code_change", "Python source files changed without adding or updating any test file. Add tests covering the change."
+    if execution_mode == "architect_direct":
+        return True, "", ""
+    allow_net = bool((cfg.get("testing") or {}).get("test_network", False))
+    rg = check_red_green(
+        work, main_base_sha, cfg["commands"]["test"], head_ref=commit_sha, timeout_s=180.0,
+        setup_cmd=cfg["commands"].get("setup"),
+        cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
+    )
+    if not rg["ok"]:
+        return False, f"red_green_failed:{rg['reason']}", f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
+    return True, "", ""
+
+
 def author_story(
     story: dict,
     *,
@@ -275,39 +353,45 @@ def author_story(
     select: dict | None = None,
     require_bwrap: bool = True,
     initial_feedback: str = "",
+    execution_mode: str = "autonomous_sprint",
+    decision_brief: str = "",
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run deterministic gates locally, then commit/push/PR."""
+    if execution_mode not in EXECUTION_MODES:
+        raise ValueError(f"invalid_execution_mode:{execution_mode}")
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     validate_push_target(push_url, owner, short)
-    full_repo = f"{owner}/{short}"
+    full_repo, story_id = f"{owner}/{short}", str(story["id"])
     validate_branch(base_branch)
-    story_id = str(story["id"])
     branch = validate_branch(f"story/{story_id[:12]}")
     skill_text = load_required_skill(SKILLS_DIR / "author.md")
     feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
+    usage_calls: list[dict] = []
 
     for round_idx in range(1, max_rounds + 1):
-        prompt = _author_prompt(story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch))
+        prompt = _author_prompt(
+            story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch),
+            execution_mode=execution_mode, decision_brief=decision_brief,
+        )
         call_payload = _build_author_call_payload(
             prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
             story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha, select=select,
         )
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
+        usage_calls.append(extract_run_usage(run))
         if run.get("state") != "done":
             last_error = f"agent_call_failed:{run.get('error') or run.get('state')}"
             feedback = last_error
             continue
 
-        patch = str(run.get("workspace_patch") or "")
-        changed_files = list(run.get("changed_files") or [])
+        patch, changed_files = str(run.get("workspace_patch") or ""), list(run.get("changed_files") or [])
         if not patch.strip() or not changed_files:
-            last_error = "empty_workspace_patch"
-            feedback = "No file changes were produced. Implement the story and add tests."
+            last_error, feedback = "empty_workspace_patch", "No file changes were produced. Implement the story and add tests."
             continue
 
-        # Validate broker-reported list first, then verify ACTUAL git diff after patch apply.
         check_changed_paths(changed_files)
+        brief_out = extract_decision_brief(str(run.get("answer") or "")) if execution_mode == "architect_direct" else ""
 
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
             work = Path(tmp) / short
@@ -320,34 +404,27 @@ def author_story(
                 )
             default_ref = f"origin/{branch}" if pr_number is not None else f"origin/{base_branch}"
             run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
-            checkout_ref = prior_base_sha or run_base_sha or default_ref
-            _run_git(work, ["checkout", "-B", branch, checkout_ref])
+            _run_git(work, ["checkout", "-B", branch, prior_base_sha or run_base_sha or default_ref])
             base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
             main_base_sha = validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
-            # Load sov-program.toml from UNPATCHED base tree so patches cannot hijack test commands.
             cfg = load_program_config(work)
             actual_files, combined_patch = _apply_and_capture_patch(
                 work, base_sha, patch, prior_patch=prior_patch, prior_base_sha=prior_base_sha, run_base_sha=run_base_sha,
             )
 
             rc, test_out = _run_local_tests(work, cfg, require_bwrap=require_bwrap)
-            att_base_sha = run_base_sha or base_sha
-            patch_sha = hashlib.sha256(patch.encode("utf-8")).hexdigest()
+            att_base_sha, patch_sha = run_base_sha or base_sha, hashlib.sha256(patch.encode("utf-8")).hexdigest()
             if agile is not None:
                 agile.rpc(
-                    "record_evidence",
-                    story_id=story_id,
-                    kind="test",
-                    passed=(rc == 0),
-                    summary=f"author round {round_idx} local test rc={rc}",
-                    exit_code=rc,
-                    artifact_sha256=patch_sha,
+                    "record_evidence", story_id=story_id, kind="test", passed=(rc == 0),
+                    summary=f"author round {round_idx} ({execution_mode}) local test rc={rc}",
+                    exit_code=rc, artifact_sha256=patch_sha,
                 )
             if rc != 0:
                 last_error, feedback, prior_patch, prior_base_sha = f"local_tests_failed_rc_{rc}", test_out, combined_patch, base_sha
                 continue
 
-            gates_ok, gate_err = _check_static_product_gates(work, actual_files)
+            gates_ok, gate_err, advisory_warnings = _check_static_product_gates(work, actual_files, execution_mode=execution_mode)
             if not gates_ok:
                 last_error, feedback, prior_patch, prior_base_sha = gate_err.split(":", 1)[0], gate_err, combined_patch, base_sha
                 continue
@@ -358,94 +435,56 @@ def author_story(
             _run_git(work, ["add", "--", *safe_files])
             msg = (
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
-                f"Sov-Story-Id: {story_id}\n"
-                f"Sov-Author-Call-Id: {call_id}\n"
-                f"Sov-Base-Sha: {att_base_sha}\n"
-                f"Sov-Patch-Sha256: {patch_sha}\n"
+                f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\n"
+                f"Sov-Execution-Mode: {execution_mode}\nSov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
 
-            allow_net = bool((cfg.get("testing") or {}).get("test_network", False))
-            has_py_src = any(
-                f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_"))
-                for f in safe_files
+            cov_ok, cov_err, cov_fb = _verify_test_coverage(
+                work, safe_files, execution_mode=execution_mode, main_base_sha=main_base_sha,
+                commit_sha=commit_sha, cfg=cfg, require_bwrap=require_bwrap,
             )
-            rg = check_red_green(
-                work,
-                main_base_sha,
-                cfg["commands"]["test"],
-                head_ref=commit_sha,
-                timeout_s=180.0,
-                setup_cmd=cfg["commands"].get("setup"),
-                cmd_wrapper=lambda c, d, net=allow_net: _sandbox_cmd(c, d, require_bwrap=require_bwrap, allow_network=net),
-            )
-            if has_py_src and rg.get("skipped"):
-                last_error, prior_patch, prior_base_sha = "missing_tests_for_code_change", combined_patch, base_sha
-                feedback = "Python source files changed without adding or updating any test file. Add tests covering the change."
-                continue
-            if not rg["ok"]:
-                last_error, prior_patch, prior_base_sha = f"red_green_failed:{rg['reason']}", combined_patch, base_sha
-                feedback = f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
+            if not cov_ok:
+                last_error, feedback, prior_patch, prior_base_sha = cov_err, cov_fb, combined_patch, base_sha
                 continue
 
             lease = f"--force-with-lease=refs/heads/{branch}:{base_sha}" if pr_number is not None else "--force-with-lease"
-            _run_git(
-                work,
-                ["push", lease, push_url, f"HEAD:refs/heads/{branch}"],
-                git_token=gh.token if gh is not None else None,
-            )
+            _run_git(work, ["push", lease, push_url, f"HEAD:refs/heads/{branch}"], git_token=gh.token if gh is not None else None)
 
         pr_url = ""
         if gh is not None and pr_number is None:
+            brief_sec = f"\n### Decision Brief\n{brief_out[:1200]}\n" if brief_out else ""
             pr_body = (
                 f"Automated external-product change for story `{story_id}`.\n\n"
-                f"Sov-Story-Id: {story_id}\n"
-                f"Sov-Author-Call-Id: {call_id}\n"
-                f"Sov-Base-Sha: {att_base_sha}\n"
-                f"Sov-Patch-Sha256: {patch_sha}\n"
-                f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
+                f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\nSov-Execution-Mode: {execution_mode}\n"
+                f"Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
+                f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n{brief_sec}"
             )
-            pr = gh.create_pr(
-                owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"),
-                body=pr_body, head=branch, base=base_branch,
-            )
-            pr_number = int(pr["number"])
-            pr_url = str(pr.get("html_url") or "")
+            pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
+            pr_number, pr_url = int(pr["number"]), str(pr.get("html_url") or "")
 
-        review_req = None
-        if agile is not None:
-            cur_status = story.get("status")
-            if cur_status == "ready":
-                agile.rpc("transition_story", story_id=story_id, new_status="in_progress")
-                cur_status = "in_progress"
-            if cur_status == "in_progress":
-                agile.rpc("transition_story", story_id=story_id, new_status="in_review")
-            review_req = agile.rpc("request_review", story_id=story_id, target_sha=commit_sha)
+        review_req = _record_agile_post_author(
+            agile, story, commit_sha=commit_sha, patch_sha=patch_sha, brief_out=brief_out, advisory_warnings=advisory_warnings,
+        )
 
         return {
-            "ok": True,
-            "repo": full_repo,
-            "story_id": story_id,
-            "branch": branch,
-            "commit_sha": commit_sha,
-            "call_id": call_id,
-            "changed_files": safe_files,
-            "pr_number": pr_number,
-            "pr_url": pr_url,
-            "review_id": (review_req or {}).get("id") if isinstance(review_req, dict) else None,
-            "rounds": round_idx,
+            "ok": True, "repo": full_repo, "story_id": story_id, "branch": branch, "commit_sha": commit_sha,
+            "call_id": call_id, "changed_files": safe_files, "pr_number": pr_number, "pr_url": pr_url,
+            "review_id": (review_req or {}).get("id") if review_req else None, "rounds": round_idx,
+            "execution_mode": execution_mode, "decision_brief": brief_out, "advisory_warnings": advisory_warnings, "usage": usage_calls,
         }
 
     if gh is not None and pr_number is not None:
         gh.add_labels(owner, short, pr_number, ["needs-mark"])
     return {
-        "ok": False,
-        "repo": full_repo,
-        "story_id": story_id,
-        "reason": "max_rework_rounds_exceeded",
-        "last_error": last_error,
-        "rounds": max_rounds,
+        "ok": False, "repo": full_repo, "story_id": story_id, "reason": "max_rework_rounds_exceeded",
+        "last_error": last_error, "rounds": max_rounds, "execution_mode": execution_mode, "usage": usage_calls,
+        "blocker": {
+            "reason": last_error,
+            "next_owner": "architect" if execution_mode == "architect_direct" else "operator",
+            "preserved_patch_sha": hashlib.sha256(prior_patch.encode("utf-8")).hexdigest() if prior_patch else "",
+        },
     }
 
 
@@ -459,33 +498,22 @@ def main(argv: list[str] | None = None) -> int:
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
         ("--github-api", {"default": "https://api.github.com"}), ("--github-token-file", {}),
         ("--max-rounds", {"type": int, "default": 2}), ("--select-model", {}), ("--select-family", {}),
+        ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
+        ("--decision-brief", {"default": ""}),
     )
     for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
-
-    enrolled = load_enrolled_repos(args.enrolled_repos)
-    agent = AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url)
-    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
-    gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None
-    story = {"id": args.story_id, "title": args.story_title, "body": args.story_body, "status": "ready"}
-    select: dict[str, str] = {}
-    if args.select_model:
-        select["model"] = args.select_model
-    if args.select_family:
-        select["family"] = args.select_family
+    select = {k: v for k, v in (("model", args.select_model), ("family", args.select_family)) if v}
     result = author_story(
-        story,
-        repo_slug=args.repo,
-        mirror_dir=args.mirror_dir,
-        push_url=args.push_url,
-        enrolled=enrolled,
-        agent=agent,
-        agile=agile,
-        gh=gh,
-        base_branch=args.base_branch,
-        max_rounds=args.max_rounds,
-        select=select or None,
+        {"id": args.story_id, "title": args.story_title, "body": args.story_body, "status": "ready"},
+        repo_slug=args.repo, mirror_dir=args.mirror_dir, push_url=args.push_url,
+        enrolled=load_enrolled_repos(args.enrolled_repos),
+        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
+        gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None,
+        base_branch=args.base_branch, max_rounds=args.max_rounds, select=select or None,
+        execution_mode=args.execution_mode, decision_brief=args.decision_brief,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1

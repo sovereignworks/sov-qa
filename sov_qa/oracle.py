@@ -53,27 +53,29 @@ def _normalize_checks(raw_checks: list) -> list[dict]:
     return out
 
 
+def _as_list(value: object) -> list:
+    return value if isinstance(value, list) else []
+
+
 def parse_oracle_json(raw: str) -> dict:
     text = (raw or "").strip()
     if "```" in text:
         blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-        if blocks:
-            text = blocks[-1].strip()
+        text = blocks[-1].strip() if blocks else text
     start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end <= start:
-        return {"passed": False, "summary": "malformed_oracle_output", "qa_plan": {"checks": []}, "defects": []}
-    try:
-        data = json.loads(text[start : end + 1])
-    except ValueError:
-        return {"passed": False, "summary": "invalid_oracle_json", "qa_plan": {"checks": []}, "defects": []}
+    data: object = None
+    if start != -1 and end > start:
+        try:
+            data = json.loads(text[start : end + 1])
+        except ValueError:
+            data = None
     if not isinstance(data, dict):
-        return {"passed": False, "summary": "invalid_oracle_json", "qa_plan": {"checks": []}, "defects": []}
-    raw_checks = (data.get("qa_plan") or {}).get("checks") if isinstance(data.get("qa_plan"), dict) else None
-    checks = raw_checks if isinstance(raw_checks, list) else []
-    raw_def = data.get("defects")
-    defects = raw_def if isinstance(raw_def, list) else []
-    raw_amd = data.get("oracle_amendments")
-    amendments = raw_amd if isinstance(raw_amd, list) else []
+        reason = "malformed_oracle_output" if start == -1 or end <= start else "invalid_oracle_json"
+        return {"passed": False, "summary": reason, "qa_plan": {"checks": []}, "defects": []}
+    plan_obj = data.get("qa_plan")
+    checks = _as_list(plan_obj.get("checks")) if isinstance(plan_obj, dict) else []
+    defects = _as_list(data.get("defects"))
+    amendments = _as_list(data.get("oracle_amendments"))
     return {
         "passed": data.get("passed") is True,
         "summary": str(data.get("summary") or "").strip()[:1000],
@@ -90,9 +92,7 @@ def _contains_secret(value: object, needle: str) -> bool:
         return needle in value
     if isinstance(value, dict):
         return any(_contains_secret(k, needle) or _contains_secret(v, needle) for k, v in value.items())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_secret(item, needle) for item in value)
-    return False
+    return isinstance(value, (list, tuple)) and any(_contains_secret(item, needle) for item in value)
 
 
 def load_uat_auth(path: str | Path) -> dict[str, str]:
@@ -195,22 +195,16 @@ def replay_qa_plan(
             if needle not in raw:
                 errs.append(f"missing substring {needle!r}")
         if chk.get("expect_json_keys") or chk.get("expect_json_subset"):
-            parsed_ok = True
-            parsed: object = None
             try:
                 parsed = json.loads(raw)
             except ValueError:
                 errs.append("response is not valid JSON")
-                parsed_ok = False
-            if parsed_ok and isinstance(parsed, dict):
-                for key in chk.get("expect_json_keys") or []:
-                    if key not in parsed:
-                        errs.append(f"missing json key {key!r}")
-                for k, v in (chk.get("expect_json_subset") or {}).items():
-                    if parsed.get(k) != v:
-                        errs.append(f"json[{k!r}]={parsed.get(k)!r} != {v!r}")
-            elif parsed_ok:
-                errs.append("response JSON is not an object")
+            else:
+                if isinstance(parsed, dict):
+                    errs.extend(f"missing json key {k!r}" for k in (chk.get("expect_json_keys") or []) if k not in parsed)
+                    errs.extend(f"json[{k!r}]={parsed.get(k)!r} != {v!r}" for k, v in (chk.get("expect_json_subset") or {}).items() if parsed.get(k) != v)
+                else:
+                    errs.append("response JSON is not an object")
         results.append({"name": name, "ok": not errs, "status": status, "errors": errs})
     return {"ok": bool(checks) and all(r["ok"] for r in results), "total": len(results), "results": results}
 
@@ -423,11 +417,7 @@ def run_oracle(
     if uat_auth is not None:
         if _contains_secret(parsed["qa_plan"], uat_auth["password"]):
             return {"ok": False, "passed": False, "reason": "oracle_plan_leaked_uat_password"}
-        if (
-            _contains_secret(parsed["summary"], uat_auth["password"])
-            or _contains_secret(parsed["defects"], uat_auth["password"])
-            or _contains_secret(parsed["oracle_amendments"], uat_auth["password"])
-        ):
+        if _contains_secret((parsed["summary"], parsed["defects"], parsed["oracle_amendments"]), uat_auth["password"]):
             return {"ok": False, "passed": False, "reason": "oracle_output_leaked_uat_password"}
     freeze_res = None
     if plan_out and parsed["qa_plan"]["checks"]:
@@ -459,25 +449,19 @@ def run_oracle(
     if agile is not None and delivery_id and parsed["defects"]:
         for defect in parsed["defects"][:MAX_FEEDBACK_DEFECTS]:
             title = str(defect.get("title") or "Fix live UAT defect").strip()[:120]
-            expected = str(defect.get("expected") or "Match specification behavior").strip()
-            repro = str(defect.get("repro") or uat_url).strip()
-            actual = str(defect.get("actual") or "Unexpected live response").strip()
             obs = agile.rpc(
-                "record_observation",
-                delivery_id=delivery_id,
-                kind="feedback",
-                severity=_map_severity(defect.get("severity")),
-                summary=title[:200],
+                "record_observation", delivery_id=delivery_id, kind="feedback",
+                severity=_map_severity(defect.get("severity")), summary=title[:200],
             )
             body = (
                 f"## Goal\nFix live UAT defect found by Oracle: {title}\n\n"
-                f"## Acceptance Criteria\n- Expected behavior: {expected}\n"
+                f"## Acceptance Criteria\n- Expected behavior: {str(defect.get('expected') or 'Match specification behavior').strip()}\n"
                 f"- Regression test added covering the reproduction case\n\n"
                 f"## Out of Scope\n- Unrelated refactoring\n\n"
-                f"## Verification\nRepro before fix: `{repro}` (observed: `{actual}`).\n"
+                f"## Verification\nRepro before fix: `{str(defect.get('repro') or uat_url).strip()}` "
+                f"(observed: `{str(defect.get('actual') or 'Unexpected live response').strip()}`).\n"
             )
-            fb = agile.rpc("propose_feedback_story", observation_id=obs["id"], title=title, body=body)
-            filed_stories.append(fb["id"])
+            filed_stories.append(agile.rpc("propose_feedback_story", observation_id=obs["id"], title=title, body=body)["id"])
 
     return {
         "ok": True, "passed": overall_pass, "call_id": run.get("id"), "family": run.get("family"),
@@ -507,18 +491,18 @@ def main(argv: list[str] | None = None) -> int:
     uat_auth = load_uat_auth(args.uat_auth_file) if args.uat_auth_file else None
     if args.cmd == "replay":
         res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url, uat_auth=uat_auth)
-        print(json.dumps(res, indent=2))
-        return 0 if res["ok"] else 1
-    enrolled = load_enrolled_repos(args.enrolled_repos)
-    agent = AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url)
-    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
-    res = run_oracle(
-        repo_slug=args.repo, uat_url=args.uat_url, enrolled=enrolled, agent=agent, agile=agile,
-        story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
-        plan_out=args.plan_out, uat_auth=uat_auth, oracle_contract_path=args.oracle_contract,
-    )
+        ok_flag = bool(res["ok"])
+    else:
+        res = run_oracle(
+            repo_slug=args.repo, uat_url=args.uat_url, enrolled=load_enrolled_repos(args.enrolled_repos),
+            agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+            agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
+            story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
+            plan_out=args.plan_out, uat_auth=uat_auth, oracle_contract_path=args.oracle_contract,
+        )
+        ok_flag = bool(res.get("passed"))
     print(json.dumps(res, indent=2))
-    return 0 if res.get("passed") else 1
+    return 0 if ok_flag else 1
 
 
 if __name__ == "__main__":

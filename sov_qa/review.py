@@ -381,7 +381,11 @@ def review_pr(
                 "summary": f"reviewer_infra_failed:{run.get('error') or run.get('state')}",
                 "findings": [f"Reviewer seat {seat_idx + 1} infra failure: state={run.get('state')} error={run.get('error')}"],
             }
-            seats.append({"call_id": run.get("id"), "family": fam, **verdict})
+            seats.append({
+            "call_id": run.get("id"), "family": fam, "lane_key": run.get("lane_key"), "model": run.get("model"),
+            "input_tokens": run.get("input_tokens"), "output_tokens": run.get("output_tokens"),
+            "cache_read_tokens": run.get("cache_read_tokens"), **verdict,
+        })
             break
         elif fam in used_families:
             verdict = {
@@ -392,7 +396,11 @@ def review_pr(
         else:
             used_families.add(fam)
             verdict = parse_verdict_json(str(run.get("answer") or ""))
-        seats.append({"call_id": run.get("id"), "family": fam, **verdict})
+        seats.append({
+            "call_id": run.get("id"), "family": fam, "lane_key": run.get("lane_key"), "model": run.get("model"),
+            "input_tokens": run.get("input_tokens"), "output_tokens": run.get("output_tokens"),
+            "cache_read_tokens": run.get("cache_read_tokens"), **verdict,
+        })
 
     if infra_error:
         return _retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, author_family, seats)
