@@ -132,17 +132,13 @@ def _mirror_has_commit(mirror_root: Path | None, short_repo: str, sha: str) -> b
 
 def _build_complete_diff(patches: list[dict], *, limit: int = MAX_DIFF_CHARS) -> tuple[str, list[str]]:
     """Build bounded PR diff; return unseen filenames if any file lacks a patch or exceeds limit."""
-    chunks: list[str] = []
-    unseen: list[str] = []
-    used = 0
+    chunks, unseen, used = [], [], 0
     for idx, item in enumerate(patches):
-        fname = str(item.get("filename") or "")
-        patch = str(item.get("patch") or "")
+        fname, patch = str(item.get("filename") or ""), str(item.get("patch") or "")
         if not patch:
             unseen.append(fname)
             continue
-        block = f"--- {fname} ({item.get('status') or 'modified'}) ---\n{patch}\n"
-        sep = 1 if chunks else 0
+        block, sep = f"--- {fname} ({item.get('status') or 'modified'}) ---\n{patch}\n", (1 if chunks else 0)
         if used + sep + len(block) > limit:
             unseen.extend(str(rest.get("filename") or "") for rest in patches[idx:])
             break

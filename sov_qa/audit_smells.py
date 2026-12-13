@@ -166,19 +166,18 @@ def check_weakened_tests(run_id: str, patch: str) -> list[dict[str, Any]]:
 
 
 def check_patch_bloat(run: dict[str, Any]) -> list[dict[str, Any]]:
-    patch = str(run.get("patch") or "")
-    changed = [str(f) for f in (run.get("changed_files") or [])]
+    patch, changed = str(run.get("patch") or ""), [str(f) for f in (run.get("changed_files") or [])]
     if not patch and not changed:
         return []
-    reasons: list[str] = []
     patch_bytes = len(patch.encode("utf-8"))
-    if patch_bytes > 51_200:
-        reasons.append(f"patch={patch_bytes // 1024}KB")
-    if len(changed) > 12:
-        reasons.append(f"files={len(changed)}")
     locks = [f for f in changed if Path(f).name in _LOCKFILES]
-    if locks and len(changed) > len(locks) + 3:
-        reasons.append(f"lockfile_with_feature={locks[0]}")
+    reasons = [
+        tag for cond, tag in (
+            (patch_bytes > 51_200, f"patch={patch_bytes // 1024}KB"),
+            (len(changed) > 12, f"files={len(changed)}"),
+            (bool(locks) and len(changed) > len(locks) + 3, f"lockfile_with_feature={locks[0]}" if locks else ""),
+        ) if cond
+    ]
     return [{"smell": "patch_bloat", "severity": "medium", "run_id": run["id"], "detail": "Oversized or noisy patch (" + ", ".join(reasons) + ")."}] if reasons else []
 
 
@@ -213,22 +212,12 @@ def _audit_story_rework(sid: str, group: list[dict[str, Any]]) -> dict[str, Any]
     big_patches = sum(1 for r in ordered if len(str(r.get("patch") or "")) >= 1024)
     total_s = sum(float(r.get("elapsed_s") or 0.0) for r in ordered if isinstance(r.get("elapsed_s"), (int, float)))
     if len(sessions) >= 2 and (big_patches >= 2 or total_s >= 180.0):
-        return {
-            "smell": "cold_start_rework",
-            "severity": "high" if len(ordered) >= 3 else "medium",
-            "story_id": sid,
-            "run_id": ordered[-1]["id"],
-            "detail": f"Story {sid} took {len(ordered)} cold-start author runs across {len(sessions)} sessions ({total_s:.0f}s total, {big_patches} patches >=1KB).",
-        }
-    if not sessions and len(ordered) >= 3 and (big_patches >= 2 or total_s >= 180.0):
-        return {
-            "smell": "cold_start_rework",
-            "severity": "medium",
-            "story_id": sid,
-            "run_id": ordered[-1]["id"],
-            "detail": f"Story {sid} took {len(ordered)} author runs (session unknown; {total_s:.0f}s total).",
-        }
-    return None
+        sev, detail = ("high" if len(ordered) >= 3 else "medium"), f"Story {sid} took {len(ordered)} cold-start author runs across {len(sessions)} sessions ({total_s:.0f}s total, {big_patches} patches >=1KB)."
+    elif not sessions and len(ordered) >= 3 and (big_patches >= 2 or total_s >= 180.0):
+        sev, detail = "medium", f"Story {sid} took {len(ordered)} author runs (session unknown; {total_s:.0f}s total)."
+    else:
+        return None
+    return {"smell": "cold_start_rework", "severity": sev, "story_id": sid, "run_id": ordered[-1]["id"], "detail": detail}
 
 
 def check_cold_start_rework(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:

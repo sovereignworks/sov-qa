@@ -62,6 +62,35 @@ def extract_decision_brief(answer: str, *, max_chars: int = 1600) -> str:
     return (text[match.end() :].strip() if match else text)[:max_chars].strip()
 
 
+_ENV_OR_TEST_MARKERS = (
+    "connection refused", "timed out", "name or service not known",
+    "invalid_or_missing_http_check", "missing_expectation", "missing_path",
+    "status 0", "missing_uat_auth", "uat_auth_path_mismatch",
+)
+
+
+def _is_reproduced_defect(item: Any) -> bool:
+    return isinstance(item, dict) and all(str(item.get(k) or "").strip() for k in ("repro", "expected", "actual"))
+
+
+def classify_oracle_failure(oracle_res: dict[str, Any]) -> tuple[str, bool, str]:
+    """Classify a failed Oracle run; ONLY concrete reproduced product defects are repair-eligible."""
+    reason = str(oracle_res.get("reason") or "").strip()
+    if not oracle_res.get("ok") or reason.startswith(("oracle_call_failed", "oracle_plan_leaked", "oracle_output_leaked")):
+        return "infra_or_reviewer_failure", False, reason or "oracle_infra_failure"
+    cu = oracle_res.get("contract_update")
+    if isinstance(cu, dict) and cu.get("needs_human_review"):
+        return "unreviewed_contract_amendment", False, "oracle_contract_needs_human_review"
+    blob = (str(oracle_res.get("summary") or "") + " " + json.dumps((oracle_res.get("freeze"), cu))).lower()
+    if any(m in blob for m in _ENV_OR_TEST_MARKERS):
+        return "env_or_bad_test", False, str(oracle_res.get("summary") or "oracle_env_or_bad_test")[:300]
+    repro = [d for d in (oracle_res.get("defects") or []) if _is_reproduced_defect(d)]
+    if repro:
+        detail = "; ".join(f"{d.get('title', 'defect')}: repro={d['repro']} expected={d['expected']} actual={d['actual']}" for d in repro[:3])
+        return "product_defect", True, detail[:1200]
+    return "ambiguous_or_unreproduced", False, str(oracle_res.get("summary") or "no_reproduced_product_defect")[:300]
+
+
 def extract_run_usage(run: dict[str, Any]) -> dict[str, Any]:
     """Extract actual lane/model/token usage fields recorded by sov-agent."""
     return {
@@ -176,10 +205,11 @@ def _dedup_capabilities(caps: list[dict[str, Any]]) -> tuple[dict[str, Any], ...
 
 def compute_statement_cap(cfg: dict[str, Any]) -> int:
     """Compute total statement ceiling from base + registered capabilities."""
-    base = int(cfg["base_statements"])
-    per_cap = int(cfg["per_capability_statements"])
-    extra = sum(int(c.get("extra_statements", 0)) for c in cfg["capabilities"])
-    return base + len(cfg["capabilities"]) * per_cap + extra
+    return (
+        int(cfg["base_statements"])
+        + len(cfg["capabilities"]) * int(cfg["per_capability_statements"])
+        + sum(int(c.get("extra_statements", 0)) for c in cfg["capabilities"])
+    )
 
 
 def _should_skip_dir(name: str, at_root: bool) -> bool:
@@ -205,8 +235,7 @@ def _filter_subdirs(cur: Path, root: Path, dirnames: list[str], symlinks: list[s
 def _iter_python_files(
     root: Path, exclude_paths: tuple[str, ...]
 ) -> tuple[list[tuple[Path, str]], list[str]]:
-    found: list[tuple[Path, str]] = []
-    symlinks: list[str] = []
+    found, symlinks = [], []
     for dirpath, dirnames, filenames in os.walk(root):
         cur = Path(dirpath)
         dirnames[:] = _filter_subdirs(cur, root, dirnames, symlinks)
@@ -219,8 +248,8 @@ def _iter_python_files(
                 continue
             if full.is_symlink():
                 symlinks.append(f"symlinked_source_forbidden: {rel}")
-                continue
-            found.append((full, rel))
+            else:
+                found.append((full, rel))
     return found, symlinks
 
 
@@ -233,24 +262,19 @@ def _sanitize_targets(root: Path, changed_files: list[str] | None) -> tuple[list
     """Validate target paths stay inside root and cannot be parsed as CLI flags."""
     if not changed_files:
         return [], []
-    safe: list[str] = []
-    errors: list[str] = []
+    safe, errors = [], []
     for raw in changed_files:
         if not raw.endswith(".py"):
             continue
         if raw.startswith(("-", "/")) or ".." in Path(raw).parts:
             errors.append(f"unsafe_target_path: {raw}")
-            continue
-        cand = root / raw
-        if cand.is_symlink():
+        elif (cand := root / raw).is_symlink():
             errors.append(f"symlinked_target_forbidden: {raw}")
-            continue
-        if not cand.is_file():
-            continue
-        if not cand.resolve().is_relative_to(root):
-            errors.append(f"target_escapes_repo: {raw}")
-            continue
-        safe.append(cand.relative_to(root).as_posix())
+        elif cand.is_file():
+            if not cand.resolve().is_relative_to(root):
+                errors.append(f"target_escapes_repo: {raw}")
+            else:
+                safe.append(cand.relative_to(root).as_posix())
     return safe, errors
 
 

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -209,6 +210,32 @@ def replay_qa_plan(
     return {"ok": bool(checks) and all(r["ok"] for r in results), "total": len(results), "results": results}
 
 
+def _atomic_write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_p = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o644)
+            fh.write(json.dumps(data, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, path)
+    except BaseException:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def _file_lock(lock_path: Path):
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
 def freeze_qa_plan(
     plan: dict, base_url: str, out_path: Path, *, uat_auth: dict[str, str] | None = None,
 ) -> dict:
@@ -217,10 +244,7 @@ def freeze_qa_plan(
     r2 = replay_qa_plan(plan, base_url, uat_auth=uat_auth) if r1["ok"] else {"ok": False, "results": []}
     if not (r1["ok"] and r2["ok"]):
         return {"frozen": False, "run1": r1, "run2": r2}
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(out_path)
+    _atomic_write_json(out_path, plan)
     return {"frozen": True, "path": str(out_path), "checks": r1["total"]}
 
 
@@ -270,62 +294,41 @@ def _apply_living_oracle_updates(
 ) -> dict:
     """Evaluate pre-amendment contract HTTP checks outside lock, then atomically record amendments & evaluation."""
     lock_path = contract_path.with_suffix(contract_path.suffix + ".lock")
-    with lock_path.open("a+", encoding="utf-8") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            pre_contract = load_validated_contract(contract_path)
-            pre_version = int(pre_contract.get("version") or 1)
-            valid_checks, bad_results, deferred_ids = _extract_contract_http_checks(
-                pre_contract["oracles"], deferred_story_codes=deferred_story_codes,
-            )
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with _file_lock(lock_path):
+        pre_contract = load_validated_contract(contract_path)
+        pre_version = int(pre_contract.get("version") or 1)
+        valid_checks, bad_results, deferred_ids = _extract_contract_http_checks(
+            pre_contract["oracles"], deferred_story_codes=deferred_story_codes,
+        )
 
     http_results: list[dict] = list(bad_results)
     eval_ok = not bad_results
     if valid_checks:
         rep = replay_qa_plan({"checks": valid_checks}, uat_url, uat_auth=uat_auth)
-        for r in rep.get("results") or []:
-            r["oracle_id"] = str(r.get("name") or "")
-            http_results.append(r)
+        http_results.extend({**r, "oracle_id": str(r.get("name") or "")} for r in (rep.get("results") or []))
         eval_ok = eval_ok and bool(rep["ok"])
 
-    with lock_path.open("a+", encoding="utf-8") as lfh:
-        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-        try:
-            contract = load_validated_contract(contract_path)
-            applied, needs_review_applied = apply_contract_amendments(contract, amendments, call_id=call_id)
-            has_unreviewed = needs_review_applied or any(
-                isinstance(a, dict) and a.get("needs_human_review") and not a.get("reviewed_at")
-                for a in (contract.get("amendments") or [])
-            )
-            if http_results:
-                contract.setdefault("evaluations", []).append({
-                    "evaluated_at": datetime.now(UTC).isoformat(),
-                    "contract_version": pre_version,
-                    "uat_url": uat_url,
-                    "ok": eval_ok,
-                    "total": len(http_results),
-                    "results": http_results,
-                })
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{contract_path.name}.", suffix=".tmp", dir=str(contract_path.parent))
-            tmp_p = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    os.fchmod(fh.fileno(), 0o644)
-                    fh.write(json.dumps(contract, indent=2) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_p, contract_path)
-            except BaseException:
-                tmp_p.unlink(missing_ok=True)
-                raise
-            return {
-                "updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok,
-                "needs_human_review": has_unreviewed, "http_checks": len(http_results), "deferred_oracles": deferred_ids,
-            }
-        finally:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    with _file_lock(lock_path):
+        contract = load_validated_contract(contract_path)
+        applied, needs_review_applied = apply_contract_amendments(contract, amendments, call_id=call_id)
+        has_unreviewed = needs_review_applied or any(
+            isinstance(a, dict) and a.get("needs_human_review") and not a.get("reviewed_at")
+            for a in (contract.get("amendments") or [])
+        )
+        if http_results:
+            contract.setdefault("evaluations", []).append({
+                "evaluated_at": datetime.now(UTC).isoformat(),
+                "contract_version": pre_version,
+                "uat_url": uat_url,
+                "ok": eval_ok,
+                "total": len(http_results),
+                "results": http_results,
+            })
+        _atomic_write_json(contract_path, contract)
+        return {
+            "updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok,
+            "needs_human_review": has_unreviewed, "http_checks": len(http_results), "deferred_oracles": deferred_ids,
+        }
 
 
 def _oracle_payload(
@@ -363,18 +366,17 @@ def run_oracle(
             hist = agile.rpc("story_history", story_id=story_id)
             story = hist.get("story") if isinstance(hist, dict) else None
             if isinstance(story, dict):
-                story_lines.append(f"Story Title: {story.get('title', '')}")
-                story_lines.append(f"Story Acceptance Criteria:\n{str(story.get('body') or '')[:4000]}")
+                story_lines = [f"Story Title: {story.get('title', '')}", f"Story Acceptance Criteria:\n{str(story.get('body') or '')[:4000]}"]
         except Exception:  # noqa: BLE001
-            story_lines.clear()
-    auth_lines: list[str] = []
-    if uat_auth is not None:
-        auth_lines.append(
+            story_lines = []
+    auth_lines = [
+        (
             f"Non-privileged UAT test account (use to test authenticated flows): "
             f"POST {uat_auth['login_path']} with username={uat_auth['username']!r}, password={uat_auth['password']!r}. "
             "In `qa_plan.checks`, NEVER embed the literal password — set `\"use_uat_auth\": true` on the login check "
             "(the replay runner keeps cookies across checks in order)."
         )
+    ] if uat_auth is not None else []
     contract_lines: list[str] = []
     cpath = Path(oracle_contract_path) if oracle_contract_path else None
     if cpath is not None:

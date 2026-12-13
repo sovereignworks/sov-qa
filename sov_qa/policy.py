@@ -197,16 +197,13 @@ def load_program_config(repo_dir: str | Path) -> dict:
     """Load sov-program.toml ([limits] and [commands]) with safe defaults."""
     cfg_path = Path(repo_dir) / "sov-program.toml"
     data = tomllib.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-    limits = data.get("limits", {})
-    commands = data.get("commands", {})
+    limits, commands, testing = data.get("limits", {}), data.get("commands", {}), data.get("testing", {})
     default_test = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"]
-    test_cmd = commands.get("test", default_test)
+    test_cmd, setup_cmd = commands.get("test", default_test), commands.get("setup")
     if not isinstance(test_cmd, list) or not test_cmd or not all(isinstance(x, str) for x in test_cmd):
         raise ValueError("invalid_program_test_command")
-    setup_cmd = commands.get("setup")
     if setup_cmd is not None and (not isinstance(setup_cmd, list) or not all(isinstance(x, str) for x in setup_cmd)):
         raise ValueError("invalid_program_setup_command")
-    testing = data.get("testing", {})
     return {
         "name": str(data.get("program", {}).get("name") or Path(repo_dir).name),
         "limits": {
@@ -352,29 +349,19 @@ def apply_contract_amendments(
     contract: dict, amendments: list[dict], *, call_id: str = "",
 ) -> tuple[int, bool]:
     """Apply auditable anti-gaming Living Oracle amendments in place; returns (applied_count, needs_human_review)."""
-    oracles: list[dict] = contract["oracles"]
-    am_log: list[dict] = contract.setdefault("amendments", [])
+    oracles, am_log = contract["oracles"], contract.setdefault("amendments", [])
     mut_keys = ("name", "detail", "check", "kind", "story_code")
-    snap_keys = (*mut_keys, "status")
-    caps = {"name": 120, "detail": 300, "kind": 24, "story_code": 40}
-    applied = 0
-    needs_review_applied = False
+    snap_keys, caps = (*mut_keys, "status"), {"name": 120, "detail": 300, "kind": 24, "story_code": 40}
+    applied, needs_review_applied = 0, False
     for item in amendments:
-        act = str(item.get("action") or "").strip().lower()
-        oid = sanitize_prompt_str(item.get("oracle_id"), 40)
-        reason = sanitize_prompt_str(item.get("reason"), 500)
-        evidence = sanitize_prompt_str(item.get("evidence"), 500)
-        dirn = str(item.get("direction") or "").strip().lower()
-        if act not in ("add", "amend", "deprecate") or not oid or not reason or not evidence:
-            continue
-        if act == "amend" and dirn == "added":
+        act, dirn = str(item.get("action") or "").strip().lower(), str(item.get("direction") or "").strip().lower()
+        oid, reason, evidence = sanitize_prompt_str(item.get("oracle_id"), 40), sanitize_prompt_str(item.get("reason"), 500), sanitize_prompt_str(item.get("evidence"), 500)
+        if act not in ("add", "amend", "deprecate") or not oid or not reason or not evidence or (act == "amend" and dirn == "added"):
             continue
         dirn = "added" if act == "add" else ("deprecated" if act == "deprecate" else (dirn if dirn in ("tightened", "relaxed") else "relaxed"))
         existing = next((o for o in oracles if o.get("id") == oid), None)
-        from_ver = int(contract.get("version") or 1)
+        from_ver, after, before_snap = int(contract.get("version") or 1), item.get("after") if isinstance(item.get("after"), dict) else None, None
         to_ver = from_ver + 1
-        after = item.get("after") if isinstance(item.get("after"), dict) else None
-        before_snap: dict | None = None
         if act == "add":
             if existing is not None or after is None:
                 continue
@@ -388,25 +375,22 @@ def apply_contract_amendments(
                 "status": "active", "introduced_version": to_ver, "last_modified_version": to_ver,
             }
             oracles.append(new_o)
-            after_snap = {k: new_o[k] for k in snap_keys}
-            needs_review = False
-        elif act == "amend":
-            if existing is None or str(existing.get("status") or "").lower() == "deprecated" or after is None or not any(k in after for k in mut_keys):
-                continue
-            before_snap = {k: existing.get(k) for k in snap_keys}
-            after_snap = dict(before_snap)
-            for k in mut_keys:
-                if k in after:
-                    after_snap[k] = (after[k] if isinstance(after[k], dict) else None) if k == "check" else sanitize_prompt_str(after[k], caps[k])
-            if after_snap == before_snap:
-                continue
-            needs_review = True
+            after_snap, needs_review = {k: new_o[k] for k in snap_keys}, False
         else:
             if existing is None or str(existing.get("status") or "").lower() == "deprecated":
                 continue
-            before_snap = {k: existing.get(k) for k in snap_keys}
-            after_snap = {**before_snap, "status": "deprecated"}
-            needs_review = True
+            before_snap, needs_review = {k: existing.get(k) for k in snap_keys}, True
+            if act == "amend":
+                if after is None or not any(k in after for k in mut_keys):
+                    continue
+                after_snap = {
+                    **before_snap,
+                    **{k: ((after[k] if isinstance(after[k], dict) else None) if k == "check" else sanitize_prompt_str(after[k], caps[k])) for k in mut_keys if k in after},
+                }
+                if after_snap == before_snap:
+                    continue
+            else:
+                after_snap = {**before_snap, "status": "deprecated"}
         am_log.append({
             "amendment_id": f"AMD-{len(am_log) + 1:03d}", "oracle_id": oid, "action": act,
             "direction": dirn, "from_version": from_ver, "to_version": to_ver,

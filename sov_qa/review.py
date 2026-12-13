@@ -40,8 +40,7 @@ def extract_author_call_id(text: str) -> str:
 
 
 def extract_story_id(text: str) -> str | None:
-    match = _STORY_TRAILER_RE.search(text or "")
-    return match.group(1) if match else None
+    return m.group(1) if (m := _STORY_TRAILER_RE.search(text or "")) else None
 
 
 _EVIDENCE_RE = re.compile(

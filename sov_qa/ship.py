@@ -69,66 +69,37 @@ def _run_hook(cmd: list[str], *, sha: str, repo: str, cwd: Path, timeout_s: floa
     return proc.returncode, out[-2000:]
 
 
+def _git_env(cfg_dir: Path, *, safe_dirs: tuple[Path, ...] = (), git_token: str | None = None) -> dict[str, str]:
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"}
+    if safe_dirs:
+        gc = cfg_dir / "gitconfig"
+        gc.write_text("[safe]\n" + "".join(f"\tdirectory = {d.resolve()}\n" for d in safe_dirs), encoding="utf-8")
+        env["GIT_CONFIG_GLOBAL"] = str(gc)
+    if git_token:
+        ap = cfg_dir / "askpass.sh"
+        ap.write_text("#!/bin/sh\ncase \"$1\" in\n *Username*) printf 'x-access-token\\n';;\n *) printf '%s\\n' \"$SOV_GIT_TOKEN\";;\nesac\n", encoding="utf-8")
+        os.chmod(ap, 0o700)
+        env.update({"GIT_ASKPASS": str(ap), "SOV_GIT_TOKEN": git_token})
+    return env
+
+
 def _checkout_sha(
-    mirror_dir: Path,
-    sha: str,
-    dest: Path,
-    *,
-    remote_url: str | None = None,
-    git_token: str | None = None,
+    mirror_dir: Path, sha: str, dest: Path, *, remote_url: str | None = None, git_token: str | None = None,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as cfg_dir:
-        gitconfig = Path(cfg_dir) / "gitconfig"
-        gitconfig.write_text(
-            f"[safe]\n\tdirectory = {mirror_dir.resolve()}\n\tdirectory = {dest.resolve()}\n",
-            encoding="utf-8",
-        )
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            "LANG": "C.UTF-8",
-            "GIT_TERMINAL_PROMPT": "0",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": str(gitconfig),
-        }
-        if git_token:
-            askpass = Path(cfg_dir) / "askpass.sh"
-            askpass.write_text(
-                "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n"
-                "  *) printf '%s\\n' \"$SOV_GIT_TOKEN\" ;;\nesac\n",
-                encoding="utf-8",
-            )
-            os.chmod(askpass, 0o700)
-            env["GIT_ASKPASS"] = str(askpass)
-            env["SOV_GIT_TOKEN"] = git_token
-        subprocess.run(
-            ["git", "-c", f"core.hooksPath={os.devnull}", "clone", "--no-hardlinks", str(mirror_dir), str(dest)],
-            env=env, check=True, capture_output=True, text=True, timeout=60,
-        )
-        res = subprocess.run(
-            ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", sha],
-            cwd=str(dest), env=env, capture_output=True, text=True, check=False, timeout=60,
-        )
+        env = _git_env(Path(cfg_dir), safe_dirs=(mirror_dir, dest), git_token=git_token)
+        g = ["git", "-c", f"core.hooksPath={os.devnull}"]
+        subprocess.run([*g, "clone", "--no-hardlinks", str(mirror_dir), str(dest)], env=env, check=True, capture_output=True, text=True, timeout=60)
+        res = subprocess.run([*g, "checkout", "--detach", sha], cwd=str(dest), env=env, capture_output=True, text=True, check=False, timeout=60)
         if res.returncode != 0:
-            fetch_target = remote_url or "origin"
-            last_exc: Exception | None = None
             for attempt in range(3):
-                try:
-                    subprocess.run(
-                        ["git", "-c", f"core.hooksPath={os.devnull}", "fetch", fetch_target, sha],
-                        cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
-                    )
-                    last_exc = None
+                fetch = subprocess.run([*g, "fetch", remote_url or "origin", sha], cwd=str(dest), env=env, check=False, capture_output=True, text=True, timeout=60)
+                if fetch.returncode == 0:
                     break
-                except subprocess.CalledProcessError as exc:
-                    last_exc = exc
-                    if attempt < 2:
-                        time.sleep(2.0)
-            if last_exc is not None:
-                raise last_exc
-            subprocess.run(
-                ["git", "-c", f"core.hooksPath={os.devnull}", "checkout", "--detach", "FETCH_HEAD"],
-                cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60,
-            )
+                if attempt == 2:
+                    raise subprocess.CalledProcessError(fetch.returncode, fetch.args, output=fetch.stdout, stderr=fetch.stderr)
+                time.sleep(2.0)
+            subprocess.run([*g, "checkout", "--detach", "FETCH_HEAD"], cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60)
 
 
 def _enqueue_and_wait(gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str, *, timeout_s: float = 300.0, poll_s: float = 5.0) -> str | None:
@@ -166,10 +137,60 @@ def _merge_via_queue(
     return (mq_sha, None) if mq_sha else (None, {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha})
 
 
+def _classify_merge_http_error(
+    gh: GitHubClient, owner: str, short: str, pr_number: int, expected_head_sha: str,
+    required_checks: dict[str, set[int]], exc: HttpClientError,
+) -> dict | None:
+    """Recheck live PR head, base, mergeable state, and required checks before classifying a source conflict."""
+    if exc.status not in (405, 409):
+        return None
+    pr = gh.get_pr(owner, short, pr_number)
+    cur_head = validate_sha(str(pr["head"]["sha"]))
+    if cur_head != expected_head_sha:
+        return {"ok": False, "reason": "head_sha_changed", "head_sha": expected_head_sha, "current_head_sha": cur_head}
+    checks_ok, bad = verify_required_checks(gh.list_check_runs(owner, short, expected_head_sha), required_checks=required_checks)
+    if not checks_ok:
+        return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": expected_head_sha}
+    mstate = str(pr.get("mergeable_state") or "").strip().lower()
+    if mstate in ("blocked", "unstable", "draft"):
+        return {"ok": False, "reason": f"merge_blocked:{mstate}", "head_sha": expected_head_sha, "mergeable_state": mstate}
+    base_sha = str((pr.get("base") or {}).get("sha") or "")
+    if pr.get("mergeable") is False or mstate == "dirty":
+        return {"ok": False, "reason": "merge_conflict", "head_sha": expected_head_sha, "base_sha": base_sha, "mergeable_state": mstate}
+    if mstate == "behind":
+        return {"ok": False, "reason": "branch_behind", "head_sha": expected_head_sha, "base_sha": base_sha, "mergeable_state": mstate}
+    return None
+
+
+def try_clean_rebase(
+    mirror_dir: str | Path, *, push_url: str, branch: str, base_branch: str = "main", git_token: str | None = None,
+) -> dict:
+    """Deterministic clean replay (0 LLM tokens); returns text_conflict with file list if manual/author resolution is needed."""
+    with tempfile.TemporaryDirectory(prefix="sov-rebase-") as td:
+        work = Path(td) / "repo"
+        env = _git_env(Path(td), git_token=git_token)
+        g = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "user.name=SovWorks Author", "-c", "user.email=author@sovereignworks.local"]
+        def _g(args: list[str], *, cwd: Path = work, check: bool = True) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([*g, *args], cwd=str(cwd), env=env, check=check, capture_output=True, text=True, timeout=60)
+        _g(["clone", "--no-hardlinks", str(mirror_dir), str(work)], cwd=Path(td))
+        _g(["fetch", push_url, f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"])
+        _g(["checkout", "-B", branch, f"origin/{branch}"])
+        base_sha, old_sha = validate_sha(_g(["rev-parse", f"origin/{base_branch}"]).stdout.strip()), validate_sha(_g(["rev-parse", "HEAD"]).stdout.strip())
+        if _g(["rebase", f"origin/{base_branch}"], check=False).returncode != 0:
+            cfiles = [f for f in _g(["diff", "--name-only", "--diff-filter=U"], check=False).stdout.splitlines() if f]
+            _g(["rebase", "--abort"], check=False)
+            return {"ok": False, "reason": "text_conflict", "base_sha": base_sha, "old_sha": old_sha, "conflict_files": cfiles}
+        new_sha = validate_sha(_g(["rev-parse", "HEAD"]).stdout.strip())
+        push = _g(["push", f"--force-with-lease=refs/heads/{branch}:{old_sha}", push_url, f"HEAD:refs/heads/{branch}"], check=False)
+        return {"ok": True, "rebased_sha": new_sha, "base_sha": base_sha, "old_sha": old_sha} if push.returncode == 0 else {
+            "ok": False, "reason": "rebase_push_failed", "base_sha": base_sha, "detail": (push.stderr or push.stdout).strip()[:300],
+        }
+
+
 def _merge_or_reconcile(
     gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str, full_repo: str,
-    mirror_dir: str | Path, *, merge_cmd: list[str] | None, use_merge_queue: bool,
-    merge_queue_timeout_s: float, merge_queue_poll_s: float,
+    mirror_dir: str | Path, *, required_checks: dict[str, set[int]], merge_cmd: list[str] | None,
+    use_merge_queue: bool, merge_queue_timeout_s: float, merge_queue_poll_s: float,
 ) -> tuple[str | None, dict | None]:
     if pr.get("merged") and pr.get("merge_commit_sha"):
         return validate_sha(str(pr["merge_commit_sha"])), None
@@ -187,6 +208,9 @@ def _merge_or_reconcile(
     except HttpClientError as exc:
         if exc.status in (405, 422) and "merge queue" in str(exc).lower():
             return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
+        classified = _classify_merge_http_error(gh, owner, short, pr_number, head_sha, required_checks, exc)
+        if classified is not None:
+            return None, classified
         raise
     return (validate_sha(str(merged["sha"])), None) if merged.get("merged") else (None, {"ok": False, "reason": "github_merge_refused", "head_sha": head_sha})
 
@@ -219,7 +243,7 @@ def ship_pr(
     reconciled_merge = bool(pr.get("merged") and pr.get("merge_commit_sha"))
     merge_sha, merge_err = _merge_or_reconcile(
         gh, owner, short, pr_number, pr, head_sha, full_repo, mirror_dir,
-        merge_cmd=merge_cmd, use_merge_queue=use_merge_queue,
+        required_checks=required_checks, merge_cmd=merge_cmd, use_merge_queue=use_merge_queue,
         merge_queue_timeout_s=merge_queue_timeout_s, merge_queue_poll_s=merge_queue_poll_s,
     )
     if merge_err is not None or merge_sha is None:
@@ -229,18 +253,10 @@ def ship_pr(
     with tempfile.TemporaryDirectory(prefix="sov-ship-") as tmp:
         checkout = Path(tmp) / short
         if deploy_config_override is not None:
-            deploy_cfg = deploy_config_override
-            work_cwd = Path(tmp)
+            deploy_cfg, work_cwd = deploy_config_override, Path(tmp)
         else:
-            _checkout_sha(
-                Path(mirror_dir),
-                merge_sha,
-                checkout,
-                remote_url=f"https://github.com/{owner}/{short}.git",
-                git_token=gh.token,
-            )
-            deploy_cfg = load_deploy_config(checkout)
-            work_cwd = checkout
+            _checkout_sha(Path(mirror_dir), merge_sha, checkout, remote_url=f"https://github.com/{owner}/{short}.git", git_token=gh.token)
+            deploy_cfg, work_cwd = load_deploy_config(checkout), checkout
         if deploy_cfg is None:
             return {"ok": False, "reason": "missing_deploy_toml", "merge_sha": merge_sha}
 
