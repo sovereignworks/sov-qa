@@ -162,7 +162,7 @@ def parse_verdict_json(raw_answer: str) -> dict:
     if verdict not in ("APPROVE", "CHANGES_REQUESTED"):
         return _invalid_verdict("invalid_verdict_value", f"Unexpected verdict: {verdict!r}")
     findings, grounded, nits = [], [], []
-    for item in (parsed.get("findings") if isinstance(parsed.get("findings"), list) else [])[:25]:
+    for item in (raw_f[:25] if isinstance(raw_f := parsed.get("findings"), list) else []):
         fmt, ok_ev = _normalize_finding(item)
         if fmt:
             findings.append(fmt)
