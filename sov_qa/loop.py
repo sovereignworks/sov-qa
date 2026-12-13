@@ -64,8 +64,7 @@ def _wait_for_ci(
 
 
 def _is_ci_timeout(detail: str) -> bool:
-    low = (detail or "").lower()
-    return low.startswith("ci_timeout:") or "timed out" in low
+    return (detail or "").strip().lower().startswith("ci_timeout:")
 
 
 def _new_telemetry() -> dict:

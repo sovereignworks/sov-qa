@@ -236,6 +236,29 @@ def _apply_and_capture_patch(
     return actual_files, (combined or patch)
 
 
+def _build_author_call_payload(
+    *, prompt: str, short: str, full_repo: str, branch: str, base_branch: str, story_id: str,
+    pr_number: int | None, prior_patch: str, prior_base_sha: str, select: dict | None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "prompt": prompt,
+        "input_tiers": ["external_ok"],
+        "writable_workspace": True,
+        "workspace_repo": short,
+        "workspace_ref": prior_base_sha or (branch if pr_number is not None else base_branch),
+        "target_repo": full_repo,
+        "target_branch": branch,
+        "story_id": story_id,
+        "timeout_s": 600,
+        "wait_s": 60,
+    }
+    if prior_patch:
+        payload["workspace_patch"] = prior_patch
+    if select:
+        payload["select"] = select
+    return payload
+
+
 def author_story(
     story: dict,
     *,
@@ -265,22 +288,10 @@ def author_story(
 
     for round_idx in range(1, max_rounds + 1):
         prompt = _author_prompt(story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch))
-        call_payload: dict[str, object] = {
-            "prompt": prompt,
-            "input_tiers": ["external_ok"],
-            "writable_workspace": True,
-            "workspace_repo": short,
-            "workspace_ref": prior_base_sha or (branch if pr_number is not None else base_branch),
-            "target_repo": full_repo,
-            "target_branch": branch,
-            "story_id": story_id,
-            "timeout_s": 600,
-            "wait_s": 60,
-        }
-        if prior_patch:
-            call_payload["workspace_patch"] = prior_patch
-        if select:
-            call_payload["select"] = select
+        call_payload = _build_author_call_payload(
+            prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
+            story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha, select=select,
+        )
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         if run.get("state") != "done":
