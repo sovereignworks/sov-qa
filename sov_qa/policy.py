@@ -243,7 +243,7 @@ def load_deploy_config(repo_dir: str | Path) -> dict | None:
 
 def smoke_live_sha_state(output: str, merge_sha: str) -> str:
     """Return 'match', 'mismatch', or 'none' for live revision tokens reported in smoke output."""
-    shas = re.findall(r"\b(?:live_sha|live|deployed_sha|sov_live_sha)\s*[=:]\s*([0-9a-f]{7,40})\b", output, re.IGNORECASE) or [
+    shas = re.findall(r"\b(?:live_sha|live|deployed_sha|sov_live_sha)\s*[=:]\s*([0-9a-f]{7,40})\b", output, re.IGNORECASE) + [
         s for ln in output.splitlines() if re.fullmatch(r"[0-9a-f]{12,40}", s := ln.strip(), re.IGNORECASE)
     ]
     return "none" if not shas else ("match" if all(len(t) >= 12 and merge_sha.lower().startswith(t.lower()) for t in shas) else "mismatch")

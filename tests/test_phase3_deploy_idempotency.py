@@ -192,6 +192,7 @@ class TestPhase3DeployIdempotency(unittest.TestCase):
                 (unwritable_prov, f"print('expected={MERGE_SHA} live=' + 'b'*40)"),
                 (prov_with_receipt, f"print('expected={MERGE_SHA} live=' + 'b'*40)"),
                 (unwritable_prov, f"print('{MERGE_SHA}\\n' + 'b'*40)"),
+                (unwritable_prov, f"print('live={MERGE_SHA}\\n' + 'b'*40)"),
             ):
                 cfg_bad = {**cfg_generic, "idempotent_deploy": "false", "smoke_cmd": [sys.executable, "-c", smoke_expr]}
                 r_bad = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=sd, required_checks=req, deploy_config_override=cfg_bad, provenance_dir=pdir)  # type: ignore[arg-type]
