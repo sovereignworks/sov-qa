@@ -377,6 +377,28 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             self.assertTrue(res_div["advisory_budget_edit"])
             self.assertEqual(res_div["statement_growth"]["base_ref"], base)
 
+            # 4. GitHub-API fallback (mirror_root=None) also uses merge-base SHA on divergent base tip
+            class _DivApiGH(_DivGH):
+                def get_merge_base_sha(self, owner: str, rname: str, b: str, h: str) -> str:
+                    return base
+
+                def get_file_content(self, owner: str, rname: str, path: str, *, ref: str) -> str:
+                    return _BASE_BUDGET if ref == base else _BASE_BUDGET.replace("base_statements = 8", "base_statements = 14")
+
+            res_api = review_direct_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=4,
+                enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
+                gh=_DivApiGH(), agent=_DivAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
+            )
+            self.assertTrue(res_api["ok"] and res_api["approved"] and res_api["advisory_budget_edit"])
+
+            # 5. Git timeout while reading base sov_budget.toml degrades safely instead of aborting quality gate
+            _git(repo, "checkout", "feat/div")
+            with mock.patch("sov_qa.ast_metrics.subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 20)):
+                rep_to = check_quality_gate(repo, base_ref=base)
+            self.assertTrue(rep_to["ok"], rep_to["violations"])
+            self.assertIsNone(rep_to["statement_growth"])
+
 
 if __name__ == "__main__":
     unittest.main()

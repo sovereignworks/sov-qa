@@ -455,15 +455,17 @@ def _git_source_statements(root: Path, ref: str) -> tuple[dict[str, Any], int, d
         return None
     if ls.returncode != 0:
         return None
-    raw_cfg = read_git_regular_file(root, ref, "sov_budget.toml")
+    entries = [e for e in ls.stdout.split("\x00") if "\t" in e]
+    has_budget = any(e.split("\t", 1)[1] == "sov_budget.toml" for e in entries)
+    raw_cfg = read_git_regular_file(root, ref, "sov_budget.toml") if has_budget else None
+    if has_budget and raw_cfg is None:
+        return None
     try:
         cfg = parse_budget_toml(raw_cfg) if raw_cfg is not None else dict(DEFAULT_BUDGET)
     except (tomllib.TOMLDecodeError, TypeError, ValueError):
         return None
     file_stmts: dict[str, int] = {}
-    for entry in ls.stdout.split("\x00"):
-        if "\t" not in entry:
-            continue
+    for entry in entries:
         meta, rel = entry.split("\t", 1)
         if meta.split(" ", 1)[0] not in ("100644", "100755") or _is_skipped_git_rel(rel, cfg["exclude_paths"]):
             continue

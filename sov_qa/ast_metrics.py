@@ -353,14 +353,20 @@ def is_advisory_budget_only_toml_diff(base_text: str | None, head_text: str | No
 
 def read_git_regular_file(root: Path, ref: str, rel_path: str) -> str | None:
     """Read UTF-8 content of rel_path at git ref iff it exists as a regular non-symlink blob."""
-    ls = subprocess.run(["git", "ls-tree", "-z", ref, "--", rel_path], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    try:
+        ls = subprocess.run(["git", "ls-tree", "-z", ref, "--", rel_path], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if ls.returncode != 0 or not ls.stdout:
         return None
     header = ls.stdout.split("\x00", 1)[0]
     mode = header.split(" ", 1)[0] if " " in header else ""
     if mode not in ("100644", "100755"):
         return None
-    show = subprocess.run(["git", "show", f"{ref}:{rel_path}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    try:
+        show = subprocess.run(["git", "show", f"{ref}:{rel_path}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     return show.stdout if show.returncode == 0 else None
 
 

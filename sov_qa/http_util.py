@@ -235,6 +235,14 @@ class GitHubClient:
             if isinstance(f, dict) and f.get("filename")
         ]
 
+    def get_merge_base_sha(self, owner: str, repo: str, base: str, head: str) -> str | None:
+        try:
+            data = self._req("GET", f"/repos/{owner}/{repo}/compare/{validate_sha(base)}...{validate_sha(head)}")[1]
+        except HttpClientError:
+            return None
+        sha = str(((data if isinstance(data, dict) else {}).get("merge_base_commit") or {}).get("sha") or "").strip()
+        return sha if _SHA_RE.fullmatch(sha) else None
+
     def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
         data = self._req("GET", f"/repos/{owner}/{repo}/commits/{validate_sha(sha)}/check-runs?per_page=100")[1]
         return [

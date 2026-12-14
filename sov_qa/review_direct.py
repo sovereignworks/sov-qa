@@ -454,6 +454,21 @@ def _read_pr_regular_file(
     return None
 
 
+def _resolve_pr_merge_base(
+    gh: GitHubClient, owner: str, short: str, mirror_root: Path | None, base_sha: str, head_sha: str,
+) -> str:
+    if mirror_root and _mirror_has_commit(mirror_root, short, base_sha) and _mirror_has_commit(mirror_root, short, head_sha):
+        return resolve_merge_base(mirror_root / f"{short}.git", base_sha, head_sha)
+    if hasattr(gh, "get_merge_base_sha"):
+        try:
+            mb = gh.get_merge_base_sha(owner, short, base_sha, head_sha)
+            if isinstance(mb, str) and len(mb) == 40:
+                return mb
+        except Exception:  # noqa: BLE001
+            return base_sha
+    return base_sha
+
+
 def _filter_advisory_budget_tamper(
     gh: GitHubClient,
     owner: str,
@@ -476,11 +491,7 @@ def _filter_advisory_budget_tamper(
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     if len(base_sha) != 40:
         return tampered, False
-    cmp_base = (
-        resolve_merge_base(mirror_root / f"{short}.git", base_sha, head_sha)
-        if mirror_root and _mirror_has_commit(mirror_root, short, base_sha) and _mirror_has_commit(mirror_root, short, head_sha)
-        else base_sha
-    )
+    cmp_base = _resolve_pr_merge_base(gh, owner, short, mirror_root, base_sha, head_sha)
     base_txt = _read_pr_regular_file(gh, owner, short, mirror_root, cmp_base, "sov_budget.toml")
     head_txt = _read_pr_regular_file(gh, owner, short, mirror_root, head_sha, "sov_budget.toml")
     if not is_advisory_budget_only_toml_diff(base_txt, head_txt):
