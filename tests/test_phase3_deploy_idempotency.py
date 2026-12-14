@@ -88,7 +88,7 @@ class TestPhase3DeployIdempotency(unittest.TestCase):
         (sd / "deploy_count.txt").write_text("0", encoding="utf-8")
         (sd / "live_sha.txt").write_text("old", encoding="utf-8")
         (sd / "gh.json").write_text(
-            json.dumps({"pr": {"head": {"sha": HEAD_SHA}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-1"}}) + "\n",
+            json.dumps({"pr": {"base": {"ref": "main"}, "head": {"sha": HEAD_SHA}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-1"}}) + "\n",
             encoding="utf-8",
         )
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
@@ -150,7 +150,7 @@ class TestPhase3DeployIdempotency(unittest.TestCase):
             count_file.write_text("0", encoding="utf-8")
             live_file.write_text("old", encoding="utf-8")
             (sd / "gh.json").write_text(
-                json.dumps({"pr": {"head": {"sha": HEAD_SHA}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-2"}}) + "\n",
+                json.dumps({"pr": {"base": {"ref": "main"}, "head": {"sha": HEAD_SHA}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-2"}}) + "\n",
                 encoding="utf-8",
             )
             gh = _FileGH(sd / "gh.json")

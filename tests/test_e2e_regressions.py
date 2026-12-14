@@ -166,13 +166,13 @@ class TestE2ERegressions(unittest.TestCase):
             def do_GET(self):
                 if self.path.endswith("/pulls/7"):
                     mq["polls"] += 1
-                    merged = (not mq["close_unmerged"]) and (not mq["never_merge"]) and mq["polls"] >= 2
+                    merged = (not mq["close_unmerged"]) and (not mq["never_merge"]) and mq["polls"] >= 3
                     state = "closed" if (merged or mq["close_unmerged"]) else "open"
-                    cur_head = ("3" * 40) if (mq["mutate_head"] and mq["polls"] >= 2) else head_sha
+                    cur_head = ("3" * 40) if (mq["mutate_head"] and mq["polls"] >= 3) else head_sha
                     body = json.dumps({
                         "number": 7, "node_id": "PR_kwDO123", "state": state,
                         "merged": merged, "merge_commit_sha": merge_sha if merged else None,
-                        "head": {"sha": cur_head}, "body": "",
+                        "base": {"ref": "main"}, "head": {"sha": cur_head}, "body": "",
                     }).encode()
                 elif self.path.endswith("/pulls/7/files?per_page=100&page=1"):
                     body = json.dumps([{"filename": "sov_canary/server.py"}]).encode()
@@ -436,8 +436,8 @@ class TestE2ERegressions(unittest.TestCase):
         sid = "abcdef1234569999"
         sha = "c" * 40
         open_prs = [
-            {"number": 99, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "evil/sov-canary"}}},
-            {"number": 42, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "sovereignworks/sov-canary"}}},
+            {"number": 99, "base": {"ref": "main"}, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "evil/sov-canary"}}},
+            {"number": 42, "base": {"ref": "main"}, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "sovereignworks/sov-canary"}}},
         ]
 
         class StubAgile:

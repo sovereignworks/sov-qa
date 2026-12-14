@@ -152,6 +152,7 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
             "state": "closed",
             "merged": True,
             "merge_commit_sha": SHA_MERGE,
+            "base": {"ref": "main"},
             "head": {"ref": "story/st-88", "sha": SHA_HEAD, "repo": {"full_name": "sovereignworks/sov-canary"}},
             "body": "Sov-Story-Id: st-88",
         }

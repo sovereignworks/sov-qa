@@ -336,14 +336,15 @@ def _apply_living_oracle_updates(
 
 
 def _oracle_payload(
-    prompt: str, short: str, full_repo: str, timeout_s: float, author_family: str | None, story_id: str | None
+    prompt: str, short: str, full_repo: str, timeout_s: float, author_family: str | None, story_id: str | None,
+    base_branch: str = "main",
 ) -> dict:
     return {
         "prompt": prompt,
         "input_tiers": ["external_ok"],
         "writable_workspace": False,
         "workspace_repo": short,
-        "workspace_ref": "main",
+        "workspace_ref": base_branch or "main",
         "target_repo": full_repo,
         "select": {"review_tier": "top"},
         "timeout_s": timeout_s,
@@ -373,6 +374,7 @@ def run_oracle(
     author_family: str | None = None, plan_out: str | Path | None = None,
     uat_auth: dict[str, str] | None = None, oracle_contract_path: str | Path | None = None,
     deferred_story_codes: set[str] | frozenset[str] | None = None, timeout_s: float = 300.0,
+    base_branch: str = "main",
 ) -> dict:
     """Explore live deployed app, freeze flake-checked deterministic QA plan, file Lunduke defects."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -428,7 +430,7 @@ def run_oracle(
         *contract_lines,
         "\nProbe the LIVE UAT URL thoroughly, generate a deterministic `qa_plan`, and return ONLY strict JSON.",
     ])
-    payload = _oracle_payload(prompt, short, full_repo, timeout_s, author_family, story_id)
+    payload = _oracle_payload(prompt, short, full_repo, timeout_s, author_family, story_id, base_branch=base_branch)
     run = agent.call_and_wait(payload, max_wait_s=timeout_s + 30.0)
     if run.get("state") != "done":
         return {"ok": False, "passed": False, "reason": f"oracle_call_failed:{run.get('error') or run.get('state')}"}
@@ -499,20 +501,15 @@ def main(argv: list[str] | None = None) -> int:
         rep.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     uat_auth = load_uat_auth(args.uat_auth_file) if args.uat_auth_file else None
-    if args.cmd == "replay":
-        res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url, uat_auth=uat_auth)
-        ok_flag = bool(res["ok"])
-    else:
-        res = run_oracle(
-            repo_slug=args.repo, uat_url=args.uat_url, enrolled=load_enrolled_repos(args.enrolled_repos),
-            agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
-            agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
-            story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
-            plan_out=args.plan_out, uat_auth=uat_auth, oracle_contract_path=args.oracle_contract,
-        )
-        ok_flag = bool(res.get("passed"))
+    res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url, uat_auth=uat_auth) if args.cmd == "replay" else run_oracle(
+        repo_slug=args.repo, uat_url=args.uat_url, enrolled=load_enrolled_repos(args.enrolled_repos),
+        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
+        story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
+        plan_out=args.plan_out, uat_auth=uat_auth, oracle_contract_path=args.oracle_contract,
+    )
     print(json.dumps(res, indent=2))
-    return 0 if ok_flag else 1
+    return 0 if bool(res["ok"] if args.cmd == "replay" else res.get("passed")) else 1
 
 
 if __name__ == "__main__":
