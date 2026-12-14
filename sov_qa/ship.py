@@ -115,9 +115,8 @@ def _enqueue_and_wait(
     if not (node_id := str(pr.get("node_id") or "")):
         return None
     gh.enqueue_pr(node_id, expected_head_oid=head_sha)
-    merged_sha: str | None = None
+    merged_sha, deadline = None, time.monotonic() + timeout_s
     try:
-        deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             cur = gh.get_pr(owner, short, pr_number)
             if not _pr_matches_target(cur, head_sha, expected_base_branch):
@@ -207,10 +206,12 @@ def _merge_or_reconcile(
 ) -> tuple[str | None, dict | None]:
     if pr.get("merged") and pr.get("merge_commit_sha"):
         return validate_sha(str(pr["merge_commit_sha"])), None
-    if merge_cmd:
-        return _run_merge_cmd(merge_cmd, head_sha, full_repo, mirror_dir)
     if use_merge_queue:
         return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, expected_base_branch=expected_base_branch, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
+    if not _pr_matches_target(gh.get_pr(owner, short, pr_number), head_sha, expected_base_branch):
+        return None, {"ok": False, "delivered": False, "reason": "pr_base_branch_mismatch", "expected_base_branch": expected_base_branch, "head_sha": head_sha}
+    if merge_cmd:
+        return _run_merge_cmd(merge_cmd, head_sha, full_repo, mirror_dir)
     try:
         merged = gh.merge_pr(owner, short, pr_number, sha=head_sha)
     except HttpClientError as exc:
@@ -320,8 +321,7 @@ def ship_pr(
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo, pr = f"{owner}/{short}", gh.get_pr(owner, short, pr_number)
-    head_sha = validate_sha(str(pr["head"]["sha"]))
-    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=head_sha):
+    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=(head_sha := validate_sha(str(pr["head"]["sha"])))):
         return target_err
     resolved_story = story_id or extract_story_id(str(pr.get("body") or ""))
 

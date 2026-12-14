@@ -144,6 +144,18 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             self.assertFalse(r_mq["ok"])
             self.assertEqual(r_mq["reason"], "merge_queue_failed")
             self.assertFalse(dep_marker.exists())
+            # Direct shipping MUST also reject a PR retargeted from isolated branch to main during check collection!
+            gh_dir = _FakeGH({"number": 6, "state": "open", "head": {"sha": "a" * 40}, "base": {"ref": "trial/recovery-20261214"}, "body": ""})
+            orig_checks = gh_dir.list_check_runs
+            gh_dir.list_check_runs = lambda o, s, sh: (gh_dir.pr.update({"base": {"ref": "main"}}), orig_checks(o, s, sh))[1]  # type: ignore[method-assign]
+            r_dir = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_dir, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214",
+                deploy_config_override={"environment": "disp", "deploy_cmd": ["/bin/true"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
+            )
+            self.assertFalse(r_dir["delivered"])
+            self.assertEqual(r_dir["reason"], "pr_base_branch_mismatch")
+            self.assertEqual(gh_dir.merge_calls, 0)
             with self.assertRaises(PermissionError):
                 author_story(
                     {"id": "st-nobase", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",
@@ -360,6 +372,39 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
                     pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
                 )
             self.assertIn("base_branch_advanced_during_conflict_repair", str(ctx_adv.exception))
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), new_sha)
+
+            # 4. Advancing origin/trial during final pre-push check (after local tests) MUST ALSO fail closed!
+            t2_sha = _git(remote, "rev-parse", "refs/heads/trial/recovery-20261214")
+            gh_late = _FakeGH({"number": 42, "head": {"sha": new_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            get_n = {"n": 0}
+            orig_get = gh_late.get_pr
+
+            def _advance_on_second_get(o: str, s: str, prn: int) -> dict:
+                get_n["n"] += 1
+                if get_n["n"] == 2:
+                    _git(work, "checkout", "-B", "trial-adv2", t2_sha)
+                    (work / "app.py").write_text("def greet():\n    return 'trial-base-v3'\n", encoding="utf-8")
+                    _git(work, "commit", "-am", "late advance")
+                    _git(work, "push", "origin", "HEAD:refs/heads/trial/recovery-20261214")
+                return orig_get(o, s, prn)
+
+            gh_late.get_pr = _advance_on_second_get  # type: ignore[method-assign]
+            _git(work, "checkout", "-B", "tmp-diff2", t2_sha)
+            (work / "app.py").write_text("def greet():\n    return 'trial-base-v2+story-feature'\n", encoding="utf-8")
+            (work / "tests" / "test_app.py").write_text("import unittest\nfrom app import greet\nclass T(unittest.TestCase):\n    def test_g(self):\n        self.assertIn('story-feature', greet())\n", encoding="utf-8")
+            patch_t2 = _git(work, "diff") + "\n"
+            _git(work, "checkout", "--", ".")
+            late_agent = type("_LA", (), {"call_and_wait": lambda _s, _p: {"id": "call-late-1", "state": "done", "workspace_base_sha": t2_sha, "workspace_patch": patch_t2, "changed_files": ["app.py", "tests/test_app.py"]}})()
+            with self.assertRaises(RuntimeError) as ctx_late:
+                author_story(
+                    {"id": "st-conflict", "title": "TRIAL-A Late Advance", "body": "Combine"},
+                    repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),
+                    enrolled=enrolled, agent=late_agent, gh=gh_late,  # type: ignore[arg-type]
+                    base_branch="trial/recovery-20261214", parent_commit_sha=t2_sha,
+                    pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
+                )
+            self.assertIn("base_branch_advanced_during_conflict_repair", str(ctx_late.exception))
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), new_sha)
 
     def test_failed_disposable_deployment_rolls_back_and_blocks_verified_delivery(self) -> None:

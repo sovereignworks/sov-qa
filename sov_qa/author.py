@@ -188,13 +188,7 @@ def _check_static_product_gates(
     blocking, advisory = split_gate_violations(list(size_rep["violations"]), execution_mode=execution_mode)
     if blocking:
         return False, "size_gate_failed: " + "; ".join(blocking), advisory
-    findings: list[str] = []
-    for rel in safe_files:
-        if rel.endswith(".py") and (rel.startswith("tests/") or Path(rel).name.startswith("test_")):
-            cand = work / rel
-            if cand.is_file():
-                findings.extend(check_test_file(cand))
-    if findings:
+    if findings := [f for rel in safe_files if rel.endswith(".py") and (rel.startswith("tests/") or Path(rel).name.startswith("test_")) and (cand := work / rel).is_file() for f in check_test_file(cand)]:
         return False, "test_gate_failed: " + "; ".join(findings[:10]), advisory
     return True, "", advisory
 
@@ -360,6 +354,11 @@ def _checkout_author_worktree(
     return work, base_sha, (pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())), run_base_sha, (expected_lease_sha if reparent else base_sha)
 
 
+def _ls_remote_head(mirror_dir: str | Path, push_url: str, branch: str, git_token: str | None) -> str:
+    out = _run_git(Path(mirror_dir), ["ls-remote", push_url, f"refs/heads/{branch}"], git_token=git_token).split()
+    return validate_sha(out[0]) if out else ""
+
+
 def _preflight_pr_target(
     gh: GitHubClient | None, owner: str, short: str, pr_number: int | None, *,
     base_branch: str, branch: str, mirror_dir: str | Path, push_url: str,
@@ -375,9 +374,9 @@ def _preflight_pr_target(
         raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual or '<missing>'}")
     if not reparent_onto_base:
         return ""
-    if head_sha := str((cur_pr.get("head") or {}).get("sha") or ""):
-        return validate_sha(head_sha)
-    return validate_sha(_run_git(Path(mirror_dir), ["ls-remote", "--heads", push_url, branch], git_token=gh.token).split()[0])
+    if _ls_remote_head(mirror_dir, push_url, base_branch, gh.token) != pinned_parent:
+        raise RuntimeError(f"base_branch_advanced_during_conflict_repair:{base_branch}")
+    return validate_sha(head_sha) if (head_sha := str((cur_pr.get("head") or {}).get("sha") or "")) else _ls_remote_head(mirror_dir, push_url, branch, gh.token)
 
 
 def author_story(
@@ -493,7 +492,7 @@ def author_story(
 
             _preflight_pr_target(
                 gh, owner, short, pr_number, base_branch=base_branch, branch=branch,
-                mirror_dir=mirror_dir, push_url=push_url, pinned_parent=pinned_parent, reparent_onto_base=False,
+                mirror_dir=mirror_dir, push_url=push_url, pinned_parent=pinned_parent, reparent_onto_base=reparent_onto_base,
             )
             _run_git(work, ["push", f"--force-with-lease=refs/heads/{branch}:{lease_sha}" if pr_number is not None else "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"], git_token=gh.token if gh is not None else None)
 
