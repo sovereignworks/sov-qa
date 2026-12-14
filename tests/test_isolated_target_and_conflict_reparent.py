@@ -144,18 +144,42 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             self.assertFalse(r_mq["ok"])
             self.assertEqual(r_mq["reason"], "merge_queue_failed")
             self.assertFalse(dep_marker.exists())
-            # Direct shipping MUST also reject a PR retargeted from isolated branch to main during check collection!
-            gh_dir = _FakeGH({"number": 6, "state": "open", "head": {"sha": "a" * 40}, "base": {"ref": "trial/recovery-20261214"}, "body": ""})
-            orig_checks = gh_dir.list_check_runs
-            gh_dir.list_check_runs = lambda o, s, sh: (gh_dir.pr.update({"base": {"ref": "main"}}), orig_checks(o, s, sh))[1]  # type: ignore[method-assign]
-            r_dir = ship_pr(
-                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_dir, mirror_dir=td,  # type: ignore[arg-type]
-                required_checks=req, expected_base_branch="trial/recovery-20261214",
-                deploy_config_override={"environment": "disp", "deploy_cmd": ["/bin/true"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
+            # Direct AND merge-queue shipping MUST reject a PR retargeted from isolated branch to main during check collection BEFORE enqueueing!
+            for use_mq in (False, True):
+                enq = {"n": 0}
+                gh_dir = _FakeGH({"number": 6, "node_id": "PR_MQ_2", "state": "open", "head": {"sha": "a" * 40}, "base": {"ref": "trial/recovery-20261214"}, "body": ""})
+                gh_dir.enqueue_pr = lambda _nid, expected_head_oid="", _e=enq: _e.__setitem__("n", _e["n"] + 1)  # type: ignore[attr-defined]
+                orig_checks = gh_dir.list_check_runs
+                gh_dir.list_check_runs = lambda o, s, sh, _g=gh_dir, _oc=orig_checks: (_g.pr.update({"base": {"ref": "main"}}), _oc(o, s, sh))[1]  # type: ignore[method-assign]
+                r_dir = ship_pr(
+                    repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_dir, mirror_dir=td,  # type: ignore[arg-type]
+                    required_checks=req, expected_base_branch="trial/recovery-20261214", use_merge_queue=use_mq,
+                    deploy_config_override={"environment": "disp", "deploy_cmd": ["/bin/true"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
+                )
+                self.assertFalse(r_dir["delivered"])
+                self.assertEqual(r_dir["reason"], "pr_base_branch_mismatch")
+                self.assertEqual((gh_dir.merge_calls, enq["n"]), (0, 0))
+            # merge_cmd MUST retain precedence over use_merge_queue when both are supplied
+            enq_prec = {"n": 0}
+            gh_prec = _FakeGH({"number": 6, "node_id": "PR_MQ_3", "state": "open", "head": {"sha": "a" * 40}, "base": {"ref": "trial/recovery-20261214"}, "body": ""})
+            gh_prec.enqueue_pr = lambda _nid, expected_head_oid="": enq_prec.__setitem__("n", enq_prec["n"] + 1)  # type: ignore[attr-defined]
+            r_prec = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_prec, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214", merge_cmd=["python3", "-c", "import sys; sys.exit(5)"],
+                use_merge_queue=True, deploy_config_override={"environment": "disp", "deploy_cmd": ["/bin/true"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
             )
-            self.assertFalse(r_dir["delivered"])
-            self.assertEqual(r_dir["reason"], "pr_base_branch_mismatch")
-            self.assertEqual(gh_dir.merge_calls, 0)
+            self.assertEqual((r_prec["reason"], enq_prec["n"]), ("merge_revoked", 0))
+            # Fresh authoring (pr_number=None) MUST fail closed if an open same-repo PR on the branch targets a different base!
+            gh_open_mis = _FakeGH(
+                {"number": 6, "base": {"ref": "main"}, "head": {"sha": "a" * 40}},
+                prs=[{"number": 99, "state": "open", "base": {"ref": "main"}, "head": {"ref": "story/st-conflict", "sha": "a" * 40, "repo": {"full_name": "sovereignworks/sov-canary"}}}],
+            )
+            with self.assertRaisesRegex(PermissionError, "existing_open_pr_base_mismatch"):
+                author_story(
+                    {"id": "st-conflict", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",
+                    mirror_dir=td, push_url="https://github.com/sovereignworks/sov-canary.git",
+                    enrolled=enrolled, agent=object(), gh=gh_open_mis, pr_number=None, base_branch="trial/recovery-20261214", branch_name="story/st-conflict",  # type: ignore[arg-type]
+                )
             with self.assertRaises(PermissionError):
                 author_story(
                     {"id": "st-nobase", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",

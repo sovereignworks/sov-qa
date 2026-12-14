@@ -355,8 +355,18 @@ def _checkout_author_worktree(
 
 
 def _ls_remote_head(mirror_dir: str | Path, push_url: str, branch: str, git_token: str | None) -> str:
-    out = _run_git(Path(mirror_dir), ["ls-remote", push_url, f"refs/heads/{branch}"], git_token=git_token).split()
-    return validate_sha(out[0]) if out else ""
+    return validate_sha(out[0]) if (out := _run_git(Path(mirror_dir), ["ls-remote", push_url, f"refs/heads/{branch}"], git_token=git_token).split()) else ""
+
+
+def _check_open_pr_branch_conflict(gh: GitHubClient | None, owner: str, short: str, branch: str, base_branch: str) -> str:
+    if gh is not None and hasattr(gh, "list_open_prs") and any(
+        (c.get("head") or {}).get("ref") == branch
+        and str(((c.get("head") or {}).get("repo") or {}).get("full_name") or "").lower() == f"{owner}/{short}".lower()
+        and str((c.get("base") or {}).get("ref") or "") != base_branch
+        for c in (gh.list_open_prs(owner, short, use_etag=False) or [])
+    ):
+        raise PermissionError(f"existing_open_pr_base_mismatch:branch={branch}:expected={base_branch}")
+    return ""
 
 
 def _preflight_pr_target(
@@ -367,7 +377,7 @@ def _preflight_pr_target(
     if reparent_onto_base and (pr_number is None or not pinned_parent):
         raise ValueError("reparent_onto_base_requires_pr_and_parent_sha")
     if pr_number is None:
-        return ""
+        return _check_open_pr_branch_conflict(gh, owner, short, branch, base_branch)
     if gh is None or not hasattr(gh, "get_pr") or (cur_pr := gh.get_pr(owner, short, pr_number)) is None:
         raise PermissionError("pr_base_verification_requires_github_client")
     if (actual := str((cur_pr.get("base") or {}).get("ref") or "")) != base_branch:

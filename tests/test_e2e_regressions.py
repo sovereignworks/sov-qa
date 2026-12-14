@@ -166,9 +166,9 @@ class TestE2ERegressions(unittest.TestCase):
             def do_GET(self):
                 if self.path.endswith("/pulls/7"):
                     mq["polls"] += 1
-                    merged = (not mq["close_unmerged"]) and (not mq["never_merge"]) and mq["polls"] >= 2
+                    merged = (not mq["close_unmerged"]) and (not mq["never_merge"]) and mq["polls"] >= 3
                     state = "closed" if (merged or mq["close_unmerged"]) else "open"
-                    cur_head = ("3" * 40) if (mq["mutate_head"] and mq["polls"] >= 2) else head_sha
+                    cur_head = ("3" * 40) if (mq["mutate_head"] and mq["polls"] >= 3) else head_sha
                     body = json.dumps({
                         "number": 7, "node_id": "PR_kwDO123", "state": state,
                         "merged": merged, "merge_commit_sha": merge_sha if merged else None,

@@ -122,6 +122,9 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                     formatted = [e if isinstance(e, dict) else {"filename": e} for e in chunk]
                     self._send(200, formatted)
                     return
+                if "/pulls?" in self.path:
+                    self._send(200, list(st["prs"].values()))
+                    return
                 if "/pulls/" in self.path:
                     num = int(self.path.split("/pulls/")[1].split("?")[0])
                     self._send(200, st["prs"][num])

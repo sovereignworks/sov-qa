@@ -206,12 +206,12 @@ def _merge_or_reconcile(
 ) -> tuple[str | None, dict | None]:
     if pr.get("merged") and pr.get("merge_commit_sha"):
         return validate_sha(str(pr["merge_commit_sha"])), None
-    if use_merge_queue:
-        return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, expected_base_branch=expected_base_branch, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
     if not _pr_matches_target(gh.get_pr(owner, short, pr_number), head_sha, expected_base_branch):
         return None, {"ok": False, "delivered": False, "reason": "pr_base_branch_mismatch", "expected_base_branch": expected_base_branch, "head_sha": head_sha}
     if merge_cmd:
         return _run_merge_cmd(merge_cmd, head_sha, full_repo, mirror_dir)
+    if use_merge_queue:
+        return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, expected_base_branch=expected_base_branch, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
     try:
         merged = gh.merge_pr(owner, short, pr_number, sha=head_sha)
     except HttpClientError as exc:
