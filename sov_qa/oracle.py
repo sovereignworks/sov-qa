@@ -325,10 +325,12 @@ def _apply_living_oracle_updates(
                 "results": http_results,
             })
         _atomic_write_json(contract_path, contract)
+        by_name = {str(c.get("name") or ""): c for c in valid_checks}
         return {
             "updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok,
             "needs_human_review": has_unreviewed, "http_checks": len(http_results),
             "eval_errors": [e for r in http_results for e in (r.get("errors") or [])][:10],
+            "failed_checks": [by_name[str(r.get("name") or "")] for r in http_results if not r.get("ok") and str(r.get("name") or "") in by_name],
             "deferred_oracles": deferred_ids,
         }
 
@@ -349,6 +351,21 @@ def _oracle_payload(
         **({"exclude_family": author_family} if author_family else {}),
         **({"story_id": str(story_id)} if story_id else {}),
     }
+
+
+def _evaluate_oracle_checks(
+    plan: dict, uat_url: str, *, plan_out: str | Path | None, uat_auth: dict[str, str] | None,
+    contract_update: dict | None,
+) -> tuple[dict | None, bool, list[dict]]:
+    checks = plan.get("checks") or []
+    freeze_res = freeze_qa_plan(plan, uat_url, Path(plan_out), uat_auth=uat_auth) if (plan_out and checks) else None
+    replay = freeze_res.get("run1") if freeze_res is not None else (replay_qa_plan(plan, uat_url, uat_auth=uat_auth) if checks else None)
+    replay_ok = bool(freeze_res["frozen"]) if (plan_out and freeze_res is not None) else (bool(replay["ok"]) if replay is not None else contract_update is not None)
+    failed = [
+        *(c for c, r in zip(checks, (replay or {}).get("results") or [], strict=False) if not r.get("ok")),
+        *((contract_update or {}).get("failed_checks") or []),
+    ]
+    return freeze_res, replay_ok, failed
 
 
 def run_oracle(
@@ -423,24 +440,14 @@ def run_oracle(
             return {"ok": False, "passed": False, "reason": "oracle_plan_leaked_uat_password"}
         if _contains_secret((parsed["summary"], parsed["defects"], parsed["oracle_amendments"]), uat_auth["password"]):
             return {"ok": False, "passed": False, "reason": "oracle_output_leaked_uat_password"}
-    freeze_res = None
-    if plan_out and parsed["qa_plan"]["checks"]:
-        freeze_res = freeze_qa_plan(parsed["qa_plan"], uat_url, Path(plan_out), uat_auth=uat_auth)
-    contract_update = None
-    if cpath is not None:
-        contract_update = _apply_living_oracle_updates(
-            cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth,
-            call_id=str(run.get("id") or ""), deferred_story_codes=deferred_story_codes,
-        )
-
-    replay_ok = (
-        bool(freeze_res and freeze_res["frozen"]) if plan_out
-        else bool(replay_qa_plan(parsed["qa_plan"], uat_url, uat_auth=uat_auth)["ok"]) if parsed["qa_plan"]["checks"]
-        else contract_update is not None
+    contract_update = _apply_living_oracle_updates(
+        cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth,
+        call_id=str(run.get("id") or ""), deferred_story_codes=deferred_story_codes,
+    ) if cpath is not None else None
+    freeze_res, replay_ok, failed_checks = _evaluate_oracle_checks(
+        parsed["qa_plan"], uat_url, plan_out=plan_out, uat_auth=uat_auth, contract_update=contract_update,
     )
-    contract_ok = (
-        bool(contract_update["eval_ok"]) and not bool(contract_update.get("needs_human_review"))
-    ) if contract_update is not None else True
+    contract_ok = (bool(contract_update["eval_ok"]) and not bool(contract_update.get("needs_human_review"))) if contract_update is not None else True
     overall_pass = parsed["passed"] and not parsed["defects"] and replay_ok and contract_ok
     filed_stories: list[str] = []
     if agile is not None and story_id:
@@ -470,8 +477,8 @@ def run_oracle(
     return {
         "ok": True, "passed": overall_pass, "call_id": run.get("id"), "family": run.get("family"),
         "summary": parsed["summary"], "freeze": freeze_res, "defects": parsed["defects"],
-        "oracle_amendments": parsed["oracle_amendments"], "contract_update": contract_update,
-        "filed_feedback_stories": filed_stories,
+        "failed_checks": failed_checks, "oracle_amendments": parsed["oracle_amendments"],
+        "contract_update": contract_update, "filed_feedback_stories": filed_stories,
     }
 
 

@@ -13,29 +13,18 @@ def _is_trivial_assert(node: ast.AST) -> bool:
     if isinstance(node, ast.Assert):
         if isinstance(node.test, ast.Constant) and bool(node.test.value):
             return True
-        if (
+        return (
             isinstance(node.test, ast.Compare)
             and len(node.test.ops) == 1
             and len(node.test.comparators) == 1
             and isinstance(node.test.ops[0], (ast.Eq, ast.Is))
-        ):
-            return ast.dump(node.test.left) == ast.dump(node.test.comparators[0])
+            and ast.dump(node.test.left) == ast.dump(node.test.comparators[0])
+        )
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        name = node.func.attr
-        if name == "assertTrue" and node.args:
-            arg = node.args[0]
-            if isinstance(arg, ast.Constant) and bool(arg.value):
-                return True
-        if name == "assertFalse" and node.args:
-            arg = node.args[0]
-            if isinstance(arg, ast.Constant) and not bool(arg.value):
-                return True
-        if (
-            name in ("assertEqual", "assertIs")
-            and len(node.args) >= 2
-            and ast.dump(node.args[0]) == ast.dump(node.args[1])
-        ):
-            return True
+        name, args = node.func.attr, node.args
+        if name in ("assertTrue", "assertFalse") and args and isinstance(args[0], ast.Constant):
+            return bool(args[0].value) if name == "assertTrue" else (not bool(args[0].value))
+        return name in ("assertEqual", "assertIs") and len(args) >= 2 and ast.dump(args[0]) == ast.dump(args[1])
     return False
 
 
@@ -82,25 +71,19 @@ def _swallows_assertion_error(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
 
 def check_test_file(path: str | Path) -> list[str]:
     p = Path(path)
-    source = p.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(p))
-    findings: list[str] = []
-
+    tree, findings = ast.parse(p.read_text(encoding="utf-8"), filename=str(p)), []
     for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if not node.name.startswith("test_"):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test_"):
             continue
         loc = f"{p}:{node.lineno}:{node.name}"
-        if _has_unjustified_skip(node):
-            findings.append(f"unjustified_skip:{loc}")
-        if not _has_real_assertion(node):
-            findings.append(f"missing_real_assertion:{loc}")
-        if _swallows_assertion_error(node):
-            findings.append(f"swallows_exception:{loc}")
-        for sub in ast.walk(node):
-            if _is_trivial_assert(sub):
-                findings.append(f"tautological_assertion:{loc}")
+        findings.extend(
+            f"{tag}:{loc}" for cond, tag in (
+                (_has_unjustified_skip(node), "unjustified_skip"),
+                (not _has_real_assertion(node), "missing_real_assertion"),
+                (_swallows_assertion_error(node), "swallows_exception"),
+            ) if cond
+        )
+        findings.extend(f"tautological_assertion:{loc}" for sub in ast.walk(node) if _is_trivial_assert(sub))
     return findings
 
 

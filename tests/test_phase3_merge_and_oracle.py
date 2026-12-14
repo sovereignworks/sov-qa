@@ -1,18 +1,24 @@
 """Phase 3 tests: stacked parent-SHA pinning, strict merge-conflict classification, clean rebase, and Oracle failure triage."""
 from __future__ import annotations
 
+import json
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from sov_qa.author import author_story
 from sov_qa.http_util import HttpClientError
+from sov_qa.oracle import run_oracle
 from sov_qa.quality_gate import classify_oracle_failure
 from sov_qa.ship import (
     GITHUB_ACTIONS_APP_ID,
     _classify_merge_http_error,
+    ship_pr,
     try_clean_rebase,
 )
 
@@ -297,6 +303,121 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
         })
         self.assertEqual((cls, eligible), ("product_defect", True))
         self.assertIn("GET /echo-headers", detail)
+
+    def test_ship_pr_reconciles_single_deploy_single_delivery_and_pauses_on_ambiguous_receipt(self) -> None:
+        head_sha = "1" * 40
+        merge_sha = "2" * 40
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ("demo",)}
+        req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {999}}
+        green_runs = [
+            {"id": 1, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"},
+            {"id": 2, "name": "sov-qa/review", "app_id": 999, "status": "completed", "conclusion": "success"},
+        ]
+
+        class _MergedGH(_FakeGH):
+            def list_pr_files(self, owner: str, short: str, num: int) -> list[str]:
+                return ["app.py"]
+
+        class _AgileRecorder:
+            def __init__(self) -> None:
+                self.deliveries: list[dict[str, Any]] = []
+                self.review_merges = 0
+
+            def rpc(self, op: str, **kw: Any) -> Any:
+                if op == "story_history":
+                    return {"deliveries": list(self.deliveries), "reviews": []}
+                if op == "record_evidence":
+                    return {"id": "ev-smoke-1"}
+                if op == "record_delivery":
+                    rec = {"id": f"del-{len(self.deliveries) + 1}", **kw}
+                    self.deliveries.append(rec)
+                    return rec
+                if op == "record_review_merge":
+                    self.review_merges += 1
+                    return {"ok": True}
+                return {"ok": True}
+
+        gh = _MergedGH(
+            pr={"head": {"sha": head_sha}, "merged": True, "merge_commit_sha": merge_sha, "body": "Sov-Story-Id: st-ship-1"},
+            check_runs=green_runs,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            count_file, live_sha_file, prov_dir = root / "deploy_count.txt", root / "live_sha.txt", root / "prov"
+            count_file.write_text("0", encoding="utf-8")
+            live_sha_file.write_text("old", encoding="utf-8")
+            deploy_script = (
+                f"from pathlib import Path; "
+                f"cf = Path({str(count_file)!r}); cf.write_text(str(int(cf.read_text()) + 1)); "
+                f"Path({str(live_sha_file)!r}).write_text({merge_sha!r})"
+            )
+            smoke_script = f"import sys; from pathlib import Path; sys.exit(0 if Path({str(live_sha_file)!r}).read_text().strip() == {merge_sha!r} else 1)"
+            cfg = {"environment": "uat", "deploy_cmd": [sys.executable, "-c", deploy_script], "smoke_cmd": [sys.executable, "-c", smoke_script], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0}
+
+            # 1) Twice with agile=None (Astra's exact repro): deploy runs ONCE, 2nd call reconciles via live smoke!
+            r1 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, deploy_config_override=cfg, provenance_dir=prov_dir)  # type: ignore[arg-type]
+            r2 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, deploy_config_override=cfg, provenance_dir=prov_dir)  # type: ignore[arg-type]
+            self.assertTrue(r1["delivered"] and r2["delivered"])
+            self.assertFalse(r1["deploy_skipped"])
+            self.assertTrue(r2["deploy_skipped"] and r2["reconciled_deploy"])
+            self.assertEqual(int(count_file.read_text()), 1)
+
+            # 2) Post-deploy crash recovery with Agile: live_sha ALREADY matches merge_sha -> records 1 delivery, 0 extra deploys; repeat call skips both!
+            agile = _AgileRecorder()
+            r3 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, agile=agile, story_id="st-ship-1", review_id="rev-1", deploy_config_override=cfg, provenance_dir=prov_dir)  # type: ignore[arg-type]
+            r4 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, agile=agile, story_id="st-ship-1", review_id="rev-1", deploy_config_override=cfg, provenance_dir=prov_dir)  # type: ignore[arg-type]
+            self.assertTrue(r3["delivered"] and r4["delivered"])
+            self.assertEqual(int(count_file.read_text()), 1)
+            self.assertEqual(len(agile.deliveries), 1)
+            self.assertEqual(r3["delivery_id"], r4["delivery_id"])
+
+            # 3) Ambiguous post-deploy state (receipt exists for merge_sha, live smoke wrong SHA) -> fail closed, 0 extra deploys!
+            live_sha_file.write_text("wrong-sha", encoding="utf-8")
+            r5 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, deploy_config_override=cfg, provenance_dir=prov_dir)  # type: ignore[arg-type]
+            self.assertFalse(r5["ok"])
+            self.assertEqual(r5["reason"], "ambiguous_deploy_state")
+            self.assertEqual(int(count_file.read_text()), 1)
+
+    def test_run_oracle_emits_pinned_failed_checks_on_live_failure(self) -> None:
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b'{"ok": false}'
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return None
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            class _OracleAgent:
+                def call_and_wait(self, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                    return {
+                        "id": "orc-1", "state": "done", "family": "anthropic",
+                        "answer": json.dumps({
+                            "passed": False, "summary": "/broken returned 500",
+                            "qa_plan": {"checks": [{"name": "broken_endpoint", "method": "GET", "path": "/broken", "expect_status": 200}]},
+                            "defects": [{"title": "500 on /broken", "repro": "GET /broken", "expected": "200", "actual": "500"}],
+                        }),
+                    }
+
+            res = run_oracle(
+                repo_slug="sovereignworks/demo", uat_url=f"http://127.0.0.1:{srv.server_port}",
+                enrolled={"owner": "sovereignworks", "external_product_repos": ("demo",)}, agent=_OracleAgent(),  # type: ignore[arg-type]
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["passed"])
+            self.assertEqual(len(res["failed_checks"]), 1)
+            self.assertEqual(res["failed_checks"][0]["path"], "/broken")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join()
 
 
 if __name__ == "__main__":

@@ -215,6 +215,80 @@ def _merge_or_reconcile(
     return (validate_sha(str(merged["sha"])), None) if merged.get("merged") else (None, {"ok": False, "reason": "github_merge_refused", "head_sha": head_sha})
 
 
+def _reconcile_existing_delivery(
+    agile: AgileClient | None, *, story_id: str | None, review_id: str | None,
+    full_repo: str, pr_number: int, head_sha: str, merge_sha: str, smoke_output: str = "",
+) -> dict | None:
+    if agile is None or not story_id:
+        return None
+    hist = agile.rpc("story_history", story_id=story_id)
+    existing = next(
+        (str(d.get("id") or "") for d in reversed((hist.get("deliveries") or []) if isinstance(hist, dict) else [])
+         if isinstance(d, dict) and d.get("status") == "verified" and d.get("repo") == full_repo and d.get("commit_sha") == merge_sha),
+        "",
+    )
+    if not existing:
+        return None
+    _reconcile_review_merge(agile, review_id, merge_sha, head_sha, reconciled_merge=True)
+    return {
+        "ok": True, "delivered": True, "reconciled_merge": True, "reconciled_deploy": True,
+        "deploy_skipped": True, "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
+        "merge_sha": merge_sha, "story_id": story_id, "delivery_id": existing,
+        **({"smoke_output": smoke_output} if smoke_output else {}),
+    }
+
+
+def _reconcile_review_merge(
+    agile: AgileClient, review_id: str | None, merge_sha: str, head_sha: str, *, reconciled_merge: bool,
+) -> None:
+    if not review_id:
+        return
+    try:
+        agile.rpc("record_review_merge", review_id=review_id, merge_sha=merge_sha, current_target_sha=head_sha)
+    except HttpClientError as exc:
+        if not (reconciled_merge and exc.status in (400, 409)):
+            raise
+
+
+def _has_deploy_receipt(provenance_dir: str | Path | None, short: str, merge_sha: str) -> bool:
+    return provenance_dir is not None and any(
+        (Path(provenance_dir) / f"{short}-{merge_sha[:12]}.{ext}").is_file() for ext in ("provenance.json", "deployed.json")
+    )
+
+
+def _write_receipt_file(provenance_dir: str | Path | None, filename: str, payload: dict) -> tuple[str | None, str | None]:
+    if provenance_dir is None:
+        return None, None
+    try:
+        p = Path(provenance_dir) / filename
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return str(p), None
+    except OSError as exc:
+        return None, str(exc)
+
+
+def _deploy_or_reconcile_live(
+    deploy_cfg: dict, *, merge_sha: str, full_repo: str, short: str, work_cwd: Path,
+    reconciled_merge: bool, provenance_dir: str | Path | None,
+) -> tuple[bool, int, str, dict | None]:
+    """Skip deploy on crash-reconciliation when receipt or SHA-verified smoke proves merge_sha is live; pause on ambiguity."""
+    if reconciled_merge:
+        has_receipt = _has_deploy_receipt(provenance_dir, short, merge_sha)
+        pre_rc, pre_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
+        sha_verified = pre_rc == 0 and (has_receipt or merge_sha[:12] in pre_out)
+        if sha_verified:
+            return True, 0, pre_out, None
+        if has_receipt:
+            return False, pre_rc, pre_out, {"ok": False, "delivered": False, "reason": "ambiguous_deploy_state", "merge_sha": merge_sha, "exit_code": pre_rc, "output": pre_out}
+    dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"])
+    if dep_rc != 0:
+        return False, dep_rc, dep_out, {"ok": False, "delivered": False, "reason": "deploy_failed", "merge_sha": merge_sha, "exit_code": dep_rc, "output": dep_out}
+    _write_receipt_file(provenance_dir, f"{short}-{merge_sha[:12]}.deployed.json", {"repo": full_repo, "merge_sha": merge_sha, "deployed_at_utc": datetime.datetime.now(datetime.UTC).isoformat()})
+    smoke_rc, smoke_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
+    return False, smoke_rc, smoke_out, None
+
+
 def ship_pr(
     *, repo_slug: str, pr_number: int, enrolled: dict, gh: GitHubClient, mirror_dir: str | Path,
     required_checks: dict[str, set[int]], agile: AgileClient | None = None, story_id: str | None = None,
@@ -224,22 +298,15 @@ def ship_pr(
 ) -> dict:
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
-    full_repo = f"{owner}/{short}"
-    pr = gh.get_pr(owner, short, pr_number)
+    full_repo, pr = f"{owner}/{short}", gh.get_pr(owner, short, pr_number)
     head_sha = validate_sha(str(pr["head"]["sha"]))
     resolved_story = story_id or extract_story_id(str(pr.get("body") or ""))
 
-    # 1. Protected-path check at ship time (single canonical list from policy.py).
-    pr_files = gh.list_pr_files(owner, short, pr_number)
-    check_changed_paths(pr_files)
-
-    # 2. App-ID-pinned check-runs (fail closed — no unpinned commit-status fallback).
-    check_runs = gh.list_check_runs(owner, short, head_sha)
-    checks_ok, bad = verify_required_checks(check_runs, required_checks=required_checks)
+    check_changed_paths(gh.list_pr_files(owner, short, pr_number))
+    checks_ok, bad = verify_required_checks(gh.list_check_runs(owner, short, head_sha), required_checks=required_checks)
     if not checks_ok:
         return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": head_sha}
 
-    # 3. Merge PR or reconcile already-merged PR after mid-ship crash.
     reconciled_merge = bool(pr.get("merged") and pr.get("merge_commit_sha"))
     merge_sha, merge_err = _merge_or_reconcile(
         gh, owner, short, pr_number, pr, head_sha, full_repo, mirror_dir,
@@ -249,7 +316,11 @@ def ship_pr(
     if merge_err is not None or merge_sha is None:
         return merge_err or {"ok": False, "reason": "merge_failed", "head_sha": head_sha}
 
-    # 4. Load .sovworks/deploy.toml at merge_sha (or explicit override).
+    if reconciled_merge and _has_deploy_receipt(provenance_dir, short, merge_sha) and (
+        rec := _reconcile_existing_delivery(agile, story_id=resolved_story, review_id=review_id, full_repo=full_repo, pr_number=pr_number, head_sha=head_sha, merge_sha=merge_sha)
+    ):
+        return rec
+
     with tempfile.TemporaryDirectory(prefix="sov-ship-") as tmp:
         checkout = Path(tmp) / short
         if deploy_config_override is not None:
@@ -260,15 +331,18 @@ def ship_pr(
         if deploy_cfg is None:
             return {"ok": False, "reason": "missing_deploy_toml", "merge_sha": merge_sha}
 
-        # 5. Deploy merged SHA.
-        dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"])
-        if dep_rc != 0:
-            return {"ok": False, "delivered": False, "reason": "deploy_failed", "merge_sha": merge_sha, "exit_code": dep_rc, "output": dep_out}
+        reconciled_deploy, smoke_rc, smoke_out, dep_err = _deploy_or_reconcile_live(
+            deploy_cfg, merge_sha=merge_sha, full_repo=full_repo, short=short, work_cwd=work_cwd,
+            reconciled_merge=reconciled_merge, provenance_dir=provenance_dir,
+        )
+        if dep_err is not None:
+            return dep_err
+        if reconciled_deploy and (
+            rec := _reconcile_existing_delivery(agile, story_id=resolved_story, review_id=review_id, full_repo=full_repo, pr_number=pr_number, head_sha=head_sha, merge_sha=merge_sha, smoke_output=smoke_out)
+        ):
+            return rec
 
-        # 6. Run live SHA + E2E smoke check. Broken smoke NEVER marks delivered!
-        smoke_rc, smoke_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
-        smoke_hash = hashlib.sha256(f"{merge_sha}:{smoke_out}".encode()).hexdigest()
-        ev_id = None
+        smoke_hash, ev_id = hashlib.sha256(f"{merge_sha}:{smoke_out}".encode()).hexdigest(), None
         if agile is not None and resolved_story:
             ev = agile.rpc(
                 "record_evidence", story_id=resolved_story, kind="smoke", environment=deploy_cfg["environment"],
@@ -276,11 +350,9 @@ def ship_pr(
                 exit_code=smoke_rc, artifact_sha256=smoke_hash,
             )
             ev_id = ev["id"]
-
         if smoke_rc != 0:
             return {"ok": False, "delivered": False, "reason": "smoke_failed", "merge_sha": merge_sha, "exit_code": smoke_rc, "output": smoke_out}
 
-        # 7. Smoke passed -> record delivery in sov-agile FIRST, then write best-effort provenance receipt!
         provenance = {
             "schema_version": 1, "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
             "merge_sha": merge_sha, "story_id": resolved_story, "review_id": review_id,
@@ -289,35 +361,22 @@ def ship_pr(
         }
         delivery_id = None
         if agile is not None and resolved_story and ev_id:
-            delivery = agile.rpc(
+            delivery_id = agile.rpc(
                 "record_delivery", story_id=resolved_story, repo=full_repo, commit_sha=merge_sha,
                 environment=deploy_cfg["environment"], status="verified", evidence_ids=[ev_id],
-            )
-            delivery_id = delivery["id"]
-            if review_id:
-                try:
-                    agile.rpc("record_review_merge", review_id=review_id, merge_sha=merge_sha, current_target_sha=head_sha)
-                except HttpClientError as exc:
-                    if not (reconciled_merge and exc.status in (400, 409)):
-                        raise
+            )["id"]
+            _reconcile_review_merge(agile, review_id, merge_sha, head_sha, reconciled_merge=reconciled_merge)
             agile.rpc(
                 "record_observation", delivery_id=delivery_id, kind="observation", severity="info",
                 summary=f"Verified live smoke for {full_repo}@{merge_sha[:12]} smoke={smoke_hash[:12]}",
             )
 
-        provenance_path, provenance_error = None, None
-        if provenance_dir is not None:
-            try:
-                pfile = Path(provenance_dir) / f"{short}-{merge_sha[:12]}.provenance.json"
-                pfile.parent.mkdir(parents=True, exist_ok=True)
-                pfile.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
-                provenance_path = str(pfile)
-            except OSError as exc:
-                provenance_error = str(exc)
+        provenance_path, provenance_error = _write_receipt_file(provenance_dir, f"{short}-{merge_sha[:12]}.provenance.json", provenance)
 
     return {
-        "ok": True, "delivered": True, "reconciled_merge": reconciled_merge, "repo": full_repo, "pr_number": pr_number,
-        "head_sha": head_sha, "merge_sha": merge_sha, "story_id": resolved_story, "delivery_id": delivery_id,
+        "ok": True, "delivered": True, "reconciled_merge": reconciled_merge, "reconciled_deploy": reconciled_deploy,
+        "deploy_skipped": reconciled_deploy, "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
+        "merge_sha": merge_sha, "story_id": resolved_story, "delivery_id": delivery_id,
         "smoke_output": smoke_out, "provenance": provenance, "provenance_path": provenance_path, "provenance_error": provenance_error,
     }
 
