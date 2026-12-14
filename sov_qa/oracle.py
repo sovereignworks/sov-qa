@@ -501,20 +501,15 @@ def main(argv: list[str] | None = None) -> int:
         rep.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     uat_auth = load_uat_auth(args.uat_auth_file) if args.uat_auth_file else None
-    if args.cmd == "replay":
-        res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url, uat_auth=uat_auth)
-        ok_flag = bool(res["ok"])
-    else:
-        res = run_oracle(
-            repo_slug=args.repo, uat_url=args.uat_url, enrolled=load_enrolled_repos(args.enrolled_repos),
-            agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
-            agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
-            story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
-            plan_out=args.plan_out, uat_auth=uat_auth, oracle_contract_path=args.oracle_contract,
-        )
-        ok_flag = bool(res.get("passed"))
+    res = replay_qa_plan(json.loads(Path(args.plan).read_text(encoding="utf-8")), args.uat_url, uat_auth=uat_auth) if args.cmd == "replay" else run_oracle(
+        repo_slug=args.repo, uat_url=args.uat_url, enrolled=load_enrolled_repos(args.enrolled_repos),
+        agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
+        story_id=args.story_id, delivery_id=args.delivery_id, author_family=args.author_family,
+        plan_out=args.plan_out, uat_auth=uat_auth, oracle_contract_path=args.oracle_contract,
+    )
     print(json.dumps(res, indent=2))
-    return 0 if ok_flag else 1
+    return 0 if bool(res["ok"] if args.cmd == "replay" else res.get("passed")) else 1
 
 
 if __name__ == "__main__":

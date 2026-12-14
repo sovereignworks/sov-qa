@@ -42,21 +42,11 @@ def _wait_for_ci(
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         runs = gh.list_check_runs(owner, short, sha)
-        ok, _ = verify_required_checks(runs, required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}})
-        if ok:
+        if verify_required_checks(runs, required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}})[0]:
             return True, "ci_passed"
-        failed = [
-            c for c in runs
-            if c.get("name") == ci_check
-            and c.get("app_id") == GITHUB_ACTIONS_APP_ID
-            and c.get("status") == "completed"
-            and c.get("conclusion") != "success"
-        ]
-        if failed:
+        if failed := [c for c in runs if c.get("name") == ci_check and c.get("app_id") == GITHUB_ACTIONS_APP_ID and c.get("status") == "completed" and c.get("conclusion") != "success"]:
             job_id = int(failed[-1].get("id") or 0)
-            log_tail = gh.get_job_logs(owner, short, job_id) if job_id and hasattr(gh, "get_job_logs") else ""
-            summary = str(failed[-1].get("output_summary") or (failed[-1].get("output") or {}).get("summary") or failed[-1].get("conclusion") or "failed")
-            detail = log_tail or summary
+            detail = (gh.get_job_logs(owner, short, job_id) if job_id and hasattr(gh, "get_job_logs") else "") or str(failed[-1].get("output_summary") or (failed[-1].get("output") or {}).get("summary") or failed[-1].get("conclusion") or "failed")
             return False, f"CI check '{ci_check}' failed:\n{detail[-2000:]}"
         time.sleep(poll_s)
     return False, f"ci_timeout: CI check '{ci_check}' timed out"
@@ -158,18 +148,15 @@ def _matching_review(agile: AgileClient, story_id: str, head_sha: str, statuses:
 def _match_story_pr(
     cand: dict, branch_ref: str, full_repo: str, *, expected_base_branch: str = "main",
 ) -> tuple[str, bool, str] | None:
-    head = cand.get("head") or {}
-    head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
-    head_sha = str(head.get("sha") or "")
-    if str(head.get("ref") or "") != branch_ref or head_repo != full_repo or not head_sha:
+    head, base = cand.get("head") or {}, cand.get("base") or {}
+    head_sha, actual_base = str(head.get("sha") or ""), str(base.get("ref") or "")
+    head_repo = str((head.get("repo") or {}).get("full_name") or "").lower()
+    if (head.get("ref"), head_repo, bool(head_sha)) != (branch_ref, full_repo, True):
         return None
-    actual_base = str((cand.get("base") or {}).get("ref") or "")
-    if (expected_base_branch != "main" or "base" in cand) and actual_base != expected_base_branch:
+    if actual_base != expected_base_branch and not (expected_base_branch == "main" and "base" not in cand):
         return None
-    is_merged = bool(cand.get("merged_at") or cand.get("merged")) and bool(cand.get("merge_commit_sha"))
-    if cand.get("state") == "closed" and not is_merged:
-        return None
-    return head_sha, is_merged, (actual_base or expected_base_branch)
+    is_merged = bool((cand.get("merged_at") or cand.get("merged")) and cand.get("merge_commit_sha"))
+    return None if cand.get("state") == "closed" and not is_merged else (head_sha, is_merged, actual_base or expected_base_branch)
 
 
 def recover_story_pr(
@@ -178,16 +165,15 @@ def recover_story_pr(
 ) -> dict | None:
     """Single canonical PR + review recovery (handles both open PRs and post-merge mid-ship crashes)."""
     branch_ref, full_repo = (branch_name or f"story/{story_id[:12]}"), f"{owner}/{short}".lower()
-    cands = list(gh.list_open_prs(owner, short, use_etag=False) or []) if hasattr(gh, "list_open_prs") else []
-    if hasattr(gh, "list_prs_for_head"):
-        cands.extend(gh.list_prs_for_head(owner, short, branch_ref, state="closed") or [])
+    cands = [
+        *(gh.list_open_prs(owner, short, use_etag=False) or [] if hasattr(gh, "list_open_prs") else []),
+        *(gh.list_prs_for_head(owner, short, branch_ref, state="closed") or [] if hasattr(gh, "list_prs_for_head") else []),
+    ]
     for cand in cands:
-        matched = _match_story_pr(cand, branch_ref, full_repo, expected_base_branch=base_branch)
-        if matched is None:
+        if (matched := _match_story_pr(cand, branch_ref, full_repo, expected_base_branch=base_branch)) is None:
             continue
         head_sha, is_merged, matched_base = matched
-        statuses = ("approved", "open", "claimed") if is_merged else ("open", "claimed")
-        rev_id, author_family = _matching_review(agile, story_id, head_sha, statuses)
+        rev_id, author_family = _matching_review(agile, story_id, head_sha, ("approved", "open", "claimed") if is_merged else ("open", "claimed"))
         return {
             "ok": True, "pr_number": int(cand["number"]), "commit_sha": head_sha,
             "review_id": rev_id, "merged": is_merged, "author_family": author_family, "base_branch": matched_base,
@@ -373,11 +359,9 @@ def run_active_sprint(
                 return _pause(agile, sprint_id, sid, "oracle_failed", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
             agile.rpc("transition_story", story_id=sid, new_status="verified")
-            if cur_code:
-                verified_codes.add(cur_code)
+            verified_codes.update({cur_code} if cur_code else ())
             tel["autonomous_completions"] += 1
-            if recovered_in_story:
-                tel["auto_recovered_failures"] += 1
+            tel["auto_recovered_failures"] += int(recovered_in_story)
             processed.append({"story_id": sid, "pr_number": pr_number, "merge_sha": merge_sha, "delivery_id": delivery_id, "oracle": oracle_res})
         except Exception as exc:  # noqa: BLE001
             return _pause(agile, sprint_id, sid, f"exception:{type(exc).__name__}", processed, telemetry=tel, detail=str(exc))
@@ -390,7 +374,7 @@ def run_active_sprint(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-loop")
-    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+    for flag, kw in (
         ("--program", {"required": True}), ("--repo", {"required": True}),
         ("--mirror-dir", {"required": True}), ("--push-url", {"required": True}),
         ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
@@ -403,8 +387,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--ledger-file", {"default": "/var/lib/sovworks/qa/review_ledger.json"}),
         ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
         ("--max-story-attempts", {"type": int, "default": 2}), ("--select-model", {}), ("--ci-check", {"default": "test"}),
-    )
-    for flag, kw in arg_specs:
+    ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     res = run_active_sprint(

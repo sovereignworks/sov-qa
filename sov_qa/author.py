@@ -343,18 +343,19 @@ def _checkout_author_worktree(
 ) -> tuple[Path, str, str, str, str]:
     work = Path(tmp) / short
     _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-    fetch_specs = [
-        *([] if pr_number is None else [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]),
-        *([] if (not pinned_parent and base_branch == "main") else [f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"]),
-    ]
+    fetch_specs = [s for s in (
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}" if pr_number is not None else "",
+        f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if (pinned_parent or base_branch != "main") else "",
+    ) if s]
     if fetch_specs:
         _run_git(work, ["fetch", push_url, *fetch_specs], git_token=git_token)
     reparent = bool(reparent_onto_base and pr_number is not None and pinned_parent)
     old_branch_sha = validate_sha(_run_git(work, ["rev-parse", f"origin/{branch}"]).strip()) if reparent else ""
-    default_ref = (pinned_parent if reparent else f"origin/{branch}") if pr_number is not None else (pinned_parent or f"origin/{base_branch}")
     run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
-    target_ref = prior_base_sha or (pinned_parent if reparent else (run_base_sha or default_ref if pr_number is not None else (pinned_parent or run_base_sha or default_ref)))
-    _run_git(work, ["checkout", "-B", branch, target_ref])
+    candidates = (prior_base_sha, pinned_parent) if reparent else (
+        (prior_base_sha, run_base_sha, f"origin/{branch}") if pr_number is not None else (prior_base_sha, pinned_parent, run_base_sha, f"origin/{base_branch}")
+    )
+    _run_git(work, ["checkout", "-B", branch, next(ref for ref in candidates if ref)])
     base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
     main_base_sha = pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
     return work, base_sha, main_base_sha, run_base_sha, (old_branch_sha or base_sha)
@@ -392,11 +393,8 @@ def author_story(
     validate_branch(base_branch)
     pinned_parent = validate_sha(parent_commit_sha) if parent_commit_sha else ""
     branch = validate_branch(branch_name or f"story/{story_id[:12]}")
-    if gh is not None and pr_number is not None and hasattr(gh, "get_pr"):
-        cur_pr = gh.get_pr(owner, short, pr_number)
-        actual_base = str((cur_pr.get("base") or {}).get("ref") or "")
-        if (base_branch != "main" or "base" in cur_pr) and actual_base != base_branch:
-            raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual_base or '<missing>'}")
+    if gh is not None and pr_number is not None and hasattr(gh, "get_pr") and (cur_pr := gh.get_pr(owner, short, pr_number)) is not None and (base_branch != "main" or "base" in cur_pr) and (actual_base := str((cur_pr.get("base") or {}).get("ref") or "")) != base_branch:
+        raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual_base or '<missing>'}")
     skill_text = load_required_skill(SKILLS_DIR / "author.md")
     feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
     usage_calls: list[dict] = []
@@ -477,17 +475,16 @@ def author_story(
                 last_error, feedback, prior_patch, prior_base_sha = cov_err, cov_fb, combined_patch, base_sha
                 continue
 
-            lease = f"--force-with-lease=refs/heads/{branch}:{lease_sha}" if pr_number is not None else "--force-with-lease"
-            _run_git(work, ["push", lease, push_url, f"HEAD:refs/heads/{branch}"], git_token=gh.token if gh is not None else None)
+            _run_git(work, ["push", f"--force-with-lease=refs/heads/{branch}:{lease_sha}" if pr_number is not None else "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"], git_token=gh.token if gh is not None else None)
 
         pr_url = ""
         if gh is not None and pr_number is None:
-            brief_sec = f"\n### Decision Brief\n{brief_out[:1200]}\n" if brief_out else ""
             pr_body = (
                 f"Automated external-product change for story `{story_id}`.\n\n"
                 f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\nSov-Execution-Mode: {execution_mode}\n"
                 f"{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
-                f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n{brief_sec}"
+                f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
+                f"{(f'\n### Decision Brief\n{brief_out[:1200]}\n' if brief_out else '')}"
             )
             pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
             pr_number, pr_url = int(pr["number"]), str(pr.get("html_url") or "")
@@ -519,7 +516,7 @@ def author_story(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-author")
-    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+    for flag, kw in (
         ("--repo", {"required": True}), ("--story-id", {"required": True}), ("--story-title", {"required": True}),
         ("--story-body", {"default": ""}), ("--mirror-dir", {"required": True}), ("--push-url", {"required": True}),
         ("--base-branch", {"default": "main"}), ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
@@ -529,11 +526,9 @@ def main(argv: list[str] | None = None) -> int:
         ("--max-rounds", {"type": int, "default": 2}), ("--select-model", {}), ("--select-family", {}),
         ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
         ("--decision-brief", {"default": ""}),
-    )
-    for flag, kw in arg_specs:
+    ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
-    select = {k: v for k, v in (("model", args.select_model), ("family", args.select_family)) if v}
     result = author_story(
         {"id": args.story_id, "title": args.story_title, "body": args.story_body, "status": "ready"},
         repo_slug=args.repo, mirror_dir=args.mirror_dir, push_url=args.push_url,
@@ -541,7 +536,8 @@ def main(argv: list[str] | None = None) -> int:
         agent=AgentClient(load_token_file(args.agent_token_file), base_url=args.agent_url),
         agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
         gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None,
-        base_branch=args.base_branch, max_rounds=args.max_rounds, select=select or None,
+        base_branch=args.base_branch, max_rounds=args.max_rounds,
+        select={k: v for k, v in (("model", args.select_model), ("family", args.select_family)) if v} or None,
         execution_mode=args.execution_mode, decision_brief=args.decision_brief,
     )
     print(json.dumps(result, indent=2))

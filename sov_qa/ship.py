@@ -135,8 +135,7 @@ def _merge_via_queue(
     gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str,
     *, timeout_s: float, poll_s: float,
 ) -> tuple[str | None, dict | None]:
-    mq_sha = _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, timeout_s=timeout_s, poll_s=poll_s)
-    return (mq_sha, None) if mq_sha else (None, {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha})
+    return (mq_sha, None) if (mq_sha := _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, timeout_s=timeout_s, poll_s=poll_s)) else (None, {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha})
 
 
 def _classify_merge_http_error(
@@ -182,11 +181,17 @@ def try_clean_rebase(
             cfiles = [f for f in _g(["diff", "--name-only", "--diff-filter=U"], check=False).stdout.splitlines() if f]
             _g(["rebase", "--abort"], check=False)
             return {"ok": False, "reason": "text_conflict", "base_sha": base_sha, "old_sha": old_sha, "conflict_files": cfiles}
-        new_sha = validate_sha(_g(["rev-parse", "HEAD"]).stdout.strip())
-        push = _g(["push", f"--force-with-lease=refs/heads/{branch}:{old_sha}", push_url, f"HEAD:refs/heads/{branch}"], check=False)
+        new_sha, push = validate_sha(_g(["rev-parse", "HEAD"]).stdout.strip()), _g(["push", f"--force-with-lease=refs/heads/{branch}:{old_sha}", push_url, f"HEAD:refs/heads/{branch}"], check=False)
         return {"ok": True, "rebased_sha": new_sha, "base_sha": base_sha, "old_sha": old_sha} if push.returncode == 0 else {
             "ok": False, "reason": "rebase_push_failed", "base_sha": base_sha, "detail": (push.stderr or push.stdout).strip()[:300],
         }
+
+
+def _run_merge_cmd(merge_cmd: list[str], head_sha: str, full_repo: str, mirror_dir: str | Path) -> tuple[str | None, dict | None]:
+    rc, out = _run_hook(merge_cmd, sha=head_sha, repo=full_repo, cwd=Path(mirror_dir), timeout_s=60.0)
+    if rc != 0:
+        return None, {"ok": False, "reason": "merge_revoked" if rc == MERGE_REVOKED_EXIT_CODE else f"merge_cmd_failed_rc_{rc}", "head_sha": head_sha, "detail": out}
+    return validate_sha(out.splitlines()[-1].strip()), None
 
 
 def _merge_or_reconcile(
@@ -197,12 +202,7 @@ def _merge_or_reconcile(
     if pr.get("merged") and pr.get("merge_commit_sha"):
         return validate_sha(str(pr["merge_commit_sha"])), None
     if merge_cmd:
-        rc, out = _run_hook(merge_cmd, sha=head_sha, repo=full_repo, cwd=Path(mirror_dir), timeout_s=60.0)
-        if rc == MERGE_REVOKED_EXIT_CODE:
-            return None, {"ok": False, "reason": "merge_revoked", "head_sha": head_sha, "detail": out}
-        if rc != 0:
-            return None, {"ok": False, "reason": f"merge_cmd_failed_rc_{rc}", "head_sha": head_sha, "detail": out}
-        return validate_sha(out.splitlines()[-1].strip()), None
+        return _run_merge_cmd(merge_cmd, head_sha, full_repo, mirror_dir)
     if use_merge_queue:
         return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
     try:
@@ -210,8 +210,7 @@ def _merge_or_reconcile(
     except HttpClientError as exc:
         if exc.status in (405, 422) and "merge queue" in str(exc).lower():
             return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
-        classified = _classify_merge_http_error(gh, owner, short, pr_number, head_sha, required_checks, exc)
-        if classified is not None:
+        if (classified := _classify_merge_http_error(gh, owner, short, pr_number, head_sha, required_checks, exc)) is not None:
             return None, classified
         raise
     return (validate_sha(str(merged["sha"])), None) if merged.get("merged") else (None, {"ok": False, "reason": "github_merge_refused", "head_sha": head_sha})
@@ -224,12 +223,11 @@ def _reconcile_existing_delivery(
     if agile is None or not story_id:
         return None
     hist = agile.rpc("story_history", story_id=story_id)
-    existing = next(
+    if not (existing := next(
         (str(d.get("id") or "") for d in reversed((hist.get("deliveries") or []) if isinstance(hist, dict) else [])
          if isinstance(d, dict) and d.get("status") == "verified" and d.get("repo") == full_repo and d.get("commit_sha") == merge_sha),
         "",
-    )
-    if not existing:
+    )):
         return None
     _reconcile_review_merge(agile, review_id, merge_sha, head_sha, reconciled_merge=True)
     return {
@@ -295,14 +293,13 @@ def _validate_ship_target(pr: dict, *, expected_base_branch: str, deploy_config_
     actual_base = str((pr.get("base") or {}).get("ref") or "")
     if (expected_base_branch != "main" or "base" in pr) and actual_base != expected_base_branch:
         return {"ok": False, "delivered": False, "reason": "pr_base_branch_mismatch", "expected_base_branch": expected_base_branch, "actual_base_branch": actual_base, "head_sha": head_sha}
-    if expected_base_branch == "main":
-        return None
-    if deploy_config_override is None:
-        return {"ok": False, "delivered": False, "reason": "isolated_mode_requires_trusted_deploy_override", "expected_base_branch": expected_base_branch, "head_sha": head_sha}
-    try:
-        assert_isolated_deploy_config(deploy_config_override)
-    except PermissionError as exc:
-        return {"ok": False, "delivered": False, "reason": str(exc), "expected_base_branch": expected_base_branch, "head_sha": head_sha}
+    if expected_base_branch != "main":
+        if deploy_config_override is None:
+            return {"ok": False, "delivered": False, "reason": "isolated_mode_requires_trusted_deploy_override", "expected_base_branch": expected_base_branch, "head_sha": head_sha}
+        try:
+            assert_isolated_deploy_config(deploy_config_override)
+        except PermissionError as exc:
+            return {"ok": False, "delivered": False, "reason": str(exc), "expected_base_branch": expected_base_branch, "head_sha": head_sha}
     return None
 
 
@@ -317,8 +314,7 @@ def ship_pr(
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo, pr = f"{owner}/{short}", gh.get_pr(owner, short, pr_number)
-    head_sha = validate_sha(str(pr["head"]["sha"]))
-    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=head_sha):
+    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=(head_sha := validate_sha(str(pr["head"]["sha"])))):
         return target_err
     resolved_story = story_id or extract_story_id(str(pr.get("body") or ""))
 
@@ -359,12 +355,11 @@ def ship_pr(
 
         smoke_hash, ev_id = hashlib.sha256(f"{merge_sha}:{smoke_out}".encode()).hexdigest(), None
         if agile is not None and resolved_story:
-            ev = agile.rpc(
+            ev_id = agile.rpc(
                 "record_evidence", story_id=resolved_story, kind="smoke", environment=deploy_cfg["environment"],
                 passed=(smoke_rc == 0), summary=f"live smoke sha={merge_sha[:12]} rc={smoke_rc}",
                 exit_code=smoke_rc, artifact_sha256=smoke_hash,
-            )
-            ev_id = ev["id"]
+            )["id"]
         if smoke_rc != 0:
             return {"ok": False, "delivered": False, "reason": "smoke_failed", "merge_sha": merge_sha, "exit_code": smoke_rc, "output": smoke_out}
 
@@ -398,7 +393,7 @@ def ship_pr(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-ship")
-    arg_specs: tuple[tuple[str, dict[str, object]], ...] = (
+    for flag, kw in (
         ("--repo", {"required": True}), ("--pr", {"type": int, "required": True}),
         ("--mirror-dir", {"required": True}), ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
         ("--github-api", {"default": "https://api.github.com"}), ("--github-token-file", {"required": True}),
@@ -408,15 +403,13 @@ def main(argv: list[str] | None = None) -> int:
         ("--review-app-id", {"type": int, "required": True}),
         ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
         ("--merge-cmd", {"nargs": "+"}), ("--merge-queue", {"action": "store_true"}),
-    )
-    for flag, kw in arg_specs:
+    ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
 
     if args.ci_app_id <= 0 or args.review_app_id <= 0:
         raise ValueError("positive_app_id_required")
-    req_checks: dict[str, set[int]] = {name: {args.ci_app_id} for name in (args.ci_check or ["test"])}
-    req_checks[REVIEW_CHECK_NAME] = {args.review_app_id}
+    req_checks: dict[str, set[int]] = {**{name: {args.ci_app_id} for name in (args.ci_check or ["test"])}, REVIEW_CHECK_NAME: {args.review_app_id}}
     result = ship_pr(
         repo_slug=args.repo, pr_number=args.pr, enrolled=load_enrolled_repos(args.enrolled_repos),
         gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),

@@ -1,9 +1,12 @@
 """Offline tests proving isolated base_branch enforcement, trusted deploy override, and real-Git conflict reparenting."""
 from __future__ import annotations
 
+import http.server
 import subprocess
 import tempfile
+import threading
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -47,6 +50,9 @@ class _FakeGH:
     def merge_pr(self, owner: str, short: str, pr_number: int, sha: str) -> dict:
         self.merge_calls += 1
         return {"merged": True, "sha": sha}
+
+    def add_labels(self, owner: str, short: str, pr_number: int, labels: list[str]) -> None:
+        return None
 
 
 class _FakeAgile:
@@ -188,7 +194,40 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             self.assertEqual(reb["conflict_files"], ["app.py"])
             self.assertEqual(reb["base_sha"], t1_sha)
 
-            # 2. Conflict repair author_story with parent_commit_sha=t1_sha re-parents onto t1_sha retaining BOTH changes!
+            # 1b. Demonstrate failure BEFORE fix (reparent_onto_base=False):
+            # Updating the conflicting branch without reparenting succeeds in pushing a commit on top of s1_sha,
+            # yet t1_sha is STILL NOT an ancestor and try_clean_rebase STILL fails with text_conflict!
+            _git(work, "checkout", "-B", "tmp-old", s1_sha)
+            (work / "app.py").write_text("def greet():\n    return 'story-feature-v2'\n", encoding="utf-8")
+            (work / "tests" / "test_app.py").write_text(
+                'import unittest\nfrom app import greet\n\n\nclass T(unittest.TestCase):\n'
+                '    def test_g(self):\n        self.assertIn("story-feature-v2", greet())\n',
+                encoding="utf-8",
+            )
+            non_reparent_patch = _git(work, "diff") + "\n"
+            _git(work, "checkout", "--", ".")
+
+            class _PreFixAgent:
+                def call_and_wait(self, payload: dict) -> dict:
+                    return {"id": "call-old-1", "state": "done", "workspace_base_sha": s1_sha, "workspace_patch": non_reparent_patch, "changed_files": ["app.py", "tests/test_app.py"]}
+
+            gh_old = _FakeGH({"number": 42, "head": {"sha": s1_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            old_res = author_story(
+                {"id": "st-conflict", "title": "TRIAL-A Resolve conflict", "body": "Combine both changes"},
+                repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),
+                enrolled=enrolled, agent=_PreFixAgent(), gh=gh_old,  # type: ignore[arg-type]
+                base_branch="trial/recovery-20261214", pr_number=42, branch_name="story/st-conflict",
+                max_rounds=1, require_bwrap=False, reparent_onto_base=False,
+            )
+            self.assertTrue(old_res["ok"], old_res)
+            # Pre-fix failure proven: t1_sha is NOT an ancestor of pushed commit and conflict persists!
+            anc = subprocess.run(["git", "merge-base", "--is-ancestor", t1_sha, old_res["commit_sha"]], cwd=str(remote), check=False)
+            self.assertNotEqual(anc.returncode, 0)
+            still_conf = try_clean_rebase(remote, push_url=str(remote), branch="story/st-conflict", base_branch="trial/recovery-20261214")
+            self.assertFalse(still_conf["ok"])
+            self.assertEqual(still_conf["reason"], "text_conflict")
+
+            # 2. Conflict repair author_story with parent_commit_sha=t1_sha & reparent_onto_base=True re-parents onto t1_sha retaining BOTH changes!
             _git(work, "checkout", "-B", "tmp-diff", t1_sha)
             (work / "app.py").write_text("def greet():\n    return 'trial-base+story-feature'\n", encoding="utf-8")
             (work / "tests" / "test_app.py").write_text(
@@ -216,10 +255,83 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(seen_payload["workspace_ref"], t1_sha)
             new_sha = res["commit_sha"]
-            # Verify parent IS t1_sha (clean fast-forward mergeable onto trial/recovery-20261214!) and main untouched!
+            # Verify parent IS t1_sha (clean fast-forward mergeable onto trial/recovery-20261214!), BOTH edits retained, and main untouched!
             self.assertEqual(_git(remote, "rev-parse", f"{new_sha}^"), t1_sha)
+            merged_app = _git(remote, "show", f"{new_sha}:app.py")
+            self.assertIn("trial-base", merged_app)
+            self.assertIn("story-feature", merged_app)
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/main"), main_sha)
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), new_sha)
+
+    def test_failed_disposable_deployment_rolls_back_and_blocks_verified_delivery(self) -> None:
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+        req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
+        prev_sha, bad_sha = "1" * 40, "2" * 40
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            live_file = td / "live_sha.txt"
+            live_file.write_text(prev_sha, encoding="utf-8")
+
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:
+                    cur = live_file.read_text(encoding="utf-8").strip()
+                    code = 500 if cur == bad_sha else 200
+                    self.send_response(code)
+                    self.end_headers()
+                    self.wfile.write(f"live_sha={cur}\n".encode())
+
+                def log_message(self, *_args: object) -> None:
+                    return None
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                deploy_script = td / "deploy_with_rollback.py"
+                deploy_script.write_text(
+                    "import pathlib, sys, urllib.request\n"
+                    "lf, sha, url = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+                    "prev = lf.read_text().strip()\n"
+                    "lf.write_text(sha)\n"
+                    "try:\n"
+                    "    urllib.request.urlopen(url, timeout=3).read()\n"
+                    "except Exception:\n"
+                    "    lf.write_text(prev)\n"
+                    "    print(f'rolled_back_to={prev}')\n"
+                    "    sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                calls: list[tuple[str, dict]] = []
+
+                class _RecAgile:
+                    def rpc(self, method: str, **kw: object) -> dict:
+                        calls.append((method, dict(kw)))
+                        return {"id": f"{method}-1", "ok": True}
+
+                gh = _FakeGH({"number": 8, "head": {"sha": bad_sha}, "base": {"ref": "trial/recovery-20261214"}, "body": "Sov-Story-Id: st-rb"})
+                trusted = {
+                    "environment": "disposable-uat",
+                    "deploy_cmd": ["python3", str(deploy_script), str(live_file), "{sha}", f"http://127.0.0.1:{port}/version"],
+                    "smoke_cmd": ["python3", "-c", f"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:{port}/version').read().decode())"],
+                    "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0,
+                }
+                res = ship_pr(
+                    repo_slug="sovereignworks/sov-canary", pr_number=8, enrolled=enrolled, gh=gh, mirror_dir=td,  # type: ignore[arg-type]
+                    required_checks=req, agile=_RecAgile(), story_id="st-rb",  # type: ignore[arg-type]
+                    expected_base_branch="trial/recovery-20261214", deploy_config_override=trusted,
+                )
+                self.assertFalse(res["ok"])
+                self.assertFalse(res["delivered"])
+                self.assertEqual(res["reason"], "deploy_failed")
+                self.assertIn(f"rolled_back_to={prev_sha}", res["output"])
+                # Verify live localhost disposable UAT rolled back cleanly to prev_sha and ZERO verified deliveries recorded!
+                live_body = urllib.request.urlopen(f"http://127.0.0.1:{port}/version", timeout=3).read().decode()
+                self.assertIn(f"live_sha={prev_sha}", live_body)
+                self.assertFalse(any(m == "record_delivery" for m, _ in calls))
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
     def test_oracle_threads_base_branch_to_workspace_ref(self) -> None:
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}

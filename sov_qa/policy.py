@@ -229,28 +229,22 @@ _LIVE_DEPLOY_MARKERS = ("sov-deploy-app", "sov-deploy", "sov-apps")
 def assert_isolated_deploy_config(cfg: dict) -> dict:
     """Reject live deployment targets when executing against an isolated/disposable base branch."""
     for label in ("deploy_cmd", "smoke_cmd"):
-        for part in cfg.get(label) or ():
-            low = str(part).lower()
-            if any(marker in low for marker in _LIVE_DEPLOY_MARKERS):
-                raise PermissionError(f"live_deploy_forbidden_in_isolated_mode:{label}:{part}")
+        if bad := next((p for p in (cfg.get(label) or ()) if any(m in str(p).lower() for m in _LIVE_DEPLOY_MARKERS)), None):
+            raise PermissionError(f"live_deploy_forbidden_in_isolated_mode:{label}:{bad}")
     return cfg
 
 
 def load_deploy_config_file(path: str | Path, *, disallow_live_deploy: bool = False) -> dict:
     """Load and validate an explicit deploy TOML file (trusted host-side override or repo file)."""
-    p = Path(path)
-    if not p.is_file():
+    if not (p := Path(path)).is_file():
         raise FileNotFoundError(f"deploy_config_missing:{p}")
     data = tomllib.loads(p.read_text(encoding="utf-8"))
     for label in ("deploy_cmd", "smoke_cmd"):
         if not isinstance(cmd := data.get(label), list) or not cmd or not all(isinstance(x, str) for x in cmd):
             raise ValueError(f"invalid_{label}")
     cfg = {
-        "environment": str(data.get("environment") or "uat"),
-        "deploy_cmd": data["deploy_cmd"],
-        "smoke_cmd": data["smoke_cmd"],
-        "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)),
-        "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
+        "environment": str(data.get("environment") or "uat"), "deploy_cmd": data["deploy_cmd"], "smoke_cmd": data["smoke_cmd"],
+        "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)), "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
         "idempotent_deploy": data.get("idempotent_deploy") is True,
     }
     return assert_isolated_deploy_config(cfg) if disallow_live_deploy else cfg
@@ -258,9 +252,7 @@ def load_deploy_config_file(path: str | Path, *, disallow_live_deploy: bool = Fa
 
 def load_deploy_config(repo_dir: str | Path) -> dict | None:
     """Load .sovworks/deploy.toml if present."""
-    if not (path := Path(repo_dir) / ".sovworks" / "deploy.toml").is_file():
-        return None
-    return load_deploy_config_file(path)
+    return load_deploy_config_file(p) if (p := Path(repo_dir) / ".sovworks" / "deploy.toml").is_file() else None
 
 
 def smoke_live_sha_state(output: str, merge_sha: str) -> str:
