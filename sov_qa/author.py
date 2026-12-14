@@ -171,30 +171,40 @@ def _run_local_tests(
         return rc, out
 
 
-def _check_static_product_gates(
-    work: Path, safe_files: list[str], *, execution_mode: str = "autonomous_sprint",
-) -> tuple[bool, str, list[str]]:
-    """Run deterministic quality/size gate and AST test_gate on product changes before committing."""
-    if (work / "sov_budget.toml").is_file() or execution_mode == "architect_direct":
-        size_rep = check_quality_gate(
-            work,
-            run_complexipy=True,
-            run_format_check=(execution_mode == "architect_direct"),
-            changed_files=safe_files,
-            max_complexity_cap=15 if execution_mode == "architect_direct" else None,
-        )
-    else:
-        size_rep = check_size_gate(work)
-    blocking, advisory = split_gate_violations(list(size_rep["violations"]), execution_mode=execution_mode)
-    if blocking:
-        return False, "size_gate_failed: " + "; ".join(blocking), advisory
+def _collect_test_gate_findings(work: Path, safe_files: list[str]) -> list[str]:
     findings: list[str] = []
     for rel in safe_files:
         if rel.endswith(".py") and (rel.startswith("tests/") or Path(rel).name.startswith("test_")):
             cand = work / rel
             if cand.is_file():
                 findings.extend(check_test_file(cand))
-    if findings:
+    return findings
+
+
+def _check_static_product_gates(
+    work: Path,
+    safe_files: list[str],
+    *,
+    execution_mode: str = "autonomous_sprint",
+    base_ref: str | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Run deterministic quality/size gate and AST test_gate on product changes before committing."""
+    if (work / "sov_budget.toml").is_file() or execution_mode == "architect_direct":
+        size_rep = check_quality_gate(
+            work,
+            run_complexipy=True,
+            base_ref=base_ref,
+            run_format_check=(execution_mode == "architect_direct"),
+            changed_files=safe_files,
+            max_complexity_cap=15 if execution_mode == "architect_direct" else None,
+        )
+    else:
+        size_rep = check_size_gate(work)
+    blocking, split_adv = split_gate_violations(list(size_rep["violations"]), execution_mode=execution_mode)
+    advisory = [*list(size_rep.get("advisory_warnings") or []), *split_adv]
+    if blocking:
+        return False, "size_gate_failed: " + "; ".join(blocking), advisory
+    if findings := _collect_test_gate_findings(work, safe_files):
         return False, "test_gate_failed: " + "; ".join(findings[:10]), advisory
     return True, "", advisory
 
@@ -436,7 +446,9 @@ def author_story(
                 last_error, feedback, prior_patch, prior_base_sha = f"local_tests_failed_rc_{rc}", test_out, combined_patch, base_sha
                 continue
 
-            gates_ok, gate_err, advisory_warnings = _check_static_product_gates(work, actual_files, execution_mode=execution_mode)
+            gates_ok, gate_err, advisory_warnings = _check_static_product_gates(
+                work, actual_files, execution_mode=execution_mode, base_ref=att_base_sha or base_sha,
+            )
             if not gates_ok:
                 last_error, feedback, prior_patch, prior_base_sha = gate_err.split(":", 1)[0], gate_err, combined_patch, base_sha
                 continue

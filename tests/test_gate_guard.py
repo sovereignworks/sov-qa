@@ -42,9 +42,12 @@ class TestGateTamperGuard(unittest.TestCase):
     def test_blocks_sov_budget_and_quality_config_edits_without_human_approval(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, base = _init_repo(Path(td))
-            (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 9999\n", encoding="utf-8")
+            (repo / "sov_budget.toml").write_text(
+                "schema_version = 1\nbase_statements = 600\nmax_cognitive_complexity = 99\n",
+                encoding="utf-8",
+            )
             _git(repo, "add", "-A")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "loosen budget")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "loosen protected complexity")
 
             blocked = check_gate_tamper(repo, base)
             self.assertFalse(blocked["ok"])
@@ -112,7 +115,10 @@ class TestGateTamperGuard(unittest.TestCase):
     def test_size_gate_enforces_gate_guard_when_env_base_is_set(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, base = _init_repo(Path(td))
-            (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 5000\n", encoding="utf-8")
+            (repo / "sov_budget.toml").write_text(
+                "schema_version = 1\nbase_statements = 600\nforbid_multi_stmt_lines = false\n",
+                encoding="utf-8",
+            )
             _git(repo, "add", "-A")
             _git(repo, "commit", "--no-gpg-sign", "-m", "tamper")
             with mock.patch.dict(os.environ, {"SOV_GATE_GUARD_BASE": base}, clear=False):

@@ -18,9 +18,23 @@ GATE_CONFIG_EXACT = frozenset({
     ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
     "tach.toml", "codeowners", ".github/codeowners", "docs/codeowners",
     "scripts/quality_gate.py",
+    "sov_qa/ast_metrics.py", "sov_qa/quality_gate.py", "sov_qa/policy.py",
+    "sov_qa/review_direct.py", "sov_qa/test_gate.py",
 })
 GATE_CONFIG_PREFIXES = (".github/workflows/", ".github/codeowners", ".sovworks/", ".sov-qa/", "rules/", "skills/")
 PYPROJECT_GATE_KEYS = ("ruff", "pyright", "complexipy", "pytest", "sov", "tach", "mypy")
+ADVISORY_BUDGET_KEYS = frozenset({
+    "base_statements", "per_capability_statements", "max_file_statements",
+    "file_statement_overrides", "capabilities",
+})
+PROTECTED_BUDGET_KEYS = frozenset({
+    "schema_version", "mode", "max_func_statements", "func_statement_overrides",
+    "max_cognitive_complexity", "max_test_file_lines", "max_test_lines",
+    "max_inline_blob_lines", "min_clone_statements", "forbid_multi_stmt_lines",
+    "enforce_format", "exclude_paths",
+})
+_KNOWN_BUDGET_KEYS = ADVISORY_BUDGET_KEYS | PROTECTED_BUDGET_KEYS
+_CAPABILITY_KEYS = frozenset({"id", "story", "note", "extra_statements"})
 
 
 def count_nbnc_lines(text: str) -> int:
@@ -258,6 +272,113 @@ def github_pr_human_approver() -> str:
         return ""
 
 
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return bool(a == b)
+
+
+def _valid_override_path(key: Any) -> bool:
+    if not isinstance(key, str) or not key.strip() or "\x00" in key or "\\" in key or key.startswith("/"):
+        return False
+    return ".." not in Path(key).parts
+
+
+def _valid_capability_entry(entry: Any) -> str | None:
+    if isinstance(entry, str):
+        return entry.strip().lower() if entry.strip() else None
+    if not isinstance(entry, dict) or not (set(entry) <= _CAPABILITY_KEYS):
+        return None
+    cid = entry.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        return None
+    if any(k in entry and not isinstance(entry[k], str) for k in ("story", "note")):
+        return None
+    if "extra_statements" in entry and not (_is_strict_int(entry["extra_statements"]) and entry["extra_statements"] >= 0):
+        return None
+    return cid.strip().lower()
+
+
+def _valid_capability_list(caps: Any) -> bool:
+    if not isinstance(caps, list):
+        return False
+    seen: set[str] = set()
+    for entry in caps:
+        cid = _valid_capability_entry(entry)
+        if not cid or cid in seen:
+            return False
+        seen.add(cid)
+    return True
+
+
+def _valid_file_overrides(ov: Any) -> bool:
+    return isinstance(ov, dict) and all(_valid_override_path(k) and _is_strict_int(v) and v >= 1 for k, v in ov.items())
+
+
+def validate_advisory_budget_fields(data: Any) -> bool:
+    """Strictly validate known schema keys and nested types for advisory budget-only fields."""
+    if not isinstance(data, dict) or not (set(data) <= _KNOWN_BUDGET_KEYS):
+        return False
+    for key in ("base_statements", "per_capability_statements"):
+        if key in data and not (_is_strict_int(data[key]) and data[key] >= 0):
+            return False
+    if "max_file_statements" in data and not (_is_strict_int(data["max_file_statements"]) and data["max_file_statements"] >= 1):
+        return False
+    if "file_statement_overrides" in data and not _valid_file_overrides(data["file_statement_overrides"]):
+        return False
+    return "capabilities" not in data or _valid_capability_list(data["capabilities"])
+
+
+def is_advisory_budget_only_toml_diff(base_text: str | None, head_text: str | None) -> bool:
+    """Return True iff base & head parse cleanly and ONLY validated 5-key advisory budget fields changed."""
+    if base_text is None or head_text is None:
+        return False
+    try:
+        base_data, head_data = tomllib.loads(base_text), tomllib.loads(head_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    if not (isinstance(base_data, dict) and validate_advisory_budget_fields(head_data)):
+        return False
+    non_advisory = (set(base_data) | set(head_data)) - ADVISORY_BUDGET_KEYS
+    return all(k in base_data and k in head_data and _strict_equal(base_data[k], head_data[k]) for k in non_advisory)
+
+
+def read_git_regular_file(root: Path, ref: str, rel_path: str) -> str | None:
+    """Read UTF-8 content of rel_path at git ref iff it exists as a regular non-symlink blob."""
+    ls = subprocess.run(["git", "ls-tree", "-z", ref, "--", rel_path], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    if ls.returncode != 0 or not ls.stdout:
+        return None
+    header = ls.stdout.split("\x00", 1)[0]
+    mode = header.split(" ", 1)[0] if " " in header else ""
+    if mode not in ("100644", "100755"):
+        return None
+    show = subprocess.run(["git", "show", f"{ref}:{rel_path}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    return show.stdout if show.returncode == 0 else None
+
+
+def _resolve_merge_base(root: Path, base_ref: str, head_ref: str) -> str:
+    proc = subprocess.run(["git", "merge-base", base_ref, head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else base_ref
+
+
+def _is_git_advisory_budget_only_change(root: Path, base_ref: str, head_ref: str, diff_rows: list[tuple[str, list[str]]]) -> bool:
+    budget_rows = [(st, ps) for st, ps in diff_rows if any(p.replace("\\", "/").lstrip("/").lower() == "sov_budget.toml" for p in ps)]
+    if len(budget_rows) != 1 or budget_rows[0][0] != "M" or budget_rows[0][1] != ["sov_budget.toml"]:
+        return False
+    cmp_base = _resolve_merge_base(root, base_ref, head_ref)
+    base_txt = read_git_regular_file(root, cmp_base, "sov_budget.toml")
+    head_txt = read_git_regular_file(root, head_ref, "sov_budget.toml")
+    return is_advisory_budget_only_toml_diff(base_txt, head_txt)
+
+
 def check_gate_tamper(
     repo_dir: str | Path, base_ref: str, head_ref: str = "HEAD", *, human_approved_by: str = "",
 ) -> dict[str, Any]:
@@ -266,15 +387,21 @@ def check_gate_tamper(
     proc = subprocess.run(["git", "diff", "--name-status", f"{base_ref}...{head_ref}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
     if proc.returncode != 0:
         return {"ok": False, "reason": "gate_guard_git_diff_failed", "tampered_files": []}
-    paths = [p for ln in proc.stdout.splitlines() if ln.strip() for p in ln.split("\t")[1:]]
+    diff_rows = [(parts[0], parts[1:]) for ln in proc.stdout.splitlines() if ln.strip() and len(parts := ln.split("\t")) >= 2]
+    paths = [p for _, ps in diff_rows for p in ps]
     tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
     if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and (
         _load_git_pyproject_gates(root, base_ref) != _load_git_pyproject_gates(root, head_ref)
     ):
         tampered.append("pyproject.toml:gate_config")
+    advisory_budget_edit = False
+    if tampered == ["sov_budget.toml"] and _is_git_advisory_budget_only_change(root, base_ref, head_ref, diff_rows):
+        tampered = []
+        advisory_budget_edit = True
     approver = human_approved_by.strip().lower()
     if tampered and approver not in HUMAN_GATE_APPROVERS and is_workflow_only_gate_edit(tampered):
         approver = github_pr_owner_workflow_actor(root, head_ref)
     if tampered and approver not in HUMAN_GATE_APPROVERS:
-        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered))}
-    return {"ok": True, "reason": "human_approved_gate_edit" if tampered else "clean", "approved_by": approver or None, "tampered_files": sorted(set(tampered))}
+        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}
+    reason = "human_approved_gate_edit" if tampered else ("advisory_budget_edit" if advisory_budget_edit else "clean")
+    return {"ok": True, "reason": reason, "approved_by": approver or None, "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}

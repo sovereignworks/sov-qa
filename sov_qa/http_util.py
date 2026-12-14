@@ -1,6 +1,7 @@
 """Shared GitHub, sov-agent, and sov-agile HTTP clients with strict validation."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -172,6 +173,21 @@ class GitHubClient:
 
     def get_commit(self, owner: str, repo: str, sha: str) -> dict:
         return dict(self._req("GET", f"/repos/{owner}/{repo}/commits/{validate_sha(sha)}")[1] or {})
+
+    def get_file_content(self, owner: str, repo: str, path: str, *, ref: str) -> str | None:
+        clean_path = path.lstrip("/")
+        q = urllib.parse.urlencode({"ref": validate_sha(ref)})
+        try:
+            _, data = self._req("GET", f"/repos/{owner}/{repo}/contents/{clean_path}?{q}", use_etag=False)
+        except HttpClientError:
+            return None
+        if not isinstance(data, dict) or data.get("type") != "file" or data.get("encoding") != "base64":
+            return None
+        raw = str(data.get("content") or "")
+        try:
+            return base64.b64decode(raw, validate=False).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
 
     def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
         return [
