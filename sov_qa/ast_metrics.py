@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -210,17 +211,54 @@ def owner_workflow_push_approver(
     return actor if actor in HUMAN_GATE_APPROVERS else ""
 
 
-def github_pr_owner_workflow_actor(root: Path, head_ref: str = "HEAD") -> str:
-    """Return owner login in GitHub Actions pull_request iff authenticated sender/actor/author pushed checked-out head."""
-    actor, ev_path = os.environ.get("GITHUB_ACTOR", "").strip().lower(), os.environ.get("GITHUB_EVENT_PATH", "").strip()
-    if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "pull_request" or actor not in HUMAN_GATE_APPROVERS or not (ev_path and Path(ev_path).is_file()):
+def _fetch_repo_activities(api: str, repo: str, ref: str, tok: str) -> list[Any]:
+    q = urllib.parse.urlencode({"ref": ref.strip(), "per_page": 30})
+    req = urllib.request.Request(
+        f"{api}/repos/{repo}/activity?{q}",
+        headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read())
+    return data if isinstance(data, list) else []
+
+
+def _load_owner_workflow_event(
+    ev_path: str, repo: str, root: Path, head_ref: str,
+) -> tuple[dict[str, Any], str, str] | None:
+    ev = json.loads(Path(ev_path).read_text(encoding="utf-8"))
+    pr = ev.get("pull_request") or {}
+    action = str(ev.get("action") or "").strip().lower()
+    if action not in ("opened", "synchronize") or _login(ev.get("sender")) not in HUMAN_GATE_APPROVERS:
+        return None
+    pr_head, base = pr.get("head") or {}, pr.get("base") or {}
+    pr_head_ref, sha = str(pr_head.get("ref") or "").strip(), str(pr_head.get("sha") or "").strip().lower()
+    base_sha = str(base.get("sha") or "").strip().lower()
+    base_repo = str((base.get("repo") or {}).get("full_name") or "").strip().lower()
+    if not (pr_head_ref and len(sha) == 40 and base_repo == repo.lower() and _head_matches_pr_sha(root, head_ref, sha, base_sha)):
+        return None
+    return pr, pr_head_ref, sha
+
+
+def github_pr_owner_workflow_actor(
+    root: Path, head_ref: str = "HEAD", tampered: list[str] | None = None,
+) -> str:
+    """Return owner login in GitHub Actions pull_request iff branch activity proves owner pushed checked-out head."""
+    actor = os.environ.get("GITHUB_ACTOR", "").strip().lower()
+    tok, repo, ev_path = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH"))
+    tampered_paths = list(tampered) if tampered is not None else [".github/workflows/ci.yml"]
+    if (
+        os.environ.get("GITHUB_EVENT_NAME", "").strip() != "pull_request"
+        or actor not in HUMAN_GATE_APPROVERS
+        or not (tok and repo and ev_path and Path(ev_path).is_file() and is_workflow_only_gate_edit(tampered_paths))
+    ):
         return ""
     try:
-        ev = json.loads(Path(ev_path).read_text(encoding="utf-8"))
-        pr, action, sender = ev.get("pull_request") or {}, str(ev.get("action") or "").strip().lower(), _login(ev.get("sender"))
-        sha, base_sha = str((pr.get("head") or {}).get("sha") or "").strip().lower(), str((pr.get("base") or {}).get("sha") or "").strip().lower()
-        ok_meta = action in ("opened", "synchronize") and sender in HUMAN_GATE_APPROVERS and _login(pr.get("user")) in HUMAN_GATE_APPROVERS
-        return sender if (ok_meta and len(sha) == 40 and _same_pr_repo(pr) and _head_matches_pr_sha(root, head_ref, sha, base_sha)) else ""
+        loaded = _load_owner_workflow_event(ev_path, repo, root, head_ref)
+        if loaded is None:
+            return ""
+        pr, pr_head_ref, sha = loaded
+        api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        return owner_workflow_push_approver(pr, sha, _fetch_repo_activities(api, repo, pr_head_ref, tok), tampered_paths)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -442,7 +480,7 @@ def check_gate_tamper(
         advisory_budget_edit = True
     approver = human_approved_by.strip().lower()
     if tampered and approver not in HUMAN_GATE_APPROVERS and is_workflow_only_gate_edit(tampered):
-        approver = github_pr_owner_workflow_actor(root, head_ref)
+        approver = github_pr_owner_workflow_actor(root, head_ref, tampered=tampered)
     if tampered and approver not in HUMAN_GATE_APPROVERS:
         return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}
     reason = "human_approved_gate_edit" if tampered else ("advisory_budget_edit" if advisory_budget_edit else "clean")

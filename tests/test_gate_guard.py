@@ -8,9 +8,11 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Self
+from typing import Any
 from unittest import mock
 
 from sov_qa import policy
@@ -20,6 +22,15 @@ from sov_qa.review_direct import review_direct_pr
 
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@local", *args], cwd=str(cwd), capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _commit(repo: Path, rel: str, content: str, msg: str) -> str:
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    _git(repo, "add", rel)
+    _git(repo, "commit", "--no-gpg-sign", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
 
 
 def _init_repo(td: Path) -> tuple[Path, str]:
@@ -32,6 +43,28 @@ def _init_repo(td: Path) -> tuple[Path, str]:
     _git(repo, "add", "-A")
     _git(repo, "commit", "--no-gpg-sign", "-m", "base")
     return repo, _git(repo, "rev-parse", "HEAD")
+
+
+@contextmanager
+def _json_server(handler_fn: Callable[[str, str], tuple[int, Any]]) -> Iterator[str]:
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            status, payload = handler_fn(self.path, str(self.headers.get("Authorization") or ""))
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 class _ReviewStubGH:
@@ -74,9 +107,7 @@ class TestGateTamperGuard(unittest.TestCase):
     def test_blocks_sov_budget_and_quality_config_edits_without_human_approval(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, base = _init_repo(Path(td))
-            (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 600\nmax_cognitive_complexity = 99\n", encoding="utf-8")
-            _git(repo, "add", "-A")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "loosen protected complexity")
+            _commit(repo, "sov_budget.toml", "schema_version = 1\nbase_statements = 600\nmax_cognitive_complexity = 99\n", "loosen")
             blocked = check_gate_tamper(repo, base)
             self.assertFalse(blocked["ok"])
             self.assertEqual(blocked["reason"], "gate_config_self_edit_requires_human_approval")
@@ -88,19 +119,13 @@ class TestGateTamperGuard(unittest.TestCase):
     def test_blocks_pyproject_tool_gate_edit_but_allows_project_metadata_edit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, base = _init_repo(Path(td))
-            (repo / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.2.0"\n\n[tool.ruff]\nline-length = 100\n', encoding="utf-8")
-            _git(repo, "add", "-A")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "bump version")
+            _commit(repo, "pyproject.toml", '[project]\nname = "demo"\nversion = "0.2.0"\n\n[tool.ruff]\nline-length = 100\n', "bump")
             self.assertTrue(check_gate_tamper(repo, base)["ok"])
-            (repo / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.2.0"\n\n[tool.ruff]\nline-length = 240\n', encoding="utf-8")
-            _git(repo, "add", "-A")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "loosen ruff")
+            _commit(repo, "pyproject.toml", '[project]\nname = "demo"\nversion = "0.2.0"\n\n[tool.ruff]\nline-length = 240\n', "loosen")
             blocked = check_gate_tamper(repo, base)
             self.assertFalse(blocked["ok"])
             self.assertIn("pyproject.toml:gate_config", blocked["tampered_files"])
-            (repo / "pyproject.toml").write_text("[tool.ruff\nbroken", encoding="utf-8")
-            _git(repo, "add", "-A")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "broken toml")
+            _commit(repo, "pyproject.toml", "[tool.ruff\nbroken", "broken toml")
             broken = check_gate_tamper(repo, base)
             self.assertFalse(broken["ok"])
             self.assertIn("pyproject.toml:gate_config", broken["tampered_files"])
@@ -122,32 +147,19 @@ class TestGateTamperGuard(unittest.TestCase):
     def test_size_gate_enforces_gate_guard_when_env_base_is_set(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo, base = _init_repo(Path(td))
-            (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 600\nforbid_multi_stmt_lines = false\n", encoding="utf-8")
-            _git(repo, "add", "-A")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "tamper")
+            head = _commit(repo, "sov_budget.toml", "schema_version = 1\nbase_statements = 600\nforbid_multi_stmt_lines = false\n", "tamper")
             with mock.patch.dict(os.environ, {"SOV_GATE_GUARD_BASE": base}, clear=False):
                 rep = policy.check_size_gate(repo)
             self.assertFalse(rep["ok"])
             self.assertTrue(any("gate_config_self_edit_requires_human_approval" in v for v in rep["violations"]))
             self.assertEqual(policy.main(["gate-guard", "--repo", str(repo), "--base", base]), 1)
             self.assertEqual(policy.main(["gate-guard", "--repo", str(repo), "--base", base, "--human-approver", "markcromwell"]), 0)
-            head = _git(repo, "rev-parse", "HEAD")
             ev_file = Path(td) / "event.json"
             ev_file.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": head}}}), encoding="utf-8")
-
-            class _Resp:
-                def __init__(self, body: list[dict]) -> None:
-                    self._b = json.dumps(body).encode("utf-8")
-                def __enter__(self) -> Self:
-                    return self
-                def __exit__(self, *a: object) -> None:
-                    return None
-                def read(self) -> bytes:
-                    return self._b
-
-            env_ci = {"SOV_GATE_GUARD_BASE": base, "GITHUB_TOKEN": "ghs_test", "GITHUB_REPOSITORY": "sovereignworks/demo", "GITHUB_EVENT_PATH": str(ev_file)}
-            with mock.patch.dict(os.environ, env_ci, clear=False), mock.patch("urllib.request.urlopen", return_value=_Resp([{"state": "APPROVED", "commit_id": head, "user": {"login": "markcromwell"}}])):
-                self.assertTrue(policy.check_size_gate(repo)["ok"])
+            with _json_server(lambda _p, _a: (200, [{"state": "APPROVED", "commit_id": head, "user": {"login": "markcromwell"}}])) as api_url:
+                env_ci = {"SOV_GATE_GUARD_BASE": base, "GITHUB_TOKEN": "ghs_test", "GITHUB_REPOSITORY": "sovereignworks/demo", "GITHUB_EVENT_PATH": str(ev_file), "GITHUB_API_URL": api_url}
+                with mock.patch.dict(os.environ, env_ci, clear=False):
+                    self.assertTrue(policy.check_size_gate(repo)["ok"])
 
     def test_review_direct_pr_blocks_gate_self_edit_unless_mark_approved_head_sha(self) -> None:
         head_sha, stale_sha = "a" * 40, "b" * 40
@@ -174,94 +186,94 @@ class TestGateTamperGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo, base = _init_repo(root)
-            (repo / ".github" / "workflows").mkdir(parents=True)
-            (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\non: [pull_request]\n", encoding="utf-8")
-            _git(repo, "add", "-A")
-            # Intentionally use non-owner git author text to prove git author text is never trusted
-            _git(repo, "commit", "--no-gpg-sign", "-m", "add ci workflow")
-            head = _git(repo, "rev-parse", "HEAD")
+            # Non-owner git author proves git author text is never trusted
+            head = _commit(repo, ".github/workflows/ci.yml", "name: ci\non: [pull_request]\n", "add ci workflow")
 
             ev_file = root / "pr_event.json"
             def _write_ev(*, action: str = "opened", sender: str = "markcromwell", pr_user: str = "markcromwell", head_sha: str = head, base_sha: str = base, head_repo: str = "sovereignworks/demo") -> None:
                 ev_file.write_text(json.dumps({"action": action, "sender": {"login": sender}, "pull_request": {"number": 18, "user": {"login": pr_user}, "head": {"sha": head_sha, "ref": "ci/factory-qa-gates", "repo": {"full_name": head_repo}}, "base": {"sha": base_sha, "ref": "main", "repo": {"full_name": "sovereignworks/demo"}}}}), encoding="utf-8")
 
-            base_env = {"SOV_GATE_GUARD_BASE": base, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_ACTOR": "markcromwell", "GITHUB_EVENT_PATH": str(ev_file), "GITHUB_TOKEN": ""}
+            act_state: dict[str, Any] = {"status": 200, "body": [{"activity_type": "branch_creation", "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "markcromwell"}}], "paths": []}
+            def _act_route(path: str, _auth: str) -> tuple[int, Any]:
+                act_state["paths"].append(path)
+                return (200, []) if "/reviews?" in path else (int(act_state["status"]), act_state["body"])
+            with _json_server(_act_route) as api_url:
+                base_env = {"SOV_GATE_GUARD_BASE": base, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_ACTOR": "markcromwell", "GITHUB_EVENT_PATH": str(ev_file), "GITHUB_TOKEN": "ghs_ci", "GITHUB_REPOSITORY": "sovereignworks/demo", "GITHUB_API_URL": api_url}
+                # 1. Legitimate owner opened/synchronize passes with verified owner branch push activity (no self-review)
+                for act, atype in (("opened", "branch_creation"), ("synchronize", "push")):
+                    act_state.update(status=200, body=[{"activity_type": atype, "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "markcromwell"}}])
+                    _write_ev(action=act)
+                    with mock.patch.dict(os.environ, base_env, clear=False):
+                        rep = policy.check_size_gate(repo)
+                    self.assertTrue(rep["ok"], f"{act} failed: {rep}")
+                self.assertTrue(any("/repos/sovereignworks/demo/activity?ref=ci%2Ffactory-qa-gates&per_page=30" in str(p) for p in act_state["paths"]))
 
-            # 1. Owner-opened & owner-synchronized workflow-only PR passes with NO GITHUB_TOKEN / NO self-review
-            for act in ("opened", "synchronize"):
-                _write_ev(action=act)
+                # 1b. Owner-opened PR on bot-pushed branch AND ambiguous attribution (no token, empty, API error, wrong after, repo mismatch) -> HELD
+                _write_ev(action="opened")
+                for label, env_ov, st, body in (
+                    ("bot_pushed_owner_opened", {}, 200, [{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "sovworks-builder[bot]"}}]),
+                    ("missing_token_opened", {"GITHUB_TOKEN": ""}, 200, [{"activity_type": "branch_creation", "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "markcromwell"}}]),
+                    ("empty_activity", {}, 200, []),
+                    ("activity_api_403", {}, 403, {"message": "forbidden"}),
+                    ("missing_actor", {}, 200, [{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {}}]),
+                    ("stale_activity_sha", {}, 200, [{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": base, "actor": {"login": "markcromwell"}}]),
+                    ("repo_mismatch", {"GITHUB_REPOSITORY": "sovereignworks/other"}, 200, [{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "markcromwell"}}]),
+                ):
+                    act_state.update(status=st, body=body)
+                    with mock.patch.dict(os.environ, {**base_env, **env_ov}, clear=False):
+                        self.assertFalse(policy.check_size_gate(repo)["ok"], label)
+                _write_ev(action="synchronize")
+                with mock.patch.dict(os.environ, {**base_env, "GITHUB_TOKEN": ""}, clear=False):
+                    self.assertFalse(policy.check_size_gate(repo)["ok"], "missing_token_sync")
+
+                # 2. GitHub Actions synthetic 2-parent merge commit (refs/pull/N/merge) also verifies exact base + pr head
+                act_state.update(status=200, body=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "markcromwell"}}])
+                _git(repo, "checkout", "-b", "pr-merge", base)
+                merge_base = _commit(repo, "unrelated.txt", "base advance\n", "advance base")
+                _git(repo, "merge", "--no-ff", "--no-gpg-sign", head, "-m", "merge pr")
+                _write_ev(action="synchronize", head_sha=head, base_sha=merge_base)
+                with mock.patch.dict(os.environ, {**base_env, "SOV_GATE_GUARD_BASE": merge_base}, clear=False):
+                    self.assertTrue(policy.check_size_gate(repo)["ok"])
+                _git(repo, "checkout", head)
+
+                # 3. Bot push onto owner PR (even with spoofed git author) + reopened/changed/fork/missing -> BLOCKED
+                (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+                _git(repo, "add", "app.py")
+                subprocess.run(["git", "-c", "user.name=markcromwell", "-c", "user.email=markcromwell@users.noreply.github.com", "commit", "--no-gpg-sign", "-m", "bot spoof"], cwd=str(repo), check=True, capture_output=True)
+                head2 = _git(repo, "rev-parse", "HEAD")
+                act_state.update(status=200, body=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head2, "actor": {"login": "sovworks-builder[bot]"}}])
+                for ev_kw, env_ov in (
+                    ({"action": "synchronize", "sender": "sovworks-builder[bot]", "head_sha": head2}, {"GITHUB_ACTOR": "sovworks-builder[bot]"}),
+                    ({"action": "synchronize", "sender": "sovworks-builder[bot]", "head_sha": head2}, {}),
+                    ({"action": "reopened", "sender": "markcromwell", "head_sha": head2}, {}),
+                    ({"action": "synchronize", "sender": "markcromwell", "head_sha": head}, {}),
+                    ({"action": "synchronize", "sender": "", "head_sha": head2}, {}),
+                    ({"action": "synchronize", "sender": "markcromwell", "head_sha": head2, "head_repo": "fork/demo"}, {}),
+                    ({"action": "synchronize", "sender": "markcromwell", "head_sha": head2, "head_repo": ""}, {}),
+                ):
+                    _write_ev(**ev_kw)  # type: ignore[arg-type]
+                    with mock.patch.dict(os.environ, {**base_env, **env_ov}, clear=False):
+                        self.assertFalse(policy.check_size_gate(repo)["ok"], str(ev_kw))
+
+                # 4. Mixed protected edit (.github/workflows/ci.yml + sov_budget.toml) -> STILL BLOCKED even with owner activity
+                head3 = _commit(repo, "sov_budget.toml", "schema_version = 1\nbase_statements = 9999\n", "mixed protected")
+                act_state.update(status=200, body=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head3, "actor": {"login": "markcromwell"}}])
+                _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head3)
                 with mock.patch.dict(os.environ, base_env, clear=False):
-                    rep = policy.check_size_gate(repo)
-                self.assertTrue(rep["ok"], f"{act} failed: {rep}")
+                    rep_mixed = policy.check_size_gate(repo)
+                self.assertFalse(rep_mixed["ok"])
+                self.assertTrue(any("gate_config_self_edit_requires_human_approval" in v for v in rep_mixed["violations"]))
 
-            # 2. GitHub Actions synthetic 2-parent merge commit (refs/pull/N/merge) also verifies exact base + pr head
-            _git(repo, "checkout", "-b", "pr-merge", base)
-            (repo / "unrelated.txt").write_text("base advance\n", encoding="utf-8")
-            _git(repo, "add", "unrelated.txt")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "advance base")
-            merge_base = _git(repo, "rev-parse", "HEAD")
-            _git(repo, "merge", "--no-ff", "--no-gpg-sign", head, "-m", "merge pr")
-            _write_ev(action="synchronize", head_sha=head, base_sha=merge_base)
-            with mock.patch.dict(os.environ, {**base_env, "SOV_GATE_GUARD_BASE": merge_base}, clear=False):
-                self.assertTrue(policy.check_size_gate(repo)["ok"])
-            _git(repo, "checkout", head)
-
-            # 3. Bot push onto owner PR (even if git author text is spoofed as markcromwell!) -> BLOCKED
-            (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
-            _git(repo, "add", "app.py")
-            subprocess.run(
-                ["git", "-c", "user.name=markcromwell", "-c", "user.email=markcromwell@users.noreply.github.com", "commit", "--no-gpg-sign", "-m", "bot spoof"],
-                cwd=str(repo), check=True, capture_output=True,
-            )
-            head2 = _git(repo, "rev-parse", "HEAD")
-            _write_ev(action="synchronize", sender="sovworks-builder[bot]", pr_user="markcromwell", head_sha=head2)
-            with mock.patch.dict(os.environ, {**base_env, "GITHUB_ACTOR": "sovworks-builder[bot]"}, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-            # Human re-run of bot push (GITHUB_ACTOR=markcromwell, sender still bot) -> STILL BLOCKED
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-            # Reopened event cannot bless a head -> BLOCKED
-            _write_ev(action="reopened", sender="markcromwell", pr_user="markcromwell", head_sha=head2)
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-            # Changed head (event sha != checked-out HEAD) -> BLOCKED
-            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head)
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-            # Missing attribution / fork PR -> BLOCKED
-            _write_ev(action="synchronize", sender="", pr_user="markcromwell", head_sha=head2)
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head2, head_repo="fork/demo")
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head2, head_repo="")
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                self.assertFalse(policy.check_size_gate(repo)["ok"])
-
-            # 4. Mixed protected edit (.github/workflows/ci.yml + sov_budget.toml) -> STILL BLOCKED
-            (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 9999\n", encoding="utf-8")
-            _git(repo, "add", "sov_budget.toml")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "mixed protected")
-            head3 = _git(repo, "rev-parse", "HEAD")
-            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head3)
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                rep_mixed = policy.check_size_gate(repo)
-            self.assertFalse(rep_mixed["ok"])
-            self.assertTrue(any("gate_config_self_edit_requires_human_approval" in v for v in rep_mixed["violations"]))
-
-            # 5. Ordinary size-gate violation still fails even on an owner workflow PR
-            _git(repo, "checkout", head)
-            (repo / "app.py").write_text("BLOB = '''" + ("\n" * 45) + "'''\n", encoding="utf-8")
-            _git(repo, "add", "app.py")
-            _git(repo, "commit", "--no-gpg-sign", "-m", "ordinary violation")
-            head4 = _git(repo, "rev-parse", "HEAD")
-            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head4)
-            with mock.patch.dict(os.environ, base_env, clear=False):
-                rep_ord = policy.check_size_gate(repo)
-            self.assertFalse(rep_ord["ok"])
-            self.assertTrue(any("inline_blob" in v for v in rep_ord["violations"]))
-            self.assertFalse(any("gate_config_self_edit_requires_human_approval" in v for v in rep_ord["violations"]))
+                # 5. Ordinary size-gate violation still fails even on an owner workflow PR
+                _git(repo, "checkout", head)
+                head4 = _commit(repo, "app.py", "BLOB = '''" + ("\n" * 45) + "'''\n", "ordinary violation")
+                act_state.update(status=200, body=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head4, "actor": {"login": "markcromwell"}}])
+                _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head4)
+                with mock.patch.dict(os.environ, base_env, clear=False):
+                    rep_ord = policy.check_size_gate(repo)
+                self.assertFalse(rep_ord["ok"])
+                self.assertTrue(any("inline_blob" in v for v in rep_ord["violations"]))
+                self.assertFalse(any("gate_config_self_edit_requires_human_approval" in v for v in rep_ord["violations"]))
 
     def test_review_direct_pr_owner_workflow_activity_attribution_and_adversarial_blocks(self) -> None:
         head_sha, old_sha = "a" * 40, "b" * 40
@@ -349,31 +361,14 @@ class TestGateTamperGuard(unittest.TestCase):
 
             reviews_state: list[dict] = []
             seen_auth: list[str] = []
-
-            class _Api(BaseHTTPRequestHandler):
-                def do_GET(self) -> None:
-                    seen_auth.append(str(self.headers.get("Authorization") or ""))
-                    body = json.dumps(reviews_state).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def log_message(self, format: str, *args: object) -> None:
-                    del format, args
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), _Api)
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
             ev_path = root / "ev.json"
+            with _json_server(lambda _p, auth: (seen_auth.append(auth) or 200, reviews_state)) as api_url:
+                def _run_trusted(ev_head: str, *, sender: str = "sovworks-builder[bot]", pr_user: str = "sovworks-builder[bot]") -> subprocess.CompletedProcess[str]:
+                    ev_path.write_text(json.dumps({"action": "synchronize", "sender": {"login": sender}, "pull_request": {"number": 101, "user": {"login": pr_user}, "head": {"sha": ev_head, "repo": {"full_name": "sovereignworks/sov-qa"}}, "base": {"sha": base_sha, "repo": {"full_name": "sovereignworks/sov-qa"}}}}), encoding="utf-8")
+                    env = {"PATH": os.environ.get("PATH", ""), "GITHUB_TOKEN": "ghs_trusted", "GITHUB_REPOSITORY": "sovereignworks/sov-qa", "GITHUB_EVENT_PATH": str(ev_path), "GITHUB_API_URL": api_url}
+                    code = "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from sov_qa.policy import check_gate_tamper, github_pr_human_approver; rep = check_gate_tamper('.', sys.argv[2], human_approved_by=github_pr_human_approver(Path('.'), 'HEAD')); print(json.dumps(rep)); raise SystemExit(0 if rep['ok'] else 1)"
+                    return subprocess.run(["python3", "-I", "-W", "error", "-c", code, str(trusted), base_sha], cwd=str(repo), env=env, capture_output=True, text=True, check=False)
 
-            def _run_trusted(ev_head: str, *, sender: str = "sovworks-builder[bot]", pr_user: str = "sovworks-builder[bot]") -> subprocess.CompletedProcess[str]:
-                ev_path.write_text(json.dumps({"action": "synchronize", "sender": {"login": sender}, "pull_request": {"number": 101, "user": {"login": pr_user}, "head": {"sha": ev_head, "repo": {"full_name": "sovereignworks/sov-qa"}}, "base": {"sha": base_sha, "repo": {"full_name": "sovereignworks/sov-qa"}}}}), encoding="utf-8")
-                env = {"PATH": os.environ.get("PATH", ""), "GITHUB_TOKEN": "ghs_trusted", "GITHUB_REPOSITORY": "sovereignworks/sov-qa", "GITHUB_EVENT_PATH": str(ev_path), "GITHUB_API_URL": f"http://127.0.0.1:{srv.server_address[1]}"}
-                code = "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from sov_qa.policy import check_gate_tamper, github_pr_human_approver; rep = check_gate_tamper('.', sys.argv[2], human_approved_by=github_pr_human_approver(Path('.'), 'HEAD')); print(json.dumps(rep)); raise SystemExit(0 if rep['ok'] else 1)"
-                return subprocess.run(["python3", "-I", "-W", "error", "-c", code, str(trusted), base_sha], cwd=str(repo), env=env, capture_output=True, text=True, check=False)
-
-            try:
                 r_no = _run_trusted(head1)
                 self.assertEqual(r_no.returncode, 1)
                 self.assertIn("sov_qa/ast_metrics.py", r_no.stdout)
@@ -393,9 +388,6 @@ class TestGateTamperGuard(unittest.TestCase):
                 self.assertEqual(_run_trusted(head1).returncode, 1)
                 reviews_state.append({"state": "APPROVED", "commit_id": head2, "user": {"login": "markcromwell"}})
                 self.assertEqual(_run_trusted(head2, sender="markcromwell", pr_user="markcromwell").returncode, 0)
-            finally:
-                srv.shutdown()
-                srv.server_close()
 
             # 3. Missing merge-base fails closed in local git tamper check AND mirror review_direct_pr
             _git(repo, "reset", "--hard", base_sha)
