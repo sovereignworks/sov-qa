@@ -234,6 +234,21 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
                     return {"id": "call-old-1", "state": "done", "workspace_base_sha": s1_sha, "workspace_patch": non_reparent_patch, "changed_files": ["app.py", "tests/test_app.py"]}
 
             gh_old = _FakeGH({"number": 42, "head": {"sha": s1_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            # Existing-PR authoring without gh client OR reparent_onto_base without parent_commit_sha MUST fail closed before authoring!
+            with self.assertRaises(PermissionError):
+                author_story(
+                    {"id": "st-conflict", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",
+                    mirror_dir=remote, push_url=str(remote), enrolled=enrolled, agent=_PreFixAgent(),  # type: ignore[arg-type]
+                    base_branch="trial/recovery-20261214", pr_number=42, branch_name="story/st-conflict", require_bwrap=False,
+                )
+            with self.assertRaises(ValueError):
+                author_story(
+                    {"id": "st-conflict", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",
+                    mirror_dir=remote, push_url=str(remote), enrolled=enrolled, agent=_PreFixAgent(), gh=gh_old,  # type: ignore[arg-type]
+                    base_branch="trial/recovery-20261214", pr_number=42, branch_name="story/st-conflict",
+                    require_bwrap=False, reparent_onto_base=True,
+                )
+
             old_res = author_story(
                 {"id": "st-conflict", "title": "TRIAL-A Resolve conflict", "body": "Combine both changes"},
                 repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),

@@ -362,16 +362,22 @@ def _checkout_author_worktree(
 
 def _preflight_pr_target(
     gh: GitHubClient | None, owner: str, short: str, pr_number: int | None, *,
-    base_branch: str, branch: str, mirror_dir: str | Path, push_url: str, reparent_onto_base: bool,
+    base_branch: str, branch: str, mirror_dir: str | Path, push_url: str,
+    pinned_parent: str, reparent_onto_base: bool,
 ) -> str:
-    cur_pr = gh.get_pr(owner, short, pr_number) if (gh is not None and pr_number is not None and hasattr(gh, "get_pr")) else None
-    if cur_pr is not None and (actual := str((cur_pr.get("base") or {}).get("ref") or "")) != base_branch:
-        raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual or '<missing>'}")
-    if not (reparent_onto_base and pr_number is not None):
+    if reparent_onto_base and (pr_number is None or not pinned_parent):
+        raise ValueError("reparent_onto_base_requires_pr_and_parent_sha")
+    if pr_number is None:
         return ""
-    if cur_pr is not None and (head_sha := str((cur_pr.get("head") or {}).get("sha") or "")):
+    if gh is None or not hasattr(gh, "get_pr") or (cur_pr := gh.get_pr(owner, short, pr_number)) is None:
+        raise PermissionError("pr_base_verification_requires_github_client")
+    if (actual := str((cur_pr.get("base") or {}).get("ref") or "")) != base_branch:
+        raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual or '<missing>'}")
+    if not reparent_onto_base:
+        return ""
+    if head_sha := str((cur_pr.get("head") or {}).get("sha") or ""):
         return validate_sha(head_sha)
-    return validate_sha(_run_git(Path(mirror_dir), ["ls-remote", "--heads", push_url, branch], git_token=gh.token if gh is not None else None).split()[0])
+    return validate_sha(_run_git(Path(mirror_dir), ["ls-remote", "--heads", push_url, branch], git_token=gh.token).split()[0])
 
 
 def author_story(
@@ -407,22 +413,20 @@ def author_story(
     pinned_parent, branch = (validate_sha(parent_commit_sha) if parent_commit_sha else ""), validate_branch(branch_name or f"story/{story_id[:12]}")
     reparent_lease_sha = _preflight_pr_target(
         gh, owner, short, pr_number, base_branch=base_branch, branch=branch,
-        mirror_dir=mirror_dir, push_url=push_url, reparent_onto_base=reparent_onto_base,
+        mirror_dir=mirror_dir, push_url=push_url, pinned_parent=pinned_parent, reparent_onto_base=reparent_onto_base,
     )
     skill_text, usage_calls = load_required_skill(SKILLS_DIR / "author.md"), []
     feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
 
     for round_idx in range(1, max_rounds + 1):
-        prompt = _author_prompt(
-            story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch),
-            execution_mode=execution_mode, decision_brief=decision_brief,
+        run = agent.call_and_wait(
+            _build_author_call_payload(
+                prompt=_author_prompt(story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch), execution_mode=execution_mode, decision_brief=decision_brief),
+                short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
+                story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
+                select=select, parent_commit_sha=pinned_parent, reparent_onto_base=reparent_onto_base,
+            )
         )
-        call_payload = _build_author_call_payload(
-            prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
-            story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
-            select=select, parent_commit_sha=pinned_parent, reparent_onto_base=reparent_onto_base,
-        )
-        run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         usage_calls.append(extract_run_usage(run))
         if run.get("state") != "done":
@@ -471,12 +475,11 @@ def author_story(
                 raise PermissionError("working_tree_changed_unexpectedly")
             _run_git(work, ["add", "--", *safe_files])
             parent_trailer = f"Sov-Parent-Sha: {pinned_parent}\n" if pinned_parent else ""
-            msg = (
+            _run_git(work, ["commit", "--no-gpg-sign", "-m", (
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
                 f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\n"
                 f"Sov-Execution-Mode: {execution_mode}\n{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
-            )
-            _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
+            )])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
             if pinned_parent:
                 _run_git(work, ["merge-base", "--is-ancestor", pinned_parent, commit_sha])
@@ -493,26 +496,24 @@ def author_story(
 
         pr_url = ""
         if gh is not None and pr_number is None:
-            pr_body = (
-                f"Automated external-product change for story `{story_id}`.\n\n"
-                f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\nSov-Execution-Mode: {execution_mode}\n"
-                f"{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
-                f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
-                f"{(f'\n### Decision Brief\n{brief_out[:1200]}\n' if brief_out else '')}"
+            pr = gh.create_pr(
+                owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), head=branch, base=base_branch,
+                body=(
+                    f"Automated external-product change for story `{story_id}`.\n\n"
+                    f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\nSov-Execution-Mode: {execution_mode}\n"
+                    f"{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
+                    f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n"
+                    f"{(f'\n### Decision Brief\n{brief_out[:1200]}\n' if brief_out else '')}"
+                ),
             )
-            pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
             pr_number, pr_url = int(pr["number"]), str(pr.get("html_url") or "")
-
-        review_req = _record_agile_post_author(
-            agile, story, commit_sha=commit_sha, patch_sha=patch_sha, brief_out=brief_out, advisory_warnings=advisory_warnings,
-        )
 
         return {
             "ok": True, "repo": full_repo, "story_id": story_id, "branch": branch, "base_branch": base_branch,
             "parent_commit_sha": pinned_parent, "commit_sha": commit_sha,
             "call_id": call_id, "changed_files": safe_files, "pr_number": pr_number, "pr_url": pr_url,
-            "review_id": (review_req or {}).get("id") if review_req else None, "rounds": round_idx,
-            "execution_mode": execution_mode, "decision_brief": brief_out, "advisory_warnings": advisory_warnings, "usage": usage_calls,
+            "review_id": (_record_agile_post_author(agile, story, commit_sha=commit_sha, patch_sha=patch_sha, brief_out=brief_out, advisory_warnings=advisory_warnings) or {}).get("id"),
+            "rounds": round_idx, "execution_mode": execution_mode, "decision_brief": brief_out, "advisory_warnings": advisory_warnings, "usage": usage_calls,
         }
 
     if gh is not None and pr_number is not None:

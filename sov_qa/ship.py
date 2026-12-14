@@ -314,7 +314,8 @@ def ship_pr(
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo, pr = f"{owner}/{short}", gh.get_pr(owner, short, pr_number)
-    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=(head_sha := validate_sha(str(pr["head"]["sha"])))):
+    head_sha = validate_sha(str(pr["head"]["sha"]))
+    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=head_sha):
         return target_err
     resolved_story = story_id or extract_story_id(str(pr.get("body") or ""))
 
