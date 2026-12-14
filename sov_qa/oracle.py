@@ -336,14 +336,15 @@ def _apply_living_oracle_updates(
 
 
 def _oracle_payload(
-    prompt: str, short: str, full_repo: str, timeout_s: float, author_family: str | None, story_id: str | None
+    prompt: str, short: str, full_repo: str, timeout_s: float, author_family: str | None, story_id: str | None,
+    base_branch: str = "main",
 ) -> dict:
     return {
         "prompt": prompt,
         "input_tiers": ["external_ok"],
         "writable_workspace": False,
         "workspace_repo": short,
-        "workspace_ref": "main",
+        "workspace_ref": base_branch or "main",
         "target_repo": full_repo,
         "select": {"review_tier": "top"},
         "timeout_s": timeout_s,
@@ -373,6 +374,7 @@ def run_oracle(
     author_family: str | None = None, plan_out: str | Path | None = None,
     uat_auth: dict[str, str] | None = None, oracle_contract_path: str | Path | None = None,
     deferred_story_codes: set[str] | frozenset[str] | None = None, timeout_s: float = 300.0,
+    base_branch: str = "main",
 ) -> dict:
     """Explore live deployed app, freeze flake-checked deterministic QA plan, file Lunduke defects."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -428,7 +430,7 @@ def run_oracle(
         *contract_lines,
         "\nProbe the LIVE UAT URL thoroughly, generate a deterministic `qa_plan`, and return ONLY strict JSON.",
     ])
-    payload = _oracle_payload(prompt, short, full_repo, timeout_s, author_family, story_id)
+    payload = _oracle_payload(prompt, short, full_repo, timeout_s, author_family, story_id, base_branch=base_branch)
     run = agent.call_and_wait(payload, max_wait_s=timeout_s + 30.0)
     if run.get("state") != "done":
         return {"ok": False, "passed": False, "reason": f"oracle_call_failed:{run.get('error') or run.get('state')}"}

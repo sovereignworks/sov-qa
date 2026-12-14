@@ -1,0 +1,243 @@
+"""Offline tests proving isolated base_branch enforcement, trusted deploy override, and real-Git conflict reparenting."""
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from sov_qa.author import author_story
+from sov_qa.loop import recover_story_pr
+from sov_qa.oracle import run_oracle
+from sov_qa.policy import load_deploy_config_file
+from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr, try_clean_rebase
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+class _FakeGH:
+    def __init__(self, pr: dict, *, prs: list[dict] | None = None) -> None:
+        self.token = None
+        self.pr = pr
+        self.prs = prs or [pr]
+        self.merge_calls = 0
+
+    def list_open_prs(self, owner: str, short: str, use_etag: bool = False) -> list[dict]:
+        return list(self.prs)
+
+    def list_prs_for_head(self, owner: str, short: str, head: str, state: str = "closed") -> list[dict]:
+        return []
+
+    def get_pr(self, owner: str, short: str, pr_number: int) -> dict:
+        return dict(self.pr)
+
+    def list_pr_files(self, owner: str, short: str, pr_number: int) -> list[str]:
+        return ["app.py"]
+
+    def list_check_runs(self, owner: str, short: str, sha: str) -> list[dict]:
+        return [
+            {"id": 1, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"},
+            {"id": 2, "name": "sov-qa/review", "app_id": 6105695, "status": "completed", "conclusion": "success"},
+        ]
+
+    def merge_pr(self, owner: str, short: str, pr_number: int, sha: str) -> dict:
+        self.merge_calls += 1
+        return {"merged": True, "sha": sha}
+
+
+class _FakeAgile:
+    def rpc(self, method: str, **kwargs):
+        if method == "story_history":
+            return {"reviews": [{"id": "rev-1", "target_sha": kwargs.get("sha") or "a" * 40, "status": "open"}], "deliveries": []}
+        return {"id": "rec-1", "ok": True}
+
+
+class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
+    def test_recover_story_pr_rejects_mismatched_base_branch(self) -> None:
+        sha_main, sha_trial = "a" * 40, "b" * 40
+        prs = [
+            {"number": 10, "state": "open", "head": {"ref": "story/st-1", "sha": sha_main, "repo": {"full_name": "sovereignworks/sov-canary"}}, "base": {"ref": "main"}},
+            {"number": 11, "state": "open", "head": {"ref": "story/st-1", "sha": sha_trial, "repo": {"full_name": "sovereignworks/sov-canary"}}, "base": {"ref": "trial/recovery-20261214"}},
+        ]
+        gh = _FakeGH(prs[0], prs=prs)
+        agile = _FakeAgile()
+        hit = recover_story_pr(gh, agile, "sovereignworks", "sov-canary", "st-1", base_branch="trial/recovery-20261214")  # type: ignore[arg-type]
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit["pr_number"], 11)
+        self.assertEqual(hit["base_branch"], "trial/recovery-20261214")
+        miss = recover_story_pr(gh, agile, "sovereignworks", "sov-canary", "st-1", base_branch="trial/other")  # type: ignore[arg-type]
+        self.assertIsNone(miss)
+
+    def test_ship_pr_fails_closed_on_mismatched_base_missing_override_and_live_override(self) -> None:
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+        req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            pr_main = {"number": 5, "head": {"sha": "c" * 40}, "base": {"ref": "main"}, "body": "Sov-Story-Id: st-1"}
+            gh1 = _FakeGH(pr_main)
+            r_mis = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=5, enrolled=enrolled, gh=gh1, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214",
+                deploy_config_override={"environment": "disp", "deploy_cmd": ["/bin/true"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
+            )
+            self.assertEqual(r_mis["reason"], "pr_base_branch_mismatch")
+            self.assertEqual(gh1.merge_calls, 0)
+
+            pr_trial = {"number": 6, "head": {"sha": "d" * 40}, "base": {"ref": "trial/recovery-20261214"}, "body": "Sov-Story-Id: st-1"}
+            gh2 = _FakeGH(pr_trial)
+            r_no_ov = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh2, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214",
+            )
+            self.assertEqual(r_no_ov["reason"], "isolated_mode_requires_trusted_deploy_override")
+            self.assertEqual(gh2.merge_calls, 0)
+
+            live_toml = td / "live.toml"
+            live_toml.write_text('environment = "uat"\ndeploy_cmd = ["/usr/local/sbin/sov-deploy-app", "sov-canary", "{sha}"]\nsmoke_cmd = ["/bin/true"]\n', encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                load_deploy_config_file(live_toml, disallow_live_deploy=True)
+            gh3 = _FakeGH(pr_trial)
+            r_live = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh3, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214",
+                deploy_config_override={"environment": "uat", "deploy_cmd": ["/usr/local/sbin/sov-deploy-app", "sov-canary", "{sha}"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
+            )
+            self.assertIn("live_deploy_forbidden_in_isolated_mode", r_live["reason"])
+            self.assertEqual(gh3.merge_calls, 0)
+
+    def test_ship_pr_uses_trusted_override_ignoring_author_editable_deploy_toml(self) -> None:
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+        req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            repo = td / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "t@example.com")
+            _git(repo, "config", "user.name", "T")
+            (repo / ".sovworks").mkdir()
+            (repo / ".sovworks" / "deploy.toml").write_text(
+                'environment = "uat"\ndeploy_cmd = ["/bin/false"]\nsmoke_cmd = ["/bin/false"]\n', encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "init")
+            sha = _git(repo, "rev-parse", "HEAD")
+            pr = {"number": 7, "head": {"sha": sha}, "base": {"ref": "trial/recovery-20261214"}, "body": "Sov-Story-Id: st-1"}
+            gh = _FakeGH(pr)
+            marker = td / "deployed.txt"
+            trusted = {
+                "environment": "disposable-uat",
+                "deploy_cmd": ["python3", "-c", f"open({str(marker)!r}, 'w').write('ok')"],
+                "smoke_cmd": ["python3", "-c", "import sys; print('live_sha=' + sys.argv[1])", "{sha}"],
+                "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0,
+            }
+            res = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=7, enrolled=enrolled, gh=gh, mirror_dir=repo,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214", deploy_config_override=trusted,
+            )
+            self.assertTrue(res["delivered"])
+            self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
+
+    def test_real_git_conflict_reparenting_on_disposable_branch_keeps_main_untouched(self) -> None:
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            remote, work = td / "remote.git", td / "work"
+            _git(td, "init", "--bare", str(remote))
+            _git(td, "clone", str(remote), str(work))
+            _git(work, "config", "user.email", "t@example.com")
+            _git(work, "config", "user.name", "T")
+            (work / "sov-program.toml").write_text(
+                'schema_version = 1\n[program]\nname = "sov-canary"\n[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n',
+                encoding="utf-8",
+            )
+            (work / "app.py").write_text("def greet():\n    return 'base'\n", encoding="utf-8")
+            (work / "tests").mkdir()
+            (work / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom app import greet\nclass T(unittest.TestCase):\n    def test_g(self):\n        self.assertTrue(greet())\n",
+                encoding="utf-8",
+            )
+            _git(work, "add", ".")
+            _git(work, "commit", "-m", "init main")
+            _git(work, "branch", "-M", "main")
+            main_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "main")
+
+            # Disposable trial branch with a conflicting commit T1, and story branch S1 from main_sha
+            _git(work, "checkout", "-b", "trial/recovery-20261214")
+            (work / "app.py").write_text("def greet():\n    return 'trial-base'\n", encoding="utf-8")
+            _git(work, "commit", "-am", "trial base edit")
+            t1_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "trial/recovery-20261214")
+
+            _git(work, "checkout", "-b", "story/st-conflict", main_sha)
+            (work / "app.py").write_text("def greet():\n    return 'story-feature'\n", encoding="utf-8")
+            _git(work, "commit", "-am", "conflicting story edit")
+            s1_sha = _git(work, "rev-parse", "HEAD")
+            _git(work, "push", "origin", "story/st-conflict")
+
+            # 1. Clean rebase against trial branch MUST fail with real text_conflict on app.py
+            reb = try_clean_rebase(remote, push_url=str(remote), branch="story/st-conflict", base_branch="trial/recovery-20261214")
+            self.assertFalse(reb["ok"])
+            self.assertEqual(reb["reason"], "text_conflict")
+            self.assertEqual(reb["conflict_files"], ["app.py"])
+            self.assertEqual(reb["base_sha"], t1_sha)
+
+            # 2. Conflict repair author_story with parent_commit_sha=t1_sha re-parents onto t1_sha retaining BOTH changes!
+            _git(work, "checkout", "-B", "tmp-diff", t1_sha)
+            (work / "app.py").write_text("def greet():\n    return 'trial-base+story-feature'\n", encoding="utf-8")
+            (work / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom app import greet\nclass T(unittest.TestCase):\n    def test_g(self):\n"
+                "        self.assertIn('trial-base', greet())\n        self.assertIn('story-feature', greet())\n",
+                encoding="utf-8",
+            )
+            resolved_patch = _git(work, "diff") + "\n"
+            _git(work, "checkout", "--", ".")
+            seen_payload: dict = {}
+
+            class _FakeAgent:
+                def call_and_wait(self, payload: dict) -> dict:
+                    seen_payload.update(payload)
+                    return {"id": "call-conf-1", "state": "done", "workspace_base_sha": t1_sha, "workspace_patch": resolved_patch, "changed_files": ["app.py", "tests/test_app.py"]}
+
+            gh = _FakeGH({"number": 42, "head": {"sha": s1_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            res = author_story(
+                {"id": "st-conflict", "title": "TRIAL-A Resolve conflict", "body": "Combine both changes"},
+                repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),
+                enrolled=enrolled, agent=_FakeAgent(), gh=gh,  # type: ignore[arg-type]
+                base_branch="trial/recovery-20261214", parent_commit_sha=t1_sha,
+                pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(seen_payload["workspace_ref"], t1_sha)
+            new_sha = res["commit_sha"]
+            # Verify parent IS t1_sha (clean fast-forward mergeable onto trial/recovery-20261214!) and main untouched!
+            self.assertEqual(_git(remote, "rev-parse", f"{new_sha}^"), t1_sha)
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/main"), main_sha)
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), new_sha)
+
+    def test_oracle_threads_base_branch_to_workspace_ref(self) -> None:
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
+        captured: dict = {}
+
+        class _OracleAgent:
+            def call_and_wait(self, payload: dict, max_wait_s: float = 330.0) -> dict:
+                captured.update(payload)
+                return {"state": "failed", "error": "stop_after_capture"}
+
+        with mock.patch("sov_qa.oracle.load_required_skill", return_value="skill"):
+            res = run_oracle(
+                repo_slug="sovereignworks/sov-canary", uat_url="http://127.0.0.1:18999",
+                enrolled=enrolled, agent=_OracleAgent(), base_branch="trial/recovery-20261214",  # type: ignore[arg-type]
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(captured["workspace_ref"], "trial/recovery-20261214")
+
+
+if __name__ == "__main__":
+    unittest.main()

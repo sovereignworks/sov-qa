@@ -82,6 +82,7 @@ class _FakeGH:
 
     def create_pr(self, owner: str, short: str, **kw: Any) -> dict[str, Any]:
         self.created_prs.append(dict(kw))
+        self.pr = {"number": 42, "head": {"ref": kw.get("head", "")}, "base": {"ref": kw.get("base", "main")}}
         return {"number": 42, "html_url": f"https://github.com/{owner}/{short}/pull/42"}
 
     def add_labels(self, owner: str, short: str, num: int, labels: list[str]) -> None:

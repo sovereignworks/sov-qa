@@ -22,6 +22,7 @@ from .http_util import (
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
+    assert_isolated_deploy_config,
     check_changed_paths,
     load_deploy_config,
     load_enrolled_repos,
@@ -290,17 +291,35 @@ def _deploy_or_reconcile_live(
     return False, smoke_rc, smoke_out, None
 
 
+def _validate_ship_target(pr: dict, *, expected_base_branch: str, deploy_config_override: dict | None, head_sha: str) -> dict | None:
+    actual_base = str((pr.get("base") or {}).get("ref") or "")
+    if (expected_base_branch != "main" or "base" in pr) and actual_base != expected_base_branch:
+        return {"ok": False, "delivered": False, "reason": "pr_base_branch_mismatch", "expected_base_branch": expected_base_branch, "actual_base_branch": actual_base, "head_sha": head_sha}
+    if expected_base_branch == "main":
+        return None
+    if deploy_config_override is None:
+        return {"ok": False, "delivered": False, "reason": "isolated_mode_requires_trusted_deploy_override", "expected_base_branch": expected_base_branch, "head_sha": head_sha}
+    try:
+        assert_isolated_deploy_config(deploy_config_override)
+    except PermissionError as exc:
+        return {"ok": False, "delivered": False, "reason": str(exc), "expected_base_branch": expected_base_branch, "head_sha": head_sha}
+    return None
+
+
 def ship_pr(
     *, repo_slug: str, pr_number: int, enrolled: dict, gh: GitHubClient, mirror_dir: str | Path,
     required_checks: dict[str, set[int]], agile: AgileClient | None = None, story_id: str | None = None,
     review_id: str | None = None, merge_cmd: list[str] | None = None, deploy_config_override: dict | None = None,
     provenance_dir: str | Path | None = None, use_merge_queue: bool = False,
     merge_queue_timeout_s: float = 300.0, merge_queue_poll_s: float = 5.0,
+    expected_base_branch: str = "main",
 ) -> dict:
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
     full_repo, pr = f"{owner}/{short}", gh.get_pr(owner, short, pr_number)
     head_sha = validate_sha(str(pr["head"]["sha"]))
+    if target_err := _validate_ship_target(pr, expected_base_branch=expected_base_branch, deploy_config_override=deploy_config_override, head_sha=head_sha):
+        return target_err
     resolved_story = story_id or extract_story_id(str(pr.get("body") or ""))
 
     check_changed_paths(gh.list_pr_files(owner, short, pr_number))

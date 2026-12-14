@@ -258,14 +258,14 @@ def _apply_and_capture_patch(
 def _build_author_call_payload(
     *, prompt: str, short: str, full_repo: str, branch: str, base_branch: str, story_id: str,
     pr_number: int | None, prior_patch: str, prior_base_sha: str, select: dict | None,
-    parent_commit_sha: str = "",
+    parent_commit_sha: str = "", reparent_onto_base: bool = False,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "prompt": prompt,
         "input_tiers": ["external_ok"],
         "writable_workspace": True,
         "workspace_repo": short,
-        "workspace_ref": prior_base_sha or (branch if pr_number is not None else (parent_commit_sha or base_branch)),
+        "workspace_ref": prior_base_sha or (parent_commit_sha if (reparent_onto_base and parent_commit_sha) else (branch if pr_number is not None else (parent_commit_sha or base_branch))),
         "target_repo": full_repo,
         "target_branch": branch,
         "story_id": story_id,
@@ -339,18 +339,25 @@ def _verify_test_coverage(
 def _checkout_author_worktree(
     tmp: str, short: str, mirror_dir: str | Path, push_url: str, *, branch: str, base_branch: str,
     pr_number: int | None, pinned_parent: str, prior_base_sha: str, run: dict, git_token: str | None,
-) -> tuple[Path, str, str, str]:
+    reparent_onto_base: bool = False,
+) -> tuple[Path, str, str, str, str]:
     work = Path(tmp) / short
     _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-    fetch_specs = [*([] if pr_number is None else [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]), *([] if not pinned_parent else [f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"])]
+    fetch_specs = [
+        *([] if pr_number is None else [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]),
+        *([] if (not pinned_parent and base_branch == "main") else [f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"]),
+    ]
     if fetch_specs:
         _run_git(work, ["fetch", push_url, *fetch_specs], git_token=git_token)
-    default_ref = f"origin/{branch}" if pr_number is not None else (pinned_parent or f"origin/{base_branch}")
+    reparent = bool(reparent_onto_base and pr_number is not None and pinned_parent)
+    old_branch_sha = validate_sha(_run_git(work, ["rev-parse", f"origin/{branch}"]).strip()) if reparent else ""
+    default_ref = (pinned_parent if reparent else f"origin/{branch}") if pr_number is not None else (pinned_parent or f"origin/{base_branch}")
     run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
-    _run_git(work, ["checkout", "-B", branch, prior_base_sha or (run_base_sha or default_ref if pr_number is not None else (pinned_parent or run_base_sha or default_ref))])
+    target_ref = prior_base_sha or (pinned_parent if reparent else (run_base_sha or default_ref if pr_number is not None else (pinned_parent or run_base_sha or default_ref)))
+    _run_git(work, ["checkout", "-B", branch, target_ref])
     base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
     main_base_sha = pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
-    return work, base_sha, main_base_sha, run_base_sha
+    return work, base_sha, main_base_sha, run_base_sha, (old_branch_sha or base_sha)
 
 
 def author_story(
@@ -374,6 +381,7 @@ def author_story(
     parent_commit_sha: str = "",
     branch_name: str = "",
     require_red_green: bool = False,
+    reparent_onto_base: bool = False,
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run deterministic gates locally, then commit/push/PR."""
     if execution_mode not in EXECUTION_MODES:
@@ -384,6 +392,11 @@ def author_story(
     validate_branch(base_branch)
     pinned_parent = validate_sha(parent_commit_sha) if parent_commit_sha else ""
     branch = validate_branch(branch_name or f"story/{story_id[:12]}")
+    if gh is not None and pr_number is not None and hasattr(gh, "get_pr"):
+        cur_pr = gh.get_pr(owner, short, pr_number)
+        actual_base = str((cur_pr.get("base") or {}).get("ref") or "")
+        if (base_branch != "main" or "base" in cur_pr) and actual_base != base_branch:
+            raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual_base or '<missing>'}")
     skill_text = load_required_skill(SKILLS_DIR / "author.md")
     feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
     usage_calls: list[dict] = []
@@ -396,7 +409,7 @@ def author_story(
         call_payload = _build_author_call_payload(
             prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
             story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
-            select=select, parent_commit_sha=pinned_parent,
+            select=select, parent_commit_sha=pinned_parent, reparent_onto_base=reparent_onto_base,
         )
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
@@ -414,10 +427,10 @@ def author_story(
         brief_out = extract_decision_brief(str(run.get("answer") or "")) if execution_mode == "architect_direct" else ""
 
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
-            work, base_sha, main_base_sha, run_base_sha = _checkout_author_worktree(
+            work, base_sha, main_base_sha, run_base_sha, lease_sha = _checkout_author_worktree(
                 tmp, short, mirror_dir, push_url, branch=branch, base_branch=base_branch,
                 pr_number=pr_number, pinned_parent=pinned_parent, prior_base_sha=prior_base_sha,
-                run=run, git_token=gh.token if gh is not None else None,
+                run=run, git_token=gh.token if gh is not None else None, reparent_onto_base=reparent_onto_base,
             )
             cfg = load_program_config(work)
             actual_files, combined_patch = _apply_and_capture_patch(
@@ -464,7 +477,7 @@ def author_story(
                 last_error, feedback, prior_patch, prior_base_sha = cov_err, cov_fb, combined_patch, base_sha
                 continue
 
-            lease = f"--force-with-lease=refs/heads/{branch}:{base_sha}" if pr_number is not None else "--force-with-lease"
+            lease = f"--force-with-lease=refs/heads/{branch}:{lease_sha}" if pr_number is not None else "--force-with-lease"
             _run_git(work, ["push", lease, push_url, f"HEAD:refs/heads/{branch}"], git_token=gh.token if gh is not None else None)
 
         pr_url = ""

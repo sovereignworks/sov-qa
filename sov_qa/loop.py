@@ -155,34 +155,42 @@ def _matching_review(agile: AgileClient, story_id: str, head_sha: str, statuses:
     return None, None
 
 
-def _match_story_pr(cand: dict, branch_ref: str, full_repo: str) -> tuple[str, bool] | None:
+def _match_story_pr(
+    cand: dict, branch_ref: str, full_repo: str, *, expected_base_branch: str = "main",
+) -> tuple[str, bool, str] | None:
     head = cand.get("head") or {}
     head_repo = str(((head.get("repo") or {}).get("full_name")) or "").lower()
     head_sha = str(head.get("sha") or "")
     if str(head.get("ref") or "") != branch_ref or head_repo != full_repo or not head_sha:
         return None
+    actual_base = str((cand.get("base") or {}).get("ref") or "")
+    if (expected_base_branch != "main" or "base" in cand) and actual_base != expected_base_branch:
+        return None
     is_merged = bool(cand.get("merged_at") or cand.get("merged")) and bool(cand.get("merge_commit_sha"))
     if cand.get("state") == "closed" and not is_merged:
         return None
-    return head_sha, is_merged
+    return head_sha, is_merged, (actual_base or expected_base_branch)
 
 
-def recover_story_pr(gh: GitHubClient, agile: AgileClient, owner: str, short: str, story_id: str, *, branch_name: str = "") -> dict | None:
+def recover_story_pr(
+    gh: GitHubClient, agile: AgileClient, owner: str, short: str, story_id: str,
+    *, branch_name: str = "", base_branch: str = "main",
+) -> dict | None:
     """Single canonical PR + review recovery (handles both open PRs and post-merge mid-ship crashes)."""
     branch_ref, full_repo = (branch_name or f"story/{story_id[:12]}"), f"{owner}/{short}".lower()
     cands = list(gh.list_open_prs(owner, short, use_etag=False) or []) if hasattr(gh, "list_open_prs") else []
     if hasattr(gh, "list_prs_for_head"):
         cands.extend(gh.list_prs_for_head(owner, short, branch_ref, state="closed") or [])
     for cand in cands:
-        matched = _match_story_pr(cand, branch_ref, full_repo)
+        matched = _match_story_pr(cand, branch_ref, full_repo, expected_base_branch=base_branch)
         if matched is None:
             continue
-        head_sha, is_merged = matched
+        head_sha, is_merged, matched_base = matched
         statuses = ("approved", "open", "claimed") if is_merged else ("open", "claimed")
         rev_id, author_family = _matching_review(agile, story_id, head_sha, statuses)
         return {
             "ok": True, "pr_number": int(cand["number"]), "commit_sha": head_sha,
-            "review_id": rev_id, "merged": is_merged, "author_family": author_family,
+            "review_id": rev_id, "merged": is_merged, "author_family": author_family, "base_branch": matched_base,
         }
     return None
 
