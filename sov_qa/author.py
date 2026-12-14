@@ -359,11 +359,11 @@ def _ls_remote_head(mirror_dir: str | Path, push_url: str, branch: str, git_toke
 
 
 def _check_open_pr_branch_conflict(gh: GitHubClient | None, owner: str, short: str, branch: str, base_branch: str) -> str:
-    if gh is not None and hasattr(gh, "list_open_prs") and any(
+    if gh is not None and any(
         (c.get("head") or {}).get("ref") == branch
         and str(((c.get("head") or {}).get("repo") or {}).get("full_name") or "").lower() == f"{owner}/{short}".lower()
         and str((c.get("base") or {}).get("ref") or "") != base_branch
-        for c in (gh.list_open_prs(owner, short, use_etag=False) or [])
+        for c in ((gh.list_prs_for_head(owner, short, branch, state="open") if hasattr(gh, "list_prs_for_head") else (gh.list_open_prs(owner, short, use_etag=False) if hasattr(gh, "list_open_prs") else [])) or [])
     ):
         raise PermissionError(f"existing_open_pr_base_mismatch:branch={branch}:expected={base_branch}")
     return ""

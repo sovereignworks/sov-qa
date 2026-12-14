@@ -33,7 +33,7 @@ class _FakeGH:
         return list(self.prs)
 
     def list_prs_for_head(self, owner: str, short: str, head: str, state: str = "closed") -> list[dict]:
-        return []
+        return list(self.prs) if state == "open" else []
 
     def get_pr(self, owner: str, short: str, pr_number: int) -> dict:
         return dict(self.pr)
