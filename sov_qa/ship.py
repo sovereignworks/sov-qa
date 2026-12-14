@@ -272,14 +272,13 @@ def _deploy_or_reconcile_live(
     deploy_cfg: dict, *, merge_sha: str, full_repo: str, short: str, work_cwd: Path,
     reconciled_merge: bool, provenance_dir: str | Path | None,
 ) -> tuple[bool, int, str, dict | None]:
-    """Skip deploy on crash-reconciliation when receipt or SHA-verified smoke proves merge_sha is live; pause on ambiguity."""
+    """Require positive live SHA evidence (or receipt+smoke / explicit idempotent_deploy) on reconciled merge; pause if ambiguous."""
     if reconciled_merge:
         has_receipt = _has_deploy_receipt(provenance_dir, short, merge_sha)
         pre_rc, pre_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
-        sha_verified = pre_rc == 0 and (has_receipt or merge_sha[:12] in pre_out)
-        if sha_verified:
+        if pre_rc == 0 and (merge_sha[:12] in pre_out or has_receipt):
             return True, 0, pre_out, None
-        if has_receipt:
+        if not (bool(deploy_cfg.get("idempotent_deploy")) and not has_receipt):
             return False, pre_rc, pre_out, {"ok": False, "delivered": False, "reason": "ambiguous_deploy_state", "merge_sha": merge_sha, "exit_code": pre_rc, "output": pre_out}
     dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"])
     if dep_rc != 0:

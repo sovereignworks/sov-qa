@@ -240,6 +240,7 @@ def load_deploy_config(repo_dir: str | Path) -> dict | None:
         "smoke_cmd": smoke_cmd,
         "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)),
         "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
+        "idempotent_deploy": bool(data.get("idempotent_deploy", False)),
     }
 
 

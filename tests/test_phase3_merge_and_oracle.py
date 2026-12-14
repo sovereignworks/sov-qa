@@ -338,9 +338,10 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
                 return {"ok": True}
 
         gh = _MergedGH(
-            pr={"head": {"sha": head_sha}, "merged": True, "merge_commit_sha": merge_sha, "body": "Sov-Story-Id: st-ship-1"},
+            pr={"head": {"sha": head_sha}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-ship-1"},
             check_runs=green_runs,
         )
+        gh.merge_pr = lambda o, r, n, **_kw: gh.pr.update({"merged": True, "merge_commit_sha": merge_sha}) or {"merged": True, "sha": merge_sha}  # type: ignore[attr-defined]
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             count_file, live_sha_file, prov_dir = root / "deploy_count.txt", root / "live_sha.txt", root / "prov"
@@ -351,7 +352,7 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
                 f"cf = Path({str(count_file)!r}); cf.write_text(str(int(cf.read_text()) + 1)); "
                 f"Path({str(live_sha_file)!r}).write_text({merge_sha!r})"
             )
-            smoke_script = f"import sys; from pathlib import Path; sys.exit(0 if Path({str(live_sha_file)!r}).read_text().strip() == {merge_sha!r} else 1)"
+            smoke_script = f"import sys; from pathlib import Path; s = Path({str(live_sha_file)!r}).read_text().strip(); print(s[:12]); sys.exit(0 if s == {merge_sha!r} else 1)"
             cfg = {"environment": "uat", "deploy_cmd": [sys.executable, "-c", deploy_script], "smoke_cmd": [sys.executable, "-c", smoke_script], "deploy_timeout_s": 10.0, "smoke_timeout_s": 10.0}
 
             # 1) Twice with agile=None (Astra's exact repro): deploy runs ONCE, 2nd call reconciles via live smoke!
