@@ -58,6 +58,45 @@ def _init_budget_repo(root: Path, *, budget_text: str = _BASE_BUDGET) -> tuple[P
     return repo, _git(repo, "rev-parse", "HEAD")
 
 
+class _StubReviewGH:
+    def __init__(
+        self,
+        *,
+        base_sha: str,
+        head_sha: str,
+        patches: list[dict],
+        by_ref: dict[str, str | None] | None = None,
+        merge_base: str | None = None,
+    ) -> None:
+        self._base_sha, self._head_sha, self._patches = base_sha, head_sha, patches
+        self._by_ref, self._mb = by_ref or {}, merge_base
+        self.checks: list[dict] = []
+
+    def get_pr(self, owner: str, rname: str, number: int) -> dict:
+        return {
+            "number": number, "state": "open", "draft": False, "title": "Budget", "body": "",
+            "user": {"login": "sovworks-builder[bot]"},
+            "head": {"sha": self._head_sha, "ref": "feat/b"},
+            "base": {"sha": self._base_sha, "ref": "main"},
+        }
+
+    def list_pr_file_patches(self, owner: str, rname: str, number: int) -> list[dict]:
+        return self._patches
+
+    def list_pr_reviews(self, owner: str, rname: str, number: int) -> list[dict]:
+        return []
+
+    def get_merge_base_sha(self, owner: str, rname: str, b: str, h: str) -> str | None:
+        return self._mb
+
+    def get_file_content(self, owner: str, rname: str, path: str, *, ref: str) -> str | None:
+        return self._by_ref.get(ref)
+
+    def create_check_run(self, owner: str, rname: str, **kw: object) -> dict:
+        self.checks.append(kw)
+        return {"id": 1}
+
+
 class TestAdvisoryStatementBudgets(unittest.TestCase):
     def test_over_budget_total_and_file_are_advisory_while_protected_checks_still_hard_fail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -136,31 +175,6 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
 
             seen_prompts: list[str] = []
 
-            class _StubGH:
-                def __init__(self) -> None:
-                    self.checks: list[dict] = []
-
-                def get_pr(self, owner: str, rname: str, number: int) -> dict:
-                    return {
-                        "number": number, "state": "open", "draft": False, "title": "Budget bump", "body": "",
-                        "user": {"login": "sovworks-builder[bot]"},
-                        "head": {"sha": head, "ref": "feat/budget-bump"},
-                        "base": {"sha": base, "ref": "main"},
-                    }
-
-                def list_pr_file_patches(self, owner: str, rname: str, number: int) -> list[dict]:
-                    return [
-                        {"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+base_statements = 20"},
-                        {"filename": "app/mod.py", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+v_0 = 0"},
-                    ]
-
-                def list_pr_reviews(self, owner: str, rname: str, number: int) -> list[dict]:
-                    return []
-
-                def create_check_run(self, owner: str, rname: str, **kw: object) -> dict:
-                    self.checks.append(kw)
-                    return {"id": 1}
-
             class _StubAgent:
                 def call_and_wait(self, payload: dict) -> dict:
                     seen_prompts.append(str(payload.get("prompt") or ""))
@@ -169,7 +183,13 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
                         "answer": json.dumps({"verdict": "APPROVE", "summary": "reviewed growth", "findings": []}),
                     }
 
-            gh = _StubGH()
+            gh = _StubReviewGH(
+                base_sha=base, head_sha=head,
+                patches=[
+                    {"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+base_statements = 20"},
+                    {"filename": "app/mod.py", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+v_0 = 0"},
+                ],
+            )
             res = review_direct_pr(
                 repo_slug="sovereignworks/sov-canary", pr_number=12,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
@@ -262,32 +282,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
 
     def test_review_direct_fails_closed_on_missing_or_protected_budget_evidence(self) -> None:
         head_sha, base_sha = "c" * 40, "d" * 40
-
-        class _StubGH:
-            def __init__(self, *, head_toml: str | None) -> None:
-                self._head_toml = head_toml
-                self.checks: list[dict] = []
-
-            def get_pr(self, owner: str, rname: str, number: int) -> dict:
-                return {
-                    "number": number, "state": "open", "draft": False, "title": "Budget", "body": "",
-                    "user": {"login": "sovworks-builder[bot]"},
-                    "head": {"sha": head_sha, "ref": "feat/b"},
-                    "base": {"sha": base_sha, "ref": "main"},
-                }
-
-            def list_pr_file_patches(self, owner: str, rname: str, number: int) -> list[dict]:
-                return [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}]
-
-            def list_pr_reviews(self, owner: str, rname: str, number: int) -> list[dict]:
-                return []
-
-            def get_file_content(self, owner: str, rname: str, path: str, *, ref: str) -> str | None:
-                return _BASE_BUDGET if ref == base_sha else self._head_toml
-
-            def create_check_run(self, owner: str, rname: str, **kw: object) -> dict:
-                self.checks.append(kw)
-                return {"id": 1}
+        patch = [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}]
 
         class _NeverCalledAgent:
             def call_and_wait(self, payload: dict) -> dict:
@@ -297,15 +292,17 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
         # Missing head content -> fail closed!
         r_miss = review_direct_pr(
             repo_slug="sovereignworks/sov-canary", pr_number=1, enrolled=enrolled,
-            gh=_StubGH(head_toml=None), agent=_NeverCalledAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
+            gh=_StubReviewGH(base_sha=base_sha, head_sha=head_sha, patches=patch, by_ref={base_sha: _BASE_BUDGET, head_sha: None}, merge_base=base_sha),
+            agent=_NeverCalledAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
         )
         self.assertFalse(r_miss["approved"])
         self.assertEqual(r_miss["reason"], "gate_config_self_edit_requires_human_approval")
 
         # Protected key edit via GitHub contents API -> fail closed!
+        prot_toml = _BASE_BUDGET.replace("max_cognitive_complexity = 15", "max_cognitive_complexity = 30")
         r_prot = review_direct_pr(
             repo_slug="sovereignworks/sov-canary", pr_number=2, enrolled=enrolled,
-            gh=_StubGH(head_toml=_BASE_BUDGET.replace("max_cognitive_complexity = 15", "max_cognitive_complexity = 30")),
+            gh=_StubReviewGH(base_sha=base_sha, head_sha=head_sha, patches=patch, by_ref={base_sha: _BASE_BUDGET, head_sha: prot_toml}, merge_base=base_sha),
             agent=_NeverCalledAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
         )
         self.assertFalse(r_prot["approved"])
@@ -347,22 +344,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             mirror_root.mkdir()
             _git(root, "clone", "--bare", str(repo), str(mirror_root / "sov-canary.git"))
 
-            class _DivGH:
-                def get_pr(self, owner: str, rname: str, number: int) -> dict:
-                    return {
-                        "number": number, "state": "open", "draft": False, "title": "Div", "body": "",
-                        "user": {"login": "sovworks-builder[bot]"},
-                        "head": {"sha": pr_head, "ref": "feat/div"}, "base": {"sha": main_tip, "ref": "main"},
-                    }
-
-                def list_pr_file_patches(self, owner: str, rname: str, number: int) -> list[dict]:
-                    return [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+base_statements = 14"}]
-
-                def list_pr_reviews(self, owner: str, rname: str, number: int) -> list[dict]:
-                    return []
-
-                def create_check_run(self, owner: str, rname: str, **kw: object) -> dict:
-                    return {"id": 1}
+            div_patch = [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+base_statements = 14"}]
 
             class _DivAgent:
                 def call_and_wait(self, payload: dict) -> dict:
@@ -371,31 +353,48 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             res_div = review_direct_pr(
                 repo_slug="sovereignworks/sov-canary", pr_number=3,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
-                gh=_DivGH(), agent=_DivAgent(), author_family="google", mirror_root=mirror_root,  # type: ignore[arg-type]
+                gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch),
+                agent=_DivAgent(), author_family="google", mirror_root=mirror_root,  # type: ignore[arg-type]
             )
             self.assertTrue(res_div["ok"] and res_div["approved"])
             self.assertTrue(res_div["advisory_budget_edit"])
             self.assertEqual(res_div["statement_growth"]["base_ref"], base)
 
-            # 4. GitHub-API fallback (mirror_root=None) also uses merge-base SHA on divergent base tip
-            class _DivApiGH(_DivGH):
-                def get_merge_base_sha(self, owner: str, rname: str, b: str, h: str) -> str:
-                    return base
-
-                def get_file_content(self, owner: str, rname: str, path: str, *, ref: str) -> str:
-                    return _BASE_BUDGET if ref == base else _BASE_BUDGET.replace("base_statements = 8", "base_statements = 14")
-
+            # 4. GitHub-API fallback (mirror_root=None) resolves merge-base vs distinct main_tip and fails closed when unavailable
+            by_ref = {
+                base: _BASE_BUDGET,
+                main_tip: _BASE_BUDGET.replace("max_func_statements = 8", "max_func_statements = 9"),
+                pr_head: _BASE_BUDGET.replace("base_statements = 8", "base_statements = 14"),
+            }
             res_api = review_direct_pr(
                 repo_slug="sovereignworks/sov-canary", pr_number=4,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
-                gh=_DivApiGH(), agent=_DivAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
+                gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch, by_ref=by_ref, merge_base=base),
+                agent=_DivAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
             )
             self.assertTrue(res_api["ok"] and res_api["approved"] and res_api["advisory_budget_edit"])
+            res_nomb = review_direct_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=5,
+                enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
+                gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch, by_ref=by_ref, merge_base=None),
+                agent=_DivAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
+            )
+            self.assertFalse(res_nomb["approved"])
+            self.assertEqual(res_nomb["reason"], "gate_config_self_edit_requires_human_approval")
 
-            # 5. Git timeout while reading base sov_budget.toml degrades safely instead of aborting quality gate
+            # 5. Targeted git show timeout specifically on base sov_budget.toml degrades safely to statement_growth=None
             _git(repo, "checkout", "feat/div")
-            with mock.patch("sov_qa.ast_metrics.subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 20)):
+            real_run, hit_budget_show = subprocess.run, []
+
+            def _timeout_budget_show(cmd: list[str], *a: object, **kw: object) -> subprocess.CompletedProcess[object]:
+                if len(cmd) >= 3 and cmd[:2] == ["git", "show"] and str(cmd[2]).endswith(":sov_budget.toml"):
+                    hit_budget_show.append(cmd[2])
+                    raise subprocess.TimeoutExpired(cmd, 20)
+                return real_run(cmd, *a, **kw)  # type: ignore[call-overload]
+
+            with mock.patch("sov_qa.ast_metrics.subprocess.run", side_effect=_timeout_budget_show):
                 rep_to = check_quality_gate(repo, base_ref=base)
+            self.assertEqual(len(hit_budget_show), 1)
             self.assertTrue(rep_to["ok"], rep_to["violations"])
             self.assertIsNone(rep_to["statement_growth"])
 
