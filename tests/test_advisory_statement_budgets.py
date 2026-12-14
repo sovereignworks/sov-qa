@@ -373,10 +373,15 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
                 agent=_DivAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
             )
             self.assertTrue(res_api["ok"] and res_api["approved"] and res_api["advisory_budget_edit"])
+            by_ref_nomb = {
+                base: _BASE_BUDGET,
+                main_tip: by_ref[main_tip],
+                pr_head: by_ref[main_tip].replace("base_statements = 8", "base_statements = 14"),
+            }
             res_nomb = review_direct_pr(
                 repo_slug="sovereignworks/sov-canary", pr_number=5,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
-                gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch, by_ref=by_ref, merge_base=None),
+                gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch, by_ref=by_ref_nomb, merge_base=None),
                 agent=_DivAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
             )
             self.assertFalse(res_nomb["approved"])
