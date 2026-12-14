@@ -316,11 +316,6 @@ def ship_pr(
     if merge_err is not None or merge_sha is None:
         return merge_err or {"ok": False, "reason": "merge_failed", "head_sha": head_sha}
 
-    if reconciled_merge and _has_deploy_receipt(provenance_dir, short, merge_sha) and (
-        rec := _reconcile_existing_delivery(agile, story_id=resolved_story, review_id=review_id, full_repo=full_repo, pr_number=pr_number, head_sha=head_sha, merge_sha=merge_sha)
-    ):
-        return rec
-
     with tempfile.TemporaryDirectory(prefix="sov-ship-") as tmp:
         checkout = Path(tmp) / short
         if deploy_config_override is not None:

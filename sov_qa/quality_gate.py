@@ -81,7 +81,7 @@ def classify_oracle_failure(oracle_res: dict[str, Any]) -> tuple[str, bool, str]
     cu = oracle_res.get("contract_update")
     if isinstance(cu, dict) and cu.get("needs_human_review"):
         return "unreviewed_contract_amendment", False, "oracle_contract_needs_human_review"
-    blob = (str(oracle_res.get("summary") or "") + " " + json.dumps((oracle_res.get("freeze"), cu, oracle_res.get("defects")))).lower()
+    blob = (str(oracle_res.get("summary") or "") + " " + json.dumps((oracle_res.get("freeze"), oracle_res.get("replay"), cu, oracle_res.get("defects")))).lower()
     if any(m in blob for m in _ENV_OR_TEST_MARKERS):
         return "env_or_bad_test", False, str(oracle_res.get("summary") or "oracle_env_or_bad_test")[:300]
     repro = [d for d in (oracle_res.get("defects") or []) if _is_reproduced_defect(d)]

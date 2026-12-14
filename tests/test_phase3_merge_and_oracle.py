@@ -371,18 +371,23 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
             self.assertEqual(len(agile.deliveries), 1)
             self.assertEqual(r3["delivery_id"], r4["delivery_id"])
 
-            # 3) Ambiguous post-deploy state (receipt exists for merge_sha, live smoke wrong SHA) -> fail closed, 0 extra deploys!
+            # 3) Ambiguous post-deploy state (receipt exists for merge_sha, live smoke wrong SHA) -> fail closed even when Agile has an existing delivery!
             live_sha_file.write_text("wrong-sha", encoding="utf-8")
-            r5 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, deploy_config_override=cfg, provenance_dir=prov_dir)  # type: ignore[arg-type]
-            self.assertFalse(r5["ok"])
-            self.assertEqual(r5["reason"], "ambiguous_deploy_state")
+            for ag_kw in ({}, {"agile": agile, "story_id": "st-ship-1", "review_id": "rev-1"}):
+                r5 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=root, required_checks=req, deploy_config_override=cfg, provenance_dir=prov_dir, **ag_kw)  # type: ignore[arg-type]
+                self.assertFalse(r5["ok"])
+                self.assertEqual(r5["reason"], "ambiguous_deploy_state")
             self.assertEqual(int(count_file.read_text()), 1)
 
     def test_run_oracle_emits_pinned_failed_checks_on_live_failure(self) -> None:
+        hits = [0]
+
         class _H(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                body = b'{"ok": false}'
-                self.send_response(500)
+                hits[0] += 1
+                code = 200 if (self.path == "/flaky" and hits[0] == 1) else 500
+                body = b'{"ok": true}' if code == 200 else b'{"ok": false}'
+                self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -395,25 +400,49 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            class _OracleAgent:
-                def call_and_wait(self, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-                    return {
-                        "id": "orc-1", "state": "done", "family": "anthropic",
-                        "answer": json.dumps({
-                            "passed": False, "summary": "/broken returned 500",
-                            "qa_plan": {"checks": [{"name": "broken_endpoint", "method": "GET", "path": "/broken", "expect_status": 200}]},
-                            "defects": [{"title": "500 on /broken", "repro": "GET /broken", "expected": "200", "actual": "500"}],
-                        }),
-                    }
+            url = f"http://127.0.0.1:{srv.server_port}"
+            enrolled = {"owner": "sovereignworks", "external_product_repos": ("demo",)}
 
-            res = run_oracle(
-                repo_slug="sovereignworks/demo", uat_url=f"http://127.0.0.1:{srv.server_port}",
-                enrolled={"owner": "sovereignworks", "external_product_repos": ("demo",)}, agent=_OracleAgent(),  # type: ignore[arg-type]
-            )
-            self.assertTrue(res["ok"])
-            self.assertFalse(res["passed"])
-            self.assertEqual(len(res["failed_checks"]), 1)
-            self.assertEqual(res["failed_checks"][0]["path"], "/broken")
+            def _agent(payload_obj: dict[str, Any]) -> Any:
+                class _A:
+                    def call_and_wait(self, _p: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+                        return {"id": "orc-1", "state": "done", "family": "anthropic", "answer": json.dumps(payload_obj)}
+                return _A()
+
+            # 1) Live 500 -> pinned in failed_checks.
+            res = run_oracle(repo_slug="sovereignworks/demo", uat_url=url, enrolled=enrolled, agent=_agent({
+                "passed": False, "summary": "/broken returned 500",
+                "qa_plan": {"checks": [{"name": "broken_endpoint", "method": "GET", "path": "/broken", "expect_status": 200}]},
+                "defects": [{"title": "500 on /broken", "repro": "GET /broken", "expected": "200", "actual": "500"}],
+            }))
+            self.assertTrue(res["ok"] and not res["passed"])
+            self.assertEqual([c["path"] for c in res["failed_checks"]], ["/broken"])
+
+            # 2) Flaky freeze (run1=200, run2=500) -> pinned in failed_checks!
+            with tempfile.TemporaryDirectory() as td:
+                hits[0] = 0
+                flaky = run_oracle(repo_slug="sovereignworks/demo", uat_url=url, enrolled=enrolled, plan_out=Path(td) / "p.json", agent=_agent({
+                    "passed": True, "summary": "flaky", "defects": [],
+                    "qa_plan": {"checks": [{"name": "flaky_ep", "method": "GET", "path": "/flaky", "expect_status": 200}]},
+                }))
+                self.assertFalse(flaky["passed"])
+                self.assertEqual([c["path"] for c in flaky["failed_checks"]], ["/flaky"])
+
+                # 3) plan_out + contract + empty qa_plan MUST fail closed (replay_ok=False)!
+                cpath = Path(td) / "contract.json"
+                cpath.write_text(json.dumps({"version": 1, "oracles": [{"id": "O1", "name": "n", "detail": "d", "status": "active"}]}), encoding="utf-8")
+                empty_res = run_oracle(repo_slug="sovereignworks/demo", uat_url=url, enrolled=enrolled, plan_out=Path(td) / "e.json", oracle_contract_path=cpath, agent=_agent({
+                    "passed": True, "summary": "empty plan", "defects": [], "qa_plan": {"checks": []},
+                }))
+                self.assertFalse(empty_res["passed"])
+
+            # 4) No plan_out + malformed check (missing_path) -> preserved in replay -> classified env_or_bad_test!
+            bad_res = run_oracle(repo_slug="sovereignworks/demo", uat_url=url, enrolled=enrolled, agent=_agent({
+                "passed": False, "summary": "bad check",
+                "qa_plan": {"checks": [{"name": "bad", "expect_status": 200}]},
+                "defects": [{"title": "d", "repro": "GET /x", "expected": "200", "actual": "500"}],
+            }))
+            self.assertEqual(classify_oracle_failure(bad_res)[:2], ("env_or_bad_test", False))
         finally:
             srv.shutdown()
             srv.server_close()

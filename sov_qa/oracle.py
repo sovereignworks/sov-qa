@@ -356,16 +356,15 @@ def _oracle_payload(
 def _evaluate_oracle_checks(
     plan: dict, uat_url: str, *, plan_out: str | Path | None, uat_auth: dict[str, str] | None,
     contract_update: dict | None,
-) -> tuple[dict | None, bool, list[dict]]:
+) -> tuple[dict | None, dict | None, bool, list[dict]]:
     checks = plan.get("checks") or []
     freeze_res = freeze_qa_plan(plan, uat_url, Path(plan_out), uat_auth=uat_auth) if (plan_out and checks) else None
-    replay = freeze_res.get("run1") if freeze_res is not None else (replay_qa_plan(plan, uat_url, uat_auth=uat_auth) if checks else None)
-    replay_ok = bool(freeze_res["frozen"]) if (plan_out and freeze_res is not None) else (bool(replay["ok"]) if replay is not None else contract_update is not None)
-    failed = [
-        *(c for c, r in zip(checks, (replay or {}).get("results") or [], strict=False) if not r.get("ok")),
-        *((contract_update or {}).get("failed_checks") or []),
-    ]
-    return freeze_res, replay_ok, failed
+    replay = None if plan_out else (replay_qa_plan(plan, uat_url, uat_auth=uat_auth) if checks else None)
+    replay_ok = bool(freeze_res and freeze_res["frozen"]) if plan_out else (bool(replay["ok"]) if replay is not None else contract_update is not None)
+    runs = [r for r in ((freeze_res or {}).get("run1"), (freeze_res or {}).get("run2"), replay) if isinstance(r, dict)]
+    failed_idx = {i for r in runs for i, res in enumerate(r.get("results") or []) if not res.get("ok")}
+    failed = [*(checks[i] for i in sorted(failed_idx) if i < len(checks)), *((contract_update or {}).get("failed_checks") or [])]
+    return freeze_res, replay, replay_ok, failed
 
 
 def run_oracle(
@@ -444,7 +443,7 @@ def run_oracle(
         cpath, parsed["oracle_amendments"], uat_url=uat_url, uat_auth=uat_auth,
         call_id=str(run.get("id") or ""), deferred_story_codes=deferred_story_codes,
     ) if cpath is not None else None
-    freeze_res, replay_ok, failed_checks = _evaluate_oracle_checks(
+    freeze_res, replay_res, replay_ok, failed_checks = _evaluate_oracle_checks(
         parsed["qa_plan"], uat_url, plan_out=plan_out, uat_auth=uat_auth, contract_update=contract_update,
     )
     contract_ok = (bool(contract_update["eval_ok"]) and not bool(contract_update.get("needs_human_review"))) if contract_update is not None else True
@@ -476,7 +475,7 @@ def run_oracle(
 
     return {
         "ok": True, "passed": overall_pass, "call_id": run.get("id"), "family": run.get("family"),
-        "summary": parsed["summary"], "freeze": freeze_res, "defects": parsed["defects"],
+        "summary": parsed["summary"], "freeze": freeze_res, "replay": replay_res, "defects": parsed["defects"],
         "failed_checks": failed_checks, "oracle_amendments": parsed["oracle_amendments"],
         "contract_update": contract_update, "filed_feedback_stories": filed_stories,
     }
