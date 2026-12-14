@@ -131,6 +131,19 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             r_nb = ship_pr(repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_nb, mirror_dir=td, required_checks=req, expected_base_branch="main")  # type: ignore[arg-type]
             self.assertEqual(r_nb["reason"], "pr_base_branch_mismatch")
             self.assertEqual(gh_nb.merge_calls, 0)
+            # Merge-queue polling MUST reject a PR whose base is retargeted to main during enqueue/poll!
+            dep_marker = td / "mq_deployed.txt"
+            gh_mq = _FakeGH({"number": 6, "node_id": "PR_MQ_1", "state": "open", "head": {"sha": "a" * 40}, "base": {"ref": "trial/recovery-20261214"}, "body": ""})
+            gh_mq.enqueue_pr = lambda _nid, expected_head_oid="": gh_mq.pr.update({"base": {"ref": "main"}, "merged": True, "merge_commit_sha": "b" * 40})  # type: ignore[attr-defined]
+            gh_mq.dequeue_pr = lambda _nid: None  # type: ignore[attr-defined]
+            r_mq = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_mq, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214", use_merge_queue=True,
+                merge_queue_poll_s=0.01, deploy_config_override={"environment": "disp", "deploy_cmd": ["python3", "-c", f"open({str(dep_marker)!r},'w').write('x')"], "smoke_cmd": ["/bin/true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0},
+            )
+            self.assertFalse(r_mq["ok"])
+            self.assertEqual(r_mq["reason"], "merge_queue_failed")
+            self.assertFalse(dep_marker.exists())
             with self.assertRaises(PermissionError):
                 author_story(
                     {"id": "st-nobase", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",
@@ -292,6 +305,24 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
                     pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
                 )
             self.assertIn("stale info", str(ctx_lease.exception))
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), old_res["commit_sha"])
+
+            # Retargeting PR base to main DURING authoring MUST fail closed BEFORE git push!
+            gh_ret = _FakeGH({"number": 42, "head": {"sha": old_res["commit_sha"]}, "base": {"ref": "trial/recovery-20261214"}})
+
+            class _RetargetAgent:
+                def call_and_wait(self, payload: dict) -> dict:
+                    gh_ret.pr["base"] = {"ref": "main"}
+                    return {"id": "call-ret-1", "state": "done", "workspace_base_sha": t1_sha, "workspace_patch": resolved_patch, "changed_files": ["app.py", "tests/test_app.py"]}
+
+            with self.assertRaises(PermissionError):
+                author_story(
+                    {"id": "st-conflict", "title": "TRIAL-A Retargeted", "body": "Combine both changes"},
+                    repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),
+                    enrolled=enrolled, agent=_RetargetAgent(), gh=gh_ret,  # type: ignore[arg-type]
+                    base_branch="trial/recovery-20261214", parent_commit_sha=t1_sha,
+                    pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
+                )
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), old_res["commit_sha"])
 
             # Valid current PR head lease succeeds and re-parents cleanly onto t1_sha

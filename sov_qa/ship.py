@@ -104,9 +104,15 @@ def _checkout_sha(
             subprocess.run([*g, "checkout", "--detach", "FETCH_HEAD"], cwd=str(dest), env=env, check=True, capture_output=True, text=True, timeout=60)
 
 
-def _enqueue_and_wait(gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str, *, timeout_s: float = 300.0, poll_s: float = 5.0) -> str | None:
-    node_id = str(pr.get("node_id") or "")
-    if not node_id:
+def _pr_matches_target(cur: dict, head_sha: str, expected_base_branch: str) -> bool:
+    return (str((cur.get("head") or {}).get("sha") or ""), str((cur.get("base") or {}).get("ref") or "")) == (head_sha, expected_base_branch)
+
+
+def _enqueue_and_wait(
+    gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str,
+    *, expected_base_branch: str = "main", timeout_s: float = 300.0, poll_s: float = 5.0,
+) -> str | None:
+    if not (node_id := str(pr.get("node_id") or "")):
         return None
     gh.enqueue_pr(node_id, expected_head_oid=head_sha)
     merged_sha: str | None = None
@@ -114,11 +120,10 @@ def _enqueue_and_wait(gh: GitHubClient, owner: str, short: str, pr_number: int, 
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             cur = gh.get_pr(owner, short, pr_number)
-            if str((cur.get("head") or {}).get("sha") or "") != head_sha:
+            if not _pr_matches_target(cur, head_sha, expected_base_branch):
                 return None
             if cur.get("merged") and cur.get("merge_commit_sha"):
-                merged_sha = validate_sha(str(cur["merge_commit_sha"]))
-                return merged_sha
+                return (merged_sha := validate_sha(str(cur["merge_commit_sha"])))
             if cur.get("state") == "closed":
                 return None
             time.sleep(poll_s)
@@ -133,9 +138,9 @@ def _enqueue_and_wait(gh: GitHubClient, owner: str, short: str, pr_number: int, 
 
 def _merge_via_queue(
     gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str,
-    *, timeout_s: float, poll_s: float,
+    *, expected_base_branch: str = "main", timeout_s: float, poll_s: float,
 ) -> tuple[str | None, dict | None]:
-    return (mq_sha, None) if (mq_sha := _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, timeout_s=timeout_s, poll_s=poll_s)) else (None, {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha})
+    return (mq_sha, None) if (mq_sha := _enqueue_and_wait(gh, owner, short, pr_number, pr, head_sha, expected_base_branch=expected_base_branch, timeout_s=timeout_s, poll_s=poll_s)) else (None, {"ok": False, "reason": "merge_queue_failed", "head_sha": head_sha})
 
 
 def _classify_merge_http_error(
@@ -198,18 +203,19 @@ def _merge_or_reconcile(
     gh: GitHubClient, owner: str, short: str, pr_number: int, pr: dict, head_sha: str, full_repo: str,
     mirror_dir: str | Path, *, required_checks: dict[str, set[int]], merge_cmd: list[str] | None,
     use_merge_queue: bool, merge_queue_timeout_s: float, merge_queue_poll_s: float,
+    expected_base_branch: str = "main",
 ) -> tuple[str | None, dict | None]:
     if pr.get("merged") and pr.get("merge_commit_sha"):
         return validate_sha(str(pr["merge_commit_sha"])), None
     if merge_cmd:
         return _run_merge_cmd(merge_cmd, head_sha, full_repo, mirror_dir)
     if use_merge_queue:
-        return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
+        return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, expected_base_branch=expected_base_branch, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
     try:
         merged = gh.merge_pr(owner, short, pr_number, sha=head_sha)
     except HttpClientError as exc:
         if exc.status in (405, 422) and "merge queue" in str(exc).lower():
-            return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
+            return _merge_via_queue(gh, owner, short, pr_number, pr, head_sha, expected_base_branch=expected_base_branch, timeout_s=merge_queue_timeout_s, poll_s=merge_queue_poll_s)
         if (classified := _classify_merge_http_error(gh, owner, short, pr_number, head_sha, required_checks, exc)) is not None:
             return None, classified
         raise
@@ -329,6 +335,7 @@ def ship_pr(
         gh, owner, short, pr_number, pr, head_sha, full_repo, mirror_dir,
         required_checks=required_checks, merge_cmd=merge_cmd, use_merge_queue=use_merge_queue,
         merge_queue_timeout_s=merge_queue_timeout_s, merge_queue_poll_s=merge_queue_poll_s,
+        expected_base_branch=expected_base_branch,
     )
     if merge_err is not None or merge_sha is None:
         return merge_err or {"ok": False, "reason": "merge_failed", "head_sha": head_sha}

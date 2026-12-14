@@ -474,11 +474,10 @@ def author_story(
             if set(safe_files) != set(actual_files):
                 raise PermissionError("working_tree_changed_unexpectedly")
             _run_git(work, ["add", "--", *safe_files])
-            parent_trailer = f"Sov-Parent-Sha: {pinned_parent}\n" if pinned_parent else ""
             _run_git(work, ["commit", "--no-gpg-sign", "-m", (
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
                 f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\n"
-                f"Sov-Execution-Mode: {execution_mode}\n{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
+                f"Sov-Execution-Mode: {execution_mode}\n{(parent_trailer := f'Sov-Parent-Sha: {pinned_parent}\n' if pinned_parent else '')}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
             )])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
             if pinned_parent:
@@ -492,6 +491,10 @@ def author_story(
                 last_error, feedback, prior_patch, prior_base_sha = cov_err, cov_fb, combined_patch, base_sha
                 continue
 
+            _preflight_pr_target(
+                gh, owner, short, pr_number, base_branch=base_branch, branch=branch,
+                mirror_dir=mirror_dir, push_url=push_url, pinned_parent=pinned_parent, reparent_onto_base=False,
+            )
             _run_git(work, ["push", f"--force-with-lease=refs/heads/{branch}:{lease_sha}" if pr_number is not None else "--force-with-lease", push_url, f"HEAD:refs/heads/{branch}"], git_token=gh.token if gh is not None else None)
 
         pr_url = ""
