@@ -219,6 +219,191 @@ class TestGateTamperGuard(unittest.TestCase):
         self.assertTrue(r3["approved"])
         self.assertEqual(gh_ok.checks[0]["conclusion"], "success")
 
+    def test_size_gate_allows_owner_workflow_pr_without_self_review_and_blocks_spoof_mixed_changed_and_ordinary_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, base = _init_repo(root)
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\non: [pull_request]\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            # Intentionally use non-owner git author text to prove git author text is never trusted
+            _git(repo, "commit", "--no-gpg-sign", "-m", "add ci workflow")
+            head = _git(repo, "rev-parse", "HEAD")
+
+            ev_file = root / "pr_event.json"
+            def _write_ev(*, action: str = "opened", sender: str = "markcromwell", pr_user: str = "markcromwell", head_sha: str = head, base_sha: str = base, head_repo: str = "sovereignworks/demo") -> None:
+                ev_file.write_text(json.dumps({
+                    "action": action,
+                    "sender": {"login": sender},
+                    "pull_request": {
+                        "number": 18,
+                        "user": {"login": pr_user},
+                        "head": {"sha": head_sha, "ref": "ci/factory-qa-gates", "repo": {"full_name": head_repo}},
+                        "base": {"sha": base_sha, "ref": "main", "repo": {"full_name": "sovereignworks/demo"}},
+                    },
+                }), encoding="utf-8")
+
+            base_env = {
+                "SOV_GATE_GUARD_BASE": base,
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_ACTOR": "markcromwell",
+                "GITHUB_EVENT_PATH": str(ev_file),
+                "GITHUB_TOKEN": "",
+            }
+
+            # 1. Owner-opened & owner-synchronized workflow-only PR passes with NO GITHUB_TOKEN / NO self-review
+            for act in ("opened", "synchronize"):
+                _write_ev(action=act)
+                with mock.patch.dict(os.environ, base_env, clear=False):
+                    rep = policy.check_size_gate(repo)
+                self.assertTrue(rep["ok"], f"{act} failed: {rep}")
+
+            # 2. GitHub Actions synthetic 2-parent merge commit (refs/pull/N/merge) also verifies exact base + pr head
+            _git(repo, "checkout", "-b", "pr-merge", base)
+            (repo / "unrelated.txt").write_text("base advance\n", encoding="utf-8")
+            _git(repo, "add", "unrelated.txt")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "advance base")
+            merge_base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "merge", "--no-ff", "--no-gpg-sign", head, "-m", "merge pr")
+            _write_ev(action="synchronize", head_sha=head, base_sha=merge_base)
+            with mock.patch.dict(os.environ, {**base_env, "SOV_GATE_GUARD_BASE": merge_base}, clear=False):
+                self.assertTrue(policy.check_size_gate(repo)["ok"])
+            _git(repo, "checkout", head)
+
+            # 3. Bot push onto owner PR (even if git author text is spoofed as markcromwell!) -> BLOCKED
+            (repo / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            subprocess.run(
+                ["git", "-c", "user.name=markcromwell", "-c", "user.email=markcromwell@users.noreply.github.com", "commit", "--no-gpg-sign", "-m", "bot spoof"],
+                cwd=str(repo), check=True, capture_output=True,
+            )
+            head2 = _git(repo, "rev-parse", "HEAD")
+            _write_ev(action="synchronize", sender="sovworks-builder[bot]", pr_user="markcromwell", head_sha=head2)
+            with mock.patch.dict(os.environ, {**base_env, "GITHUB_ACTOR": "sovworks-builder[bot]"}, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
+            # Human re-run of bot push (GITHUB_ACTOR=markcromwell, sender still bot) -> STILL BLOCKED
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
+            # Reopened event cannot bless a head -> BLOCKED
+            _write_ev(action="reopened", sender="markcromwell", pr_user="markcromwell", head_sha=head2)
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
+            # Changed head (event sha != checked-out HEAD) -> BLOCKED
+            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head)
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
+            # Missing attribution / fork PR -> BLOCKED
+            _write_ev(action="synchronize", sender="", pr_user="markcromwell", head_sha=head2)
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
+            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head2, head_repo="fork/demo")
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
+
+            # 4. Mixed protected edit (.github/workflows/ci.yml + sov_budget.toml) -> STILL BLOCKED
+            (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 9999\n", encoding="utf-8")
+            _git(repo, "add", "sov_budget.toml")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "mixed protected")
+            head3 = _git(repo, "rev-parse", "HEAD")
+            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head3)
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                rep_mixed = policy.check_size_gate(repo)
+            self.assertFalse(rep_mixed["ok"])
+            self.assertTrue(any("gate_config_self_edit_requires_human_approval" in v for v in rep_mixed["violations"]))
+
+            # 5. Ordinary size-gate violation still fails even on an owner workflow PR
+            _git(repo, "checkout", head)
+            (repo / "app.py").write_text("BLOB = '''" + ("\n" * 45) + "'''\n", encoding="utf-8")
+            _git(repo, "add", "app.py")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "ordinary violation")
+            head4 = _git(repo, "rev-parse", "HEAD")
+            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head4)
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                rep_ord = policy.check_size_gate(repo)
+            self.assertFalse(rep_ord["ok"])
+            self.assertTrue(any("inline_blob" in v for v in rep_ord["violations"]))
+            self.assertFalse(any("gate_config_self_edit_requires_human_approval" in v for v in rep_ord["violations"]))
+
+    def test_review_direct_pr_owner_workflow_activity_attribution_and_adversarial_blocks(self) -> None:
+        head_sha, old_sha = "a" * 40, "b" * 40
+        enrolled = {"owner": "sovereignworks", "direct_review_repos": ("sov-workflow",)}
+
+        class _StubGH:
+            def __init__(self, *, pr_user: str = "markcromwell", patches: list[dict], activities: list[dict] | Exception, head_repo: str = "sovereignworks/sov-workflow") -> None:
+                self._pr_user, self._patches, self._activities, self._head_repo = pr_user, patches, activities, head_repo
+                self.checks: list[dict] = []
+
+            def get_pr(self, owner: str, repo: str, number: int) -> dict:
+                return {
+                    "number": number, "state": "open", "draft": False, "title": "CI", "body": "",
+                    "user": {"login": self._pr_user},
+                    "head": {"sha": head_sha, "ref": "ci/factory-qa-gates", "repo": {"full_name": self._head_repo}},
+                    "base": {"sha": old_sha, "ref": "main", "repo": {"full_name": "sovereignworks/sov-workflow"}},
+                }
+
+            def list_pr_file_patches(self, owner: str, repo: str, number: int) -> list[dict]:
+                return self._patches
+
+            def list_pr_reviews(self, owner: str, repo: str, number: int) -> list[dict]:
+                return []
+
+            def list_repo_activities(self, owner: str, repo: str, *, ref: str = "", per_page: int = 30) -> list[dict]:
+                if isinstance(self._activities, Exception):
+                    raise self._activities
+                return self._activities
+
+            def create_check_run(self, owner: str, repo: str, **kw: object) -> dict:
+                self.checks.append(kw)
+                return {"id": 1}
+
+        class _StubAgent:
+            def __init__(self, verdict: str = "APPROVE") -> None:
+                self._verdict = verdict
+                self._idx = 0
+
+            def call_and_wait(self, payload: dict) -> dict:
+                fams = ("anthropic", "openai", "xai")
+                fam = fams[self._idx % len(fams)]
+                self._idx += 1
+                findings = [] if self._verdict == "APPROVE" else [{"severity": "high", "issue": "Broken CI step", "evidence": ".github/workflows/ci.yml:1 missing checkout"}]
+                return {
+                    "id": f"call-rev-{self._idx}", "state": "done", "family": fam,
+                    "answer": json.dumps({"verdict": self._verdict, "summary": "checked", "findings": findings}),
+                }
+
+        wf_patch = [{"filename": ".github/workflows/ci.yml", "previous_filename": "", "status": "added", "patch": "@@ -0,0 +1 @@\n+name: ci"}]
+        mixed_patch = wf_patch + [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+cap = 9999"}]
+        owner_act = [{"activity_type": "branch_creation", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "markcromwell"}}]
+
+        # 1. Owner workflow-only PR with matching owner branch activity -> runs independent cross-family review & approves
+        gh_ok = _StubGH(patches=wf_patch, activities=owner_act)
+        r_ok = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_ok, agent=_StubAgent("APPROVE"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
+        self.assertTrue(r_ok["approved"])
+        self.assertEqual(r_ok["reviewer_families"], ["anthropic"])
+        self.assertEqual(gh_ok.checks[0]["conclusion"], "success")
+
+        # 2. Independent reviewer rejection still blocks an owner workflow PR
+        gh_rej = _StubGH(patches=wf_patch, activities=owner_act)
+        r_rej = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_rej, agent=_StubAgent("CHANGES_REQUESTED"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
+        self.assertFalse(r_rej["approved"])
+        self.assertEqual(gh_rej.checks[0]["conclusion"], "action_required")
+
+        # 3. Adversarial blocks: later bot push, bot PR author, mixed protected edits, changed head, missing/error attribution, fork PR
+        blocked_cases = [
+            ("bot_later_push", _StubGH(patches=wf_patch, activities=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}}])),
+            ("bot_pr_author", _StubGH(pr_user="sovworks-builder[bot]", patches=wf_patch, activities=owner_act)),
+            ("mixed_protected", _StubGH(patches=mixed_patch, activities=owner_act)),
+            ("changed_head", _StubGH(patches=wf_patch, activities=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": old_sha, "actor": {"login": "markcromwell"}}])),
+            ("missing_activities", _StubGH(patches=wf_patch, activities=[])),
+            ("missing_actor", _StubGH(patches=wf_patch, activities=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {}}])),
+            ("api_error", _StubGH(patches=wf_patch, activities=RuntimeError("403"))),
+            ("fork_pr", _StubGH(patches=wf_patch, activities=owner_act, head_repo="fork/sov-workflow")),
+        ]
+        for label, gh_bad in blocked_cases:
+            res = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_bad, agent=_StubAgent("APPROVE"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
+            self.assertFalse(res["approved"], label)
+            self.assertEqual(res["reason"], "gate_config_self_edit_requires_human_approval", label)
+
 
 if __name__ == "__main__":
     unittest.main()

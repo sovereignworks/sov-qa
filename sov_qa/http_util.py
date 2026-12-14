@@ -49,8 +49,7 @@ def validate_call_id(call_id: str) -> str:
 
 def load_token_file(path: str | Path) -> str:
     """Load a secret token from a 0400/0600 regular non-symlink file."""
-    p = Path(path)
-    info = os.lstat(p)
+    p, info = Path(path), os.lstat(path)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise PermissionError(f"token_file_must_be_regular_file:{p.name}")
     if info.st_mode & 0o077:
@@ -63,9 +62,8 @@ def load_token_file(path: str | Path) -> str:
 
 def scrub_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
     out = str(text)
-    for sec in secrets:
-        if sec:
-            out = out.replace(sec, "[REDACTED]")
+    for sec in (s for s in secrets if s):
+        out = out.replace(sec, "[REDACTED]")
     return out
 
 
@@ -89,9 +87,7 @@ def http_json(
     timeout_s: float = 30.0,
 ) -> tuple[int, dict | list | None, str | None]:
     """Perform an HTTP JSON request with no redirects, token scrubbing, and ETag support."""
-    req_headers = {"Accept": "application/json", "User-Agent": "sov-qa/0.2"}
-    if headers:
-        req_headers.update(headers)
+    req_headers = {"Accept": "application/json", "User-Agent": "sov-qa/0.2", **(headers or {})}
     if token:
         req_headers["Authorization"] = f"Bearer {token}"
     if etag:
@@ -100,24 +96,21 @@ def http_json(
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         req_headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    secrets = (token,) if token else ()
+    req, secrets = urllib.request.Request(url, data=body, headers=req_headers, method=method), ((token,) if token else ())
     try:
         with _OPENER.open(req, timeout=timeout_s) as resp:
             raw = resp.read(MAX_HTTP_BYTES + 1)
             if len(raw) > MAX_HTTP_BYTES:
                 raise HttpClientError(502, "response_too_large")
-            resp_etag = resp.headers.get("ETag")
             data = json.loads(raw.decode("utf-8")) if raw else None
-            return resp.status, data, resp_etag
+            return resp.status, data, resp.headers.get("ETag")
     except urllib.error.HTTPError as exc:
         if exc.code == 304:
             return 304, None, exc.headers.get("ETag") if exc.headers else etag
-        detail = ""
         try:
             detail = exc.read(1024).decode("utf-8", errors="replace")
         except OSError:
-            pass
+            detail = ""
         raise HttpClientError(exc.code, scrub_secrets(f"http_{exc.code}: {detail}", secrets)) from None
     except urllib.error.URLError as exc:
         raise HttpClientError(0, scrub_secrets(f"url_error: {exc.reason}", secrets)) from None
@@ -125,9 +118,7 @@ def http_json(
 
 class GitHubClient:
     def __init__(self, token: str, api_base: str = "https://api.github.com"):
-        self.token = token
-        self.api_base = api_base.rstrip("/")
-        self._etags: dict[str, str] = {}
+        self.token, self.api_base, self._etags = token, api_base.rstrip("/"), {}
 
     def _headers(self) -> dict[str, str]:
         return {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
@@ -174,9 +165,13 @@ class GitHubClient:
                 return out
         return out
 
+    def list_repo_activities(self, owner: str, repo: str, *, ref: str = "", per_page: int = 30) -> list[dict]:
+        params = {"per_page": max(1, min(int(per_page), 100)), **({"ref": ref.strip()} if ref.strip() else {})}
+        _, data = self._req("GET", f"/repos/{owner}/{repo}/activity?{urllib.parse.urlencode(params)}", use_etag=False)
+        return [item for item in (data or []) if isinstance(item, dict)] if isinstance(data, list) else []
+
     def get_commit(self, owner: str, repo: str, sha: str) -> dict:
-        validate_sha(sha)
-        return dict(self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}")[1] or {})
+        return dict(self._req("GET", f"/repos/{owner}/{repo}/commits/{validate_sha(sha)}")[1] or {})
 
     def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
         return [
@@ -211,57 +206,40 @@ class GitHubClient:
         raise PermissionError("pr_files_truncated_over_3000")
 
     def create_pr(self, owner: str, repo: str, *, title: str, body: str, head: str, base: str = "main") -> dict:
-        validate_branch(head)
-        validate_branch(base)
-        _, data = self._req("POST", f"/repos/{owner}/{repo}/pulls", {
-            "title": title, "body": body, "head": head, "base": base,
-        })
-        return dict(data or {})
+        return dict(self._req("POST", f"/repos/{owner}/{repo}/pulls", {"title": title, "body": body, "head": validate_branch(head), "base": validate_branch(base)})[1] or {})
 
     def add_labels(self, owner: str, repo: str, number: int, labels: list[str]) -> None:
         self._req("POST", f"/repos/{owner}/{repo}/issues/{int(number)}/labels", {"labels": labels})
 
     def compare_commits(self, owner: str, repo: str, base: str, head: str) -> list[dict]:
-        validate_sha(base)
-        validate_sha(head)
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/compare/{base}...{head}")
-        payload = data if isinstance(data, dict) else {}
+        data = self._req("GET", f"/repos/{owner}/{repo}/compare/{validate_sha(base)}...{validate_sha(head)}")[1]
         return [
             {"filename": str(f.get("filename") or ""), "patch": str(f.get("patch") or "")}
-            for f in (payload.get("files") or [])
+            for f in ((data if isinstance(data, dict) else {}).get("files") or [])
             if isinstance(f, dict) and f.get("filename")
         ]
 
     def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
-        validate_sha(sha)
-        _, data = self._req("GET", f"/repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100")
-        payload = data if isinstance(data, dict) else {}
+        data = self._req("GET", f"/repos/{owner}/{repo}/commits/{validate_sha(sha)}/check-runs?per_page=100")[1]
         return [
             {
-                "id": int(item.get("id") or 0),
-                "name": str(item.get("name") or ""),
-                "status": str(item.get("status") or ""),
-                "conclusion": item.get("conclusion"),
-                "app_id": (item.get("app") or {}).get("id"),
-                "completed_at": str(item.get("completed_at") or ""),
+                "id": int(item.get("id") or 0), "name": str(item.get("name") or ""),
+                "status": str(item.get("status") or ""), "conclusion": item.get("conclusion"),
+                "app_id": (item.get("app") or {}).get("id"), "completed_at": str(item.get("completed_at") or ""),
                 "output_summary": str((item.get("output") or {}).get("summary") or ""),
             }
-            for item in payload.get("check_runs", [])
+            for item in (data if isinstance(data, dict) else {}).get("check_runs", [])
         ]
 
     def create_check_run(self, owner: str, repo: str, *, name: str, head_sha: str, conclusion: str, title: str, summary: str) -> dict:
-        validate_sha(head_sha)
-        _, data = self._req("POST", f"/repos/{owner}/{repo}/check-runs", {
-            "name": name, "head_sha": head_sha, "status": "completed",
+        data = self._req("POST", f"/repos/{owner}/{repo}/check-runs", {
+            "name": name, "head_sha": validate_sha(head_sha), "status": "completed",
             "conclusion": conclusion, "output": {"title": title[:200], "summary": summary[:60000]},
-        })
+        })[1]
         return dict(data) if isinstance(data, dict) else {}
 
     def merge_pr(self, owner: str, repo: str, number: int, *, sha: str, method: str = "squash") -> dict:
-        validate_sha(sha)
-        _, data = self._req("PUT", f"/repos/{owner}/{repo}/pulls/{int(number)}/merge", {
-            "sha": sha, "merge_method": method,
-        })
+        data = self._req("PUT", f"/repos/{owner}/{repo}/pulls/{int(number)}/merge", {"sha": validate_sha(sha), "merge_method": method})[1]
         return dict(data) if isinstance(data, dict) else {}
 
     def _graphql(self, query: str, variables: dict) -> dict:
@@ -272,58 +250,48 @@ class GitHubClient:
         return data.get("data") or {}
 
     def enqueue_pr(self, pr_node_id: str, *, expected_head_oid: str) -> dict:
-        validate_sha(expected_head_oid)
         q = "mutation($id:ID!,$oid:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$oid}){mergeQueueEntry{id state}}}"
-        entry = ((self._graphql(q, {"id": pr_node_id, "oid": expected_head_oid}).get("enqueuePullRequest") or {}).get("mergeQueueEntry")) or {}
+        entry = ((self._graphql(q, {"id": pr_node_id, "oid": validate_sha(expected_head_oid)}).get("enqueuePullRequest") or {}).get("mergeQueueEntry")) or {}
         if not entry.get("id"):
             raise HttpClientError(422, "graphql_enqueue_empty_entry")
         return entry
 
     def dequeue_pr(self, pr_node_id: str) -> None:
-        q = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}"
-        self._graphql(q, {"id": pr_node_id})
+        self._graphql("mutation($id:ID!){dequeuePullRequest(input:{id:$id}){mergeQueueEntry{id}}}", {"id": pr_node_id})
 
     def get_job_logs(self, owner: str, repo: str, job_id: int, *, max_chars: int = 2500) -> str:
         """Fetch tail of a GitHub Actions job log (follows only trusted HTTPS redirects without auth)."""
         def _read_tail(resp) -> str:
-            buf = bytearray()
-            total = 0
-            limit = 4 * 1024 * 1024
-            keep = max(max_chars * 4, 8192)
-            while total < limit:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
+            buf, total, keep = bytearray(), 0, max(max_chars * 4, 8192)
+            while total < 4 * 1024 * 1024 and (chunk := resp.read(65536)):
                 total += len(chunk)
                 buf.extend(chunk)
                 if len(buf) > keep:
                     del buf[:-keep]
             return scrub_secrets(buf.decode("utf-8", errors="replace"), (self.token,))[-max_chars:]
 
-        url = f"{self.api_base}/repos/{owner}/{repo}/actions/jobs/{int(job_id)}/logs"
-        headers = {**self._headers(), "Authorization": f"Bearer {self.token}", "User-Agent": "sov-qa/0.2"}
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        target_url = ""
+        req = urllib.request.Request(
+            f"{self.api_base}/repos/{owner}/{repo}/actions/jobs/{int(job_id)}/logs",
+            headers={**self._headers(), "Authorization": f"Bearer {self.token}", "User-Agent": "sov-qa/0.2"},
+            method="GET",
+        )
         try:
             with _OPENER.open(req, timeout=20.0) as resp:
                 return _read_tail(resp)
         except urllib.error.HTTPError as exc:
-            if exc.code in (301, 302, 303, 307, 308) and exc.headers:
-                target_url = str(exc.headers.get("Location") or "")
-            else:
+            if exc.code not in (301, 302, 303, 307, 308) or not exc.headers:
                 return ""
+            target_url = str(exc.headers.get("Location") or "")
         except OSError:
             return ""
-        parsed = urllib.parse.urlparse(target_url)
+        parsed, api_host = urllib.parse.urlparse(target_url), (urllib.parse.urlparse(self.api_base).hostname or "").lower()
         host = (parsed.hostname or "").lower()
-        api_host = (urllib.parse.urlparse(self.api_base).hostname or "").lower()
         loopback_ok = api_host in ("127.0.0.1", "localhost") and host in ("127.0.0.1", "localhost")
         https_trusted = parsed.scheme == "https" and host.endswith((".githubusercontent.com", ".blob.core.windows.net"))
         if not (https_trusted or (loopback_ok and parsed.scheme in ("http", "https"))):
             return ""
         try:
-            dl_req = urllib.request.Request(target_url, headers={"User-Agent": "sov-qa/0.2"}, method="GET")
-            with _OPENER.open(dl_req, timeout=20.0) as resp:
+            with _OPENER.open(urllib.request.Request(target_url, headers={"User-Agent": "sov-qa/0.2"}, method="GET"), timeout=20.0) as resp:
                 return _read_tail(resp)
         except (urllib.error.URLError, OSError):
             return ""

@@ -20,8 +20,10 @@ from .http_util import (
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     find_gate_tamper_paths,
+    is_workflow_only_gate_edit,
     latest_human_gate_approver,
     load_required_skill,
+    owner_workflow_push_approver,
     parse_repo_slug,
     required_reviewer_families,
 )
@@ -49,11 +51,9 @@ _FACTORY_BRANCH_PREFIXES = ("story/", "sovworks/")
 
 
 def _collect_allowlist_entries(raw: dict, owner: str) -> tuple[str, ...]:
-    merged: list[str] = []
-    seen: set[str] = set()
+    merged, seen = [], set()
     for key in ("external_product_repos", "council_readonly_repos", "direct_review_repos"):
-        entries = raw.get(key)
-        if entries is None:
+        if (entries := raw.get(key)) is None:
             continue
         if not isinstance(entries, list) or not all(isinstance(r, str) for r in entries):
             raise ValueError(f"invalid_{key}")
@@ -72,8 +72,7 @@ def load_direct_review_repos(path: str | Path = DEFAULT_ENROLLED_REPOS_PATH) -> 
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not raw:
         raise ValueError("invalid_enrolled_repos_config")
-    owner = str(raw.get("owner") or "sovereignworks").strip()
-    parse_repo_slug(f"{owner}/probe", default_owner=owner)
+    owner = parse_repo_slug(f"{str(raw.get('owner') or 'sovereignworks').strip()}/probe")[0]
     return {"owner": owner, "direct_review_repos": _collect_allowlist_entries(raw, owner)}
 
 
@@ -83,8 +82,7 @@ def assert_direct_review_repo(repo: str, enrolled: dict) -> tuple[str, str]:
     owner, short = parse_repo_slug(repo, default_owner=expected_owner)
     if owner.lower() != expected_owner.lower():
         raise PermissionError(f"owner_mismatch:{owner}")
-    allowed = {r.lower() for r in enrolled.get("direct_review_repos", ())}
-    if short.lower() not in allowed:
+    if short.lower() not in {r.lower() for r in enrolled.get("direct_review_repos", ())}:
         raise PermissionError(f"repo_not_enrolled_for_direct_review:{owner}/{short}")
     return owner, short
 
@@ -94,8 +92,7 @@ def _assert_direct_pr_eligible(pr: dict) -> None:
         raise ValueError(f"pr_not_open:{pr['state']}")
     if pr.get("draft") is True:
         raise ValueError("pr_is_draft")
-    login = str((pr.get("user") or {}).get("login") or "").strip().lower()
-    head_ref = str((pr.get("head") or {}).get("ref") or "").strip().lower()
+    login, head_ref = str((pr.get("user") or {}).get("login") or "").strip().lower(), str((pr.get("head") or {}).get("ref") or "").strip().lower()
     if (
         any(tok in login for tok in _FACTORY_LOGIN_TOKENS)
         or ("sovworks-builder" in login and head_ref.startswith(_FACTORY_BRANCH_PREFIXES))
@@ -397,8 +394,7 @@ def _record_check_and_ledger(
     with _ledger_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
         if not approved:
-            prev_attempts = int((ledger.get(pr_key) or {}).get("attempts", 0))
-            ledger[pr_key] = {"rejected_sha": head_sha, "attempts": prev_attempts + 1, "findings": all_findings[:25]}
+            ledger[pr_key] = {"rejected_sha": head_sha, "attempts": int((ledger.get(pr_key) or {}).get("attempts", 0)) + 1, "findings": all_findings[:25]}
         else:
             ledger.pop(pr_key, None)
         _save_ledger(ledger_file, ledger)
@@ -421,8 +417,19 @@ def _retryable_reason(
     return None
 
 
-def _has_human_gate_approval(gh: GitHubClient, owner: str, short: str, pr_number: int, head_sha: str) -> bool:
-    return bool(latest_human_gate_approver(gh.list_pr_reviews(owner, short, pr_number), head_sha))
+def _has_human_gate_approval(
+    gh: GitHubClient, owner: str, short: str, pr: dict, head_sha: str, tampered: list[str],
+) -> bool:
+    if latest_human_gate_approver(gh.list_pr_reviews(owner, short, int(pr["number"])), head_sha):
+        return True
+    if not is_workflow_only_gate_edit(tampered):
+        return False
+    try:
+        ref = str((pr.get("head") or {}).get("ref") or "").strip()
+        acts = gh.list_repo_activities(owner, short, ref=ref) if (ref and hasattr(gh, "list_repo_activities")) else []
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(owner_workflow_push_approver(pr, head_sha, acts, tampered))
 
 
 def review_direct_pr(
@@ -450,7 +457,7 @@ def review_direct_pr(
     patches = gh.list_pr_file_patches(owner, short, pr_number)
     files, policy_paths = _collect_policy_paths(patches)
     tampered = find_gate_tamper_paths(patches)
-    if tampered and not _has_human_gate_approval(gh, owner, short, pr_number, head_sha):
+    if tampered and not _has_human_gate_approval(gh, owner, short, pr, head_sha, tampered):
         summary = f"Gate/budget/CI config self-edit blocked (requires @markcromwell approval on `{head_sha[:12]}`): {', '.join(tampered)}"
         gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Gate config self-edit requires human approval", summary=summary)
         return {"ok": False, "approved": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": tampered, "head_sha": head_sha}

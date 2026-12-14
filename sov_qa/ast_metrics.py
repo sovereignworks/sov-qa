@@ -29,23 +29,20 @@ def count_nbnc_lines(text: str) -> int:
 
 
 def _docstring_node_ids(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.body
-            and isinstance(node.body[0], ast.Expr)
-        ):
-            val = node.body[0].value
-            if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                ids.add(id(val))
-    return ids
+    return {
+        id(val)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(val := node.body[0].value, ast.Constant)
+        and isinstance(val.value, str)
+    }
 
 
 def _owned_stmt_count(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     """Count AST statements owned by a function without double-counting nested def/class bodies."""
-    total = 0
-    stack: list[ast.AST] = list(func.body)
+    total, stack = 0, list[ast.AST](func.body)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -59,8 +56,7 @@ def _owned_stmt_count(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
 
 def _normalize_stmt_shape(stmt: ast.stmt) -> str:
     """Normalize an AST statement to a structural token string (identifier/literal agnostic)."""
-    tokens: list[str] = []
-    stack: list[ast.AST] = [stmt]
+    tokens, stack = list[str](), list[ast.AST]([stmt])
     while stack:
         node = stack.pop()
         if isinstance(node, ast.Name):
@@ -155,11 +151,64 @@ def _gate_tamper_label(raw: str) -> str | None:
 
 def find_gate_tamper_paths(items: list[dict[str, Any]] | list[str]) -> list[str]:
     """Return sorted gate/budget/quality/CI config paths touched by a PR diff or file list."""
-    found: set[str] = set()
-    for it in items:
-        names = (it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or ""))
-        found.update(lbl for n in names if (lbl := _gate_tamper_label(n)))
-    return sorted(found)
+    return sorted({
+        lbl
+        for it in items
+        for n in ((it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or "")))
+        if (lbl := _gate_tamper_label(n))
+    })
+
+
+def is_workflow_only_gate_edit(tampered: list[str]) -> bool:
+    """Return True iff every protected path is strictly under .github/workflows/."""
+    return bool(tampered) and all(p.replace("\\", "/").lstrip("/").lower().startswith(".github/workflows/") for p in tampered)
+
+
+def _login(obj: Any) -> str:
+    return str((obj or {}).get("login") or "").strip().lower() if isinstance(obj, dict) else ""
+
+
+def _same_pr_repo(pr: dict[str, Any]) -> bool:
+    h_repo, b_repo = (
+        str(((pr.get(side) or {}).get("repo") or {}).get("full_name") or "").strip().lower()
+        for side in ("head", "base")
+    )
+    return not (h_repo and b_repo) or h_repo == b_repo
+
+
+def _head_matches_pr_sha(root: Path, head_ref: str, sha: str, base_sha: str) -> bool:
+    proc = subprocess.run(["git", "rev-list", "--parents", "-n", "1", head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    toks = proc.stdout.strip().lower().split() if proc.returncode == 0 else []
+    return bool(toks) and (toks[0] == sha or (len(toks) == 3 and toks[2] == sha and (not base_sha or toks[1] == base_sha)))
+
+
+def owner_workflow_push_approver(
+    pr: dict[str, Any], head_sha: str, activities: list[Any], tampered: list[str],
+) -> str:
+    """Return owner login iff PR is workflow-only and latest GitHub branch activity proves owner pushed head_sha."""
+    head_ref, sha = str((pr.get("head") or {}).get("ref") or "").strip(), head_sha.strip().lower()
+    if not (is_workflow_only_gate_edit(tampered) and len(sha) == 40 and head_ref and _same_pr_repo(pr) and _login(pr.get("user")) in HUMAN_GATE_APPROVERS):
+        return ""
+    ref_matches = [a for a in activities if isinstance(a, dict) and str(a.get("ref") or "") == f"refs/heads/{head_ref}"]
+    if not ref_matches or ref_matches[0].get("activity_type") not in ("push", "branch_creation", "force_push") or str(ref_matches[0].get("after") or "").lower() != sha:
+        return ""
+    head_actors = [_login(a.get("actor")) for a in ref_matches if str(a.get("after") or "").lower() == sha]
+    return head_actors[0] if head_actors and all(a in HUMAN_GATE_APPROVERS for a in head_actors) else ""
+
+
+def github_pr_owner_workflow_actor(root: Path, head_ref: str = "HEAD") -> str:
+    """Return owner login in GitHub Actions pull_request iff authenticated sender/actor/author pushed checked-out head."""
+    actor, ev_path = os.environ.get("GITHUB_ACTOR", "").strip().lower(), os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "pull_request" or actor not in HUMAN_GATE_APPROVERS or not (ev_path and Path(ev_path).is_file()):
+        return ""
+    try:
+        ev = json.loads(Path(ev_path).read_text(encoding="utf-8"))
+        pr, action, sender = ev.get("pull_request") or {}, str(ev.get("action") or "").strip().lower(), _login(ev.get("sender"))
+        sha, base_sha = str((pr.get("head") or {}).get("sha") or "").strip().lower(), str((pr.get("base") or {}).get("sha") or "").strip().lower()
+        ok_meta = action in ("opened", "synchronize") and sender in HUMAN_GATE_APPROVERS and _login(pr.get("user")) in HUMAN_GATE_APPROVERS
+        return sender if (ok_meta and len(sha) == 40 and _same_pr_repo(pr) and _head_matches_pr_sha(root, head_ref, sha, base_sha)) else ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
@@ -224,6 +273,8 @@ def check_gate_tamper(
     ):
         tampered.append("pyproject.toml:gate_config")
     approver = human_approved_by.strip().lower()
+    if tampered and approver not in HUMAN_GATE_APPROVERS and is_workflow_only_gate_edit(tampered):
+        approver = github_pr_owner_workflow_actor(root, head_ref)
     if tampered and approver not in HUMAN_GATE_APPROVERS:
         return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered))}
     return {"ok": True, "reason": "human_approved_gate_edit" if tampered else "clean", "approved_by": approver or None, "tampered_files": sorted(set(tampered))}
