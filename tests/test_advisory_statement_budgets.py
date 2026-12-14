@@ -12,7 +12,7 @@ from unittest import mock
 from sov_qa import policy
 from sov_qa.ast_metrics import check_gate_tamper, is_advisory_budget_only_toml_diff
 from sov_qa.author import _check_static_product_gates
-from sov_qa.quality_gate import check_quality_gate
+from sov_qa.quality_gate import check_quality_gate, summarize_git_statement_growth
 from sov_qa.review_direct import review_direct_pr
 
 _BASE_BUDGET = (
@@ -310,6 +310,72 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
         )
         self.assertFalse(r_prot["approved"])
         self.assertEqual(r_prot["reason"], "gate_config_self_edit_requires_human_approval")
+
+    def test_author_under_cap_growth_latin1_source_and_divergent_merge_base(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, base = _init_budget_repo(root)
+            # 1. Ordinary under-cap growth still emits statement_growth through author static gate
+            (repo / "app" / "mod.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+            ok_u, err_u, adv_u = _check_static_product_gates(repo, ["app/mod.py"], base_ref=base)
+            self.assertTrue(ok_u, err_u)
+            self.assertTrue(any("statement_growth: 2 -> 3 (delta +1" in w for w in adv_u))
+
+            # 2. Valid Latin-1 encoded Python source parses cleanly in git growth scan without UnicodeDecodeError
+            (repo / "app" / "mod.py").write_bytes(b"# -*- coding: latin-1 -*-\nx = 'caf\xe9'\ny = 2\nz = 3\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "latin1 source")
+            head_l1 = _git(repo, "rev-parse", "HEAD")
+            l1_rep = summarize_git_statement_growth(repo, base, head_l1)
+            assert l1_rep is not None
+            self.assertEqual(l1_rep["statement_growth"]["head_src_statements"], 3)
+
+            # 3. Divergent base tip changes a protected key while PR changes only advisory base_statements
+            _git(repo, "checkout", "-b", "feat/div", base)
+            (repo / "sov_budget.toml").write_text(_BASE_BUDGET.replace("base_statements = 8", "base_statements = 14"), encoding="utf-8")
+            _git(repo, "add", "sov_budget.toml")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "pr advisory budget only")
+            pr_head = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "checkout", "main")
+            (repo / "sov_budget.toml").write_text(_BASE_BUDGET.replace("max_func_statements = 8", "max_func_statements = 9"), encoding="utf-8")
+            _git(repo, "add", "sov_budget.toml")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "main protected change")
+            main_tip = _git(repo, "rev-parse", "HEAD")
+
+            mirror_root = root / "mirrors"
+            mirror_root.mkdir()
+            _git(root, "clone", "--bare", str(repo), str(mirror_root / "sov-canary.git"))
+
+            class _DivGH:
+                def get_pr(self, owner: str, rname: str, number: int) -> dict:
+                    return {
+                        "number": number, "state": "open", "draft": False, "title": "Div", "body": "",
+                        "user": {"login": "sovworks-builder[bot]"},
+                        "head": {"sha": pr_head, "ref": "feat/div"}, "base": {"sha": main_tip, "ref": "main"},
+                    }
+
+                def list_pr_file_patches(self, owner: str, rname: str, number: int) -> list[dict]:
+                    return [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+base_statements = 14"}]
+
+                def list_pr_reviews(self, owner: str, rname: str, number: int) -> list[dict]:
+                    return []
+
+                def create_check_run(self, owner: str, rname: str, **kw: object) -> dict:
+                    return {"id": 1}
+
+            class _DivAgent:
+                def call_and_wait(self, payload: dict) -> dict:
+                    return {"id": "call-div", "state": "done", "family": "anthropic", "answer": json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []})}
+
+            res_div = review_direct_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=3,
+                enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
+                gh=_DivGH(), agent=_DivAgent(), author_family="google", mirror_root=mirror_root,  # type: ignore[arg-type]
+            )
+            self.assertTrue(res_div["ok"] and res_div["approved"])
+            self.assertTrue(res_div["advisory_budget_edit"])
+            self.assertEqual(res_div["statement_growth"]["base_ref"], base)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from .policy import (
     parse_repo_slug,
     read_git_regular_file,
     required_reviewer_families,
+    resolve_merge_base,
     summarize_git_statement_growth,
 )
 from .review import (
@@ -475,7 +476,12 @@ def _filter_advisory_budget_tamper(
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     if len(base_sha) != 40:
         return tampered, False
-    base_txt = _read_pr_regular_file(gh, owner, short, mirror_root, base_sha, "sov_budget.toml")
+    cmp_base = (
+        resolve_merge_base(mirror_root / f"{short}.git", base_sha, head_sha)
+        if mirror_root and _mirror_has_commit(mirror_root, short, base_sha) and _mirror_has_commit(mirror_root, short, head_sha)
+        else base_sha
+    )
+    base_txt = _read_pr_regular_file(gh, owner, short, mirror_root, cmp_base, "sov_budget.toml")
     head_txt = _read_pr_regular_file(gh, owner, short, mirror_root, head_sha, "sov_budget.toml")
     if not is_advisory_budget_only_toml_diff(base_txt, head_txt):
         return tampered, False

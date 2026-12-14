@@ -202,6 +202,12 @@ def _check_static_product_gates(
         size_rep = check_size_gate(work)
     blocking, split_adv = split_gate_violations(list(size_rep["violations"]), execution_mode=execution_mode)
     advisory = [*list(size_rep.get("advisory_warnings") or []), *split_adv]
+    if isinstance(growth := size_rep.get("statement_growth"), dict):
+        advisory.insert(
+            0,
+            f"statement_growth: {growth['base_src_statements']} -> {growth['head_src_statements']} "
+            f"(delta {int(growth['delta']):+d}, caps {growth['base_statement_cap']} -> {growth['head_statement_cap']})",
+        )
     if blocking:
         return False, "size_gate_failed: " + "; ".join(blocking), advisory
     if findings := _collect_test_gate_findings(work, safe_files):

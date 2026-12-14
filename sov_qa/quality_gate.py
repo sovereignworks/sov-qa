@@ -26,6 +26,7 @@ from .ast_metrics import (
     latest_human_gate_approver,  # noqa: F401
     owner_workflow_push_approver,  # noqa: F401
     read_git_regular_file,
+    resolve_merge_base,
 )
 
 # Skipped anywhere (VCS / Python bytecode / tool caches).
@@ -431,9 +432,27 @@ def _is_skipped_git_rel(rel: str, exclude_paths: tuple[str, ...]) -> bool:
     return any(rel == ex or rel.startswith(ex + "/") for ex in exclude_paths)
 
 
+def _count_git_blob_statements(root: Path, ref: str, rel: str) -> tuple[bool, int]:
+    """Return (ok, stmt_count) for one git blob; ok=False only on git timeout/OS failure."""
+    try:
+        show = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=str(root), capture_output=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return False, 0
+    if show.returncode != 0:
+        return True, -1
+    try:
+        tree = ast.parse(show.stdout, filename=rel)
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+        return True, -1
+    return True, sum(1 for node in ast.walk(tree) if isinstance(node, ast.stmt))
+
+
 def _git_source_statements(root: Path, ref: str) -> tuple[dict[str, Any], int, dict[str, int]] | None:
     """Measure source Python statement counts and budget config directly from a git tree ref."""
-    ls = subprocess.run(["git", "ls-tree", "-r", "-z", ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
+    try:
+        ls = subprocess.run(["git", "ls-tree", "-r", "-z", ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if ls.returncode != 0:
         return None
     raw_cfg = read_git_regular_file(root, ref, "sov_budget.toml")
@@ -446,17 +465,13 @@ def _git_source_statements(root: Path, ref: str) -> tuple[dict[str, Any], int, d
         if "\t" not in entry:
             continue
         meta, rel = entry.split("\t", 1)
-        mode = meta.split(" ", 1)[0]
-        if mode not in ("100644", "100755") or _is_skipped_git_rel(rel, cfg["exclude_paths"]):
+        if meta.split(" ", 1)[0] not in ("100644", "100755") or _is_skipped_git_rel(rel, cfg["exclude_paths"]):
             continue
-        show = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
-        if show.returncode != 0:
-            continue
-        try:
-            tree = ast.parse(show.stdout, filename=rel)
-        except (SyntaxError, ValueError, RecursionError):
-            continue
-        file_stmts[rel] = sum(1 for node in ast.walk(tree) if isinstance(node, ast.stmt))
+        ok, cnt = _count_git_blob_statements(root, ref, rel)
+        if not ok:
+            return None
+        if cnt >= 0:
+            file_stmts[rel] = cnt
     return cfg, sum(file_stmts.values()), file_stmts
 
 
@@ -533,7 +548,8 @@ def _build_statement_growth(
 def summarize_git_statement_growth(repo_dir: str | Path, base_ref: str, head_ref: str) -> dict[str, Any] | None:
     """Compute advisory statement growth & warnings directly between two git refs (works on bare mirrors)."""
     root = Path(repo_dir).resolve()
-    base_res = _git_source_statements(root, base_ref)
+    cmp_base = resolve_merge_base(root, base_ref, head_ref)
+    base_res = _git_source_statements(root, cmp_base)
     head_res = _git_source_statements(root, head_ref)
     if base_res is None or head_res is None:
         return None
@@ -551,10 +567,31 @@ def summarize_git_statement_growth(repo_dir: str | Path, base_ref: str, head_ref
         if cnt > lim:
             advisory.append(f"file_stmt_cap_exceeded: {rel} has {cnt} stmts (limit {lim})")
     growth = _build_statement_growth(
-        base_ref=base_ref, base_cfg=base_cfg, base_total=base_total, base_files=base_files,
+        base_ref=cmp_base, base_cfg=base_cfg, base_total=base_total, base_files=base_files,
         head_cfg=head_cfg, head_total=head_total, head_files=head_files, advisory=advisory,
     )
     return {"statement_growth": growth, "advisory_warnings": advisory}
+
+
+def _compute_optional_growth(
+    root: Path,
+    base_ref: str | None,
+    cfg: dict[str, Any],
+    src_statements: int,
+    file_stmts: dict[str, int],
+    advisory: list[str],
+) -> dict[str, Any] | None:
+    if not base_ref:
+        return None
+    cmp_base = resolve_merge_base(root, base_ref, "HEAD")
+    base_res = _git_source_statements(root, cmp_base)
+    if base_res is None:
+        return None
+    base_cfg, base_total, base_files = base_res
+    return _build_statement_growth(
+        base_ref=cmp_base, base_cfg=base_cfg, base_total=base_total, base_files=base_files,
+        head_cfg=cfg, head_total=src_statements, head_files=file_stmts, advisory=advisory,
+    )
 
 
 def check_quality_gate(
@@ -598,13 +635,7 @@ def check_quality_gate(
     if run_format_check or cfg["enforce_format"]:
         violations.extend(run_ruff_format_check(root, targets=targets or None))
 
-    growth: dict[str, Any] | None = None
-    if base_ref and (base_res := _git_source_statements(root, base_ref)) is not None:
-        base_cfg, base_total, base_files = base_res
-        growth = _build_statement_growth(
-            base_ref=base_ref, base_cfg=base_cfg, base_total=base_total, base_files=base_files,
-            head_cfg=cfg, head_total=src_statements, head_files=file_stmts, advisory=advisory,
-        )
+    growth = _compute_optional_growth(root, base_ref, cfg, src_statements, file_stmts, advisory)
 
     cap_out = stmt_cap if cfg["mode"] == "capability_budget" else None
     return {

@@ -364,8 +364,12 @@ def read_git_regular_file(root: Path, ref: str, rel_path: str) -> str | None:
     return show.stdout if show.returncode == 0 else None
 
 
-def _resolve_merge_base(root: Path, base_ref: str, head_ref: str) -> str:
-    proc = subprocess.run(["git", "merge-base", base_ref, head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+def resolve_merge_base(root: Path, base_ref: str, head_ref: str) -> str:
+    """Resolve git merge-base between base_ref and head_ref (falls back to base_ref if unavailable)."""
+    try:
+        proc = subprocess.run(["git", "merge-base", base_ref, head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return base_ref
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else base_ref
 
 
@@ -373,7 +377,7 @@ def _is_git_advisory_budget_only_change(root: Path, base_ref: str, head_ref: str
     budget_rows = [(st, ps) for st, ps in diff_rows if any(p.replace("\\", "/").lstrip("/").lower() == "sov_budget.toml" for p in ps)]
     if len(budget_rows) != 1 or budget_rows[0][0] != "M" or budget_rows[0][1] != ["sov_budget.toml"]:
         return False
-    cmp_base = _resolve_merge_base(root, base_ref, head_ref)
+    cmp_base = resolve_merge_base(root, base_ref, head_ref)
     base_txt = read_git_regular_file(root, cmp_base, "sov_budget.toml")
     head_txt = read_git_regular_file(root, head_ref, "sov_budget.toml")
     return is_advisory_budget_only_toml_diff(base_txt, head_txt)
