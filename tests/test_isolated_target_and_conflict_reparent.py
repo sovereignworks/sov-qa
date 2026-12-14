@@ -116,6 +116,28 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             self.assertIn("live_deploy_forbidden_in_isolated_mode", r_live["reason"])
             self.assertEqual(gh3.merge_calls, 0)
 
+            # Empty isolated deploy override MUST fail closed BEFORE merge_pr is ever called
+            r_empty = ship_pr(
+                repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh3, mirror_dir=td,  # type: ignore[arg-type]
+                required_checks=req, expected_base_branch="trial/recovery-20261214", deploy_config_override={},
+            )
+            self.assertFalse(r_empty["delivered"])
+            self.assertIn("invalid_deploy_environment", r_empty["reason"])
+            self.assertEqual(gh3.merge_calls, 0)
+
+            # Missing PR base metadata MUST fail closed across recover_story_pr, author_story, and ship_pr even for main
+            gh_nb = _FakeGH({"number": 6, "state": "open", "head": {"ref": "story/st-nobase", "sha": "a" * 40, "repo": {"full_name": "sovereignworks/sov-canary"}}, "body": ""})
+            self.assertIsNone(recover_story_pr(gh_nb, _FakeAgile(), "sovereignworks", "sov-canary", "st-nobase", branch_name="story/st-nobase", base_branch="main"))  # type: ignore[arg-type]
+            r_nb = ship_pr(repo_slug="sovereignworks/sov-canary", pr_number=6, enrolled=enrolled, gh=gh_nb, mirror_dir=td, required_checks=req, expected_base_branch="main")  # type: ignore[arg-type]
+            self.assertEqual(r_nb["reason"], "pr_base_branch_mismatch")
+            self.assertEqual(gh_nb.merge_calls, 0)
+            with self.assertRaises(PermissionError):
+                author_story(
+                    {"id": "st-nobase", "title": "t", "body": "b"}, repo_slug="sovereignworks/sov-canary",
+                    mirror_dir=td, push_url="https://github.com/sovereignworks/sov-canary.git",
+                    enrolled=enrolled, agent=object(), gh=gh_nb, pr_number=6, base_branch="main",  # type: ignore[arg-type]
+                )
+
     def test_ship_pr_uses_trusted_override_ignoring_author_editable_deploy_toml(self) -> None:
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
         req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
@@ -244,7 +266,21 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
                     seen_payload.update(payload)
                     return {"id": "call-conf-1", "state": "done", "workspace_base_sha": t1_sha, "workspace_patch": resolved_patch, "changed_files": ["app.py", "tests/test_app.py"]}
 
-            gh = _FakeGH({"number": 42, "head": {"sha": s1_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            # Stale PR head lease (s1_sha behind old_res['commit_sha']) MUST be rejected so concurrent commits are never overwritten!
+            gh_stale = _FakeGH({"number": 42, "head": {"sha": s1_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            with self.assertRaises(RuntimeError) as ctx_lease:
+                author_story(
+                    {"id": "st-conflict", "title": "TRIAL-A Resolve conflict", "body": "Combine both changes"},
+                    repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),
+                    enrolled=enrolled, agent=_FakeAgent(), gh=gh_stale,  # type: ignore[arg-type]
+                    base_branch="trial/recovery-20261214", parent_commit_sha=t1_sha,
+                    pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
+                )
+            self.assertIn("stale info", str(ctx_lease.exception))
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), old_res["commit_sha"])
+
+            # Valid current PR head lease succeeds and re-parents cleanly onto t1_sha
+            gh = _FakeGH({"number": 42, "head": {"sha": old_res["commit_sha"]}, "base": {"ref": "trial/recovery-20261214"}})
             res = author_story(
                 {"id": "st-conflict", "title": "TRIAL-A Resolve conflict", "body": "Combine both changes"},
                 repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),

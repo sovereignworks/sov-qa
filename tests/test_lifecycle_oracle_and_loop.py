@@ -482,7 +482,7 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             prov_dir = root / "prov"
             gh = mock.Mock()
             gh.token = "tok"
-            gh.get_pr.return_value = {"head": {"sha": head_sha}, "body": "Sov-Story-Id: st-prov"}
+            gh.get_pr.return_value = {"base": {"ref": "main"}, "head": {"sha": head_sha}, "body": "Sov-Story-Id: st-prov"}
             gh.list_pr_files.return_value = ["app.py"]
             gh.list_check_runs.return_value = [
                 {"id": 1, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"},

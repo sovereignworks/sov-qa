@@ -339,7 +339,7 @@ def _verify_test_coverage(
 def _checkout_author_worktree(
     tmp: str, short: str, mirror_dir: str | Path, push_url: str, *, branch: str, base_branch: str,
     pr_number: int | None, pinned_parent: str, prior_base_sha: str, run: dict, git_token: str | None,
-    reparent_onto_base: bool = False,
+    reparent_onto_base: bool = False, expected_lease_sha: str = "",
 ) -> tuple[Path, str, str, str, str]:
     work = Path(tmp) / short
     _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
@@ -350,7 +350,6 @@ def _checkout_author_worktree(
     if fetch_specs:
         _run_git(work, ["fetch", push_url, *fetch_specs], git_token=git_token)
     reparent = bool(reparent_onto_base and pr_number is not None and pinned_parent)
-    old_branch_sha = validate_sha(_run_git(work, ["rev-parse", f"origin/{branch}"]).strip()) if reparent else ""
     run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
     candidates = (prior_base_sha, pinned_parent) if reparent else (
         (prior_base_sha, run_base_sha, f"origin/{branch}") if pr_number is not None else (prior_base_sha, pinned_parent, run_base_sha, f"origin/{base_branch}")
@@ -358,7 +357,21 @@ def _checkout_author_worktree(
     _run_git(work, ["checkout", "-B", branch, next(ref for ref in candidates if ref)])
     base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
     main_base_sha = pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
-    return work, base_sha, main_base_sha, run_base_sha, (old_branch_sha or base_sha)
+    return work, base_sha, main_base_sha, run_base_sha, (expected_lease_sha if reparent else base_sha)
+
+
+def _preflight_pr_target(
+    gh: GitHubClient | None, owner: str, short: str, pr_number: int | None, *,
+    base_branch: str, branch: str, mirror_dir: str | Path, push_url: str, reparent_onto_base: bool,
+) -> str:
+    cur_pr = gh.get_pr(owner, short, pr_number) if (gh is not None and pr_number is not None and hasattr(gh, "get_pr")) else None
+    if cur_pr is not None and (actual := str((cur_pr.get("base") or {}).get("ref") or "")) != base_branch:
+        raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual or '<missing>'}")
+    if not (reparent_onto_base and pr_number is not None):
+        return ""
+    if cur_pr is not None and (head_sha := str((cur_pr.get("head") or {}).get("sha") or "")):
+        return validate_sha(head_sha)
+    return validate_sha(_run_git(Path(mirror_dir), ["ls-remote", "--heads", push_url, branch], git_token=gh.token if gh is not None else None).split()[0])
 
 
 def author_story(
@@ -391,13 +404,13 @@ def author_story(
     validate_push_target(push_url, owner, short)
     full_repo, story_id = f"{owner}/{short}", str(story["id"])
     validate_branch(base_branch)
-    pinned_parent = validate_sha(parent_commit_sha) if parent_commit_sha else ""
-    branch = validate_branch(branch_name or f"story/{story_id[:12]}")
-    if gh is not None and pr_number is not None and hasattr(gh, "get_pr") and (cur_pr := gh.get_pr(owner, short, pr_number)) is not None and (base_branch != "main" or "base" in cur_pr) and (actual_base := str((cur_pr.get("base") or {}).get("ref") or "")) != base_branch:
-        raise PermissionError(f"pr_base_branch_mismatch:expected={base_branch}:actual={actual_base or '<missing>'}")
-    skill_text = load_required_skill(SKILLS_DIR / "author.md")
+    pinned_parent, branch = (validate_sha(parent_commit_sha) if parent_commit_sha else ""), validate_branch(branch_name or f"story/{story_id[:12]}")
+    reparent_lease_sha = _preflight_pr_target(
+        gh, owner, short, pr_number, base_branch=base_branch, branch=branch,
+        mirror_dir=mirror_dir, push_url=push_url, reparent_onto_base=reparent_onto_base,
+    )
+    skill_text, usage_calls = load_required_skill(SKILLS_DIR / "author.md"), []
     feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
-    usage_calls: list[dict] = []
 
     for round_idx in range(1, max_rounds + 1):
         prompt = _author_prompt(
@@ -429,6 +442,7 @@ def author_story(
                 tmp, short, mirror_dir, push_url, branch=branch, base_branch=base_branch,
                 pr_number=pr_number, pinned_parent=pinned_parent, prior_base_sha=prior_base_sha,
                 run=run, git_token=gh.token if gh is not None else None, reparent_onto_base=reparent_onto_base,
+                expected_lease_sha=reparent_lease_sha,
             )
             cfg = load_program_config(work)
             actual_files, combined_patch = _apply_and_capture_patch(

@@ -275,30 +275,30 @@ def _deploy_or_reconcile_live(
     """Require positive live SHA evidence (or receipt+smoke / explicit idempotent_deploy) on reconciled merge; pause if ambiguous."""
     if reconciled_merge:
         has_receipt = _has_deploy_receipt(provenance_dir, short, merge_sha)
-        pre_rc, pre_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
+        pre_rc, pre_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=float(deploy_cfg.get("smoke_timeout_s", 60.0)))
         sha_state = smoke_live_sha_state(pre_out, merge_sha)
         if pre_rc == 0 and (sha_state == "match" or (has_receipt and sha_state == "none")):
             return True, 0, pre_out, None
         if not (deploy_cfg.get("idempotent_deploy") is True and not has_receipt):
             return False, pre_rc, pre_out, {"ok": False, "delivered": False, "reason": "ambiguous_deploy_state", "merge_sha": merge_sha, "exit_code": pre_rc, "output": pre_out}
-    dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"])
+    dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=float(deploy_cfg.get("deploy_timeout_s", 120.0)))
     if dep_rc != 0:
         return False, dep_rc, dep_out, {"ok": False, "delivered": False, "reason": "deploy_failed", "merge_sha": merge_sha, "exit_code": dep_rc, "output": dep_out}
     _write_receipt_file(provenance_dir, f"{short}-{merge_sha[:12]}.deployed.json", {"repo": full_repo, "merge_sha": merge_sha, "deployed_at_utc": datetime.datetime.now(datetime.UTC).isoformat()})
-    smoke_rc, smoke_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
+    smoke_rc, smoke_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=float(deploy_cfg.get("smoke_timeout_s", 60.0)))
     return False, smoke_rc, smoke_out, None
 
 
 def _validate_ship_target(pr: dict, *, expected_base_branch: str, deploy_config_override: dict | None, head_sha: str) -> dict | None:
     actual_base = str((pr.get("base") or {}).get("ref") or "")
-    if (expected_base_branch != "main" or "base" in pr) and actual_base != expected_base_branch:
+    if actual_base != expected_base_branch:
         return {"ok": False, "delivered": False, "reason": "pr_base_branch_mismatch", "expected_base_branch": expected_base_branch, "actual_base_branch": actual_base, "head_sha": head_sha}
     if expected_base_branch != "main":
         if deploy_config_override is None:
             return {"ok": False, "delivered": False, "reason": "isolated_mode_requires_trusted_deploy_override", "expected_base_branch": expected_base_branch, "head_sha": head_sha}
         try:
             assert_isolated_deploy_config(deploy_config_override)
-        except PermissionError as exc:
+        except (PermissionError, ValueError) as exc:
             return {"ok": False, "delivered": False, "reason": str(exc), "expected_base_branch": expected_base_branch, "head_sha": head_sha}
     return None
 

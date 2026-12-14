@@ -339,7 +339,7 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
                 return {"ok": True}
 
         gh = _MergedGH(
-            pr={"head": {"sha": head_sha}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-ship-1"},
+            pr={"base": {"ref": "main"}, "head": {"sha": head_sha}, "merged": False, "merge_commit_sha": None, "body": "Sov-Story-Id: st-ship-1"},
             check_runs=green_runs,
         )
         gh.merge_pr = lambda o, r, n, **_kw: gh.pr.update({"merged": True, "merge_commit_sha": merge_sha}) or {"merged": True, "sha": merge_sha}  # type: ignore[attr-defined]

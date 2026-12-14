@@ -99,6 +99,7 @@ class CodexSprint1HardeningTests(unittest.TestCase):
             "merged": True,
             "merged_at": "2026-12-12T00:00:00Z",
             "merge_commit_sha": merge_sha,
+            "base": {"ref": "main"},
             "head": {"ref": f"story/{sid[:12]}", "sha": head_sha, "repo": {"full_name": "sovereignworks/sov-canary"}},
             "body": f"Sov-Story-Id: {sid}",
         }

@@ -185,8 +185,7 @@ def check_changed_paths(paths: list[str] | tuple[str, ...]) -> list[str]:
 
 
 def is_sensitive_path(path: str) -> bool:
-    low = normalize_rel_path(path).lower()
-    return any(tok in low for tok in SENSITIVE_TOKENS)
+    return any(tok in normalize_rel_path(path).lower() for tok in SENSITIVE_TOKENS)
 
 
 def required_reviewer_families(paths: list[str] | tuple[str, ...]) -> int:
@@ -226,11 +225,18 @@ def load_program_config(repo_dir: str | Path) -> dict:
 _LIVE_DEPLOY_MARKERS = ("sov-deploy-app", "sov-deploy", "sov-apps")
 
 
-def assert_isolated_deploy_config(cfg: dict) -> dict:
-    """Reject live deployment targets when executing against an isolated/disposable base branch."""
+def assert_isolated_deploy_config(cfg: dict, *, disallow_live_deploy: bool = True) -> dict:
+    """Reject missing/invalid commands (and live targets when disallow_live_deploy=True)."""
+    if not isinstance(cfg, dict) or not str(cfg.get("environment") or "").strip():
+        raise ValueError("invalid_deploy_environment")
     for label in ("deploy_cmd", "smoke_cmd"):
-        if bad := next((p for p in (cfg.get(label) or ()) if any(m in str(p).lower() for m in _LIVE_DEPLOY_MARKERS)), None):
+        if not isinstance(cmd := cfg.get(label), list) or not cmd or not all(isinstance(x, str) and x.strip() for x in cmd):
+            raise ValueError(f"invalid_{label}")
+        if disallow_live_deploy and (bad := next((p for p in cmd if any(m in p.lower() for m in _LIVE_DEPLOY_MARKERS)), None)):
             raise PermissionError(f"live_deploy_forbidden_in_isolated_mode:{label}:{bad}")
+    for tk in ("deploy_timeout_s", "smoke_timeout_s"):
+        if isinstance(v := cfg.get(tk, 60.0), bool) or not isinstance(v, (int, float)) or float(v) <= 0:
+            raise ValueError(f"invalid_{tk}")
     return cfg
 
 
@@ -239,15 +245,11 @@ def load_deploy_config_file(path: str | Path, *, disallow_live_deploy: bool = Fa
     if not (p := Path(path)).is_file():
         raise FileNotFoundError(f"deploy_config_missing:{p}")
     data = tomllib.loads(p.read_text(encoding="utf-8"))
-    for label in ("deploy_cmd", "smoke_cmd"):
-        if not isinstance(cmd := data.get(label), list) or not cmd or not all(isinstance(x, str) for x in cmd):
-            raise ValueError(f"invalid_{label}")
-    cfg = {
-        "environment": str(data.get("environment") or "uat"), "deploy_cmd": data["deploy_cmd"], "smoke_cmd": data["smoke_cmd"],
-        "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)), "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
+    return assert_isolated_deploy_config({
+        "environment": str(data.get("environment") or "uat"), "deploy_cmd": data.get("deploy_cmd"), "smoke_cmd": data.get("smoke_cmd"),
+        "deploy_timeout_s": data.get("deploy_timeout_s", 120.0), "smoke_timeout_s": data.get("smoke_timeout_s", 60.0),
         "idempotent_deploy": data.get("idempotent_deploy") is True,
-    }
-    return assert_isolated_deploy_config(cfg) if disallow_live_deploy else cfg
+    }, disallow_live_deploy=disallow_live_deploy)
 
 
 def load_deploy_config(repo_dir: str | Path) -> dict | None:
@@ -270,15 +272,12 @@ def _count_lines(path: Path) -> int:
 
 
 def _ci_gate_tamper_violations(root: Path) -> list[str]:
-    base = os.environ.get("SOV_GATE_GUARD_BASE", "").strip()
-    ws, bref = os.environ.get("GITHUB_WORKSPACE", "").strip(), os.environ.get("GITHUB_BASE_REF", "").strip()
+    base, ws, bref = os.environ.get("SOV_GATE_GUARD_BASE", "").strip(), os.environ.get("GITHUB_WORKSPACE", "").strip(), os.environ.get("GITHUB_BASE_REF", "").strip()
     if not base and os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref and (root / ".git").exists() and (not ws or root == Path(ws).resolve()):
         base = f"origin/{bref}"
-    if not base:
+    if not base or (rep := check_gate_tamper(root, base, human_approved_by=github_pr_human_approver()))["ok"]:
         return []
-    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver())
-    tampered = [str(x) for x in (rep.get("tampered_files") or [])]
-    return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(tampered) or 'diff_error'}"]
+    return [f"{rep['reason']}: {', '.join(str(x) for x in (rep.get('tampered_files') or [])) or 'diff_error'}"]
 
 
 def check_size_gate(
@@ -294,13 +293,8 @@ def check_size_gate(
     if (root / "sov_budget.toml").is_file() and hard_max_file is None and hard_max_src is None and hard_max_test is None:
         rep = check_quality_gate(root)
         return {**rep, "violations": [*rep["violations"], *tamper_viol], "ok": not (rep["violations"] or tamper_viol)}
-    cfg = load_program_config(root)
-    limits = dict(cfg["limits"])
-    defaults = (500, 3000, 2000) if (cfg["name"] == "sov-qa" or (root / "sov_qa").is_dir()) else (None, None, None)
-    for key, val, dval in zip(("max_file_lines", "max_src_lines", "max_test_lines"), (hard_max_file, hard_max_src, hard_max_test), defaults, strict=True):
-        cap = dval if val is None else val
-        if cap is not None:
-            limits[key] = min(limits[key], cap)
+    cfg, defaults = load_program_config(root), (500, 3000, 2000) if (load_program_config(root)["name"] == "sov-qa" or (root / "sov_qa").is_dir()) else (None, None, None)
+    limits = {k: (min(v, c) if (c := d if x is None else x) is not None else v) for (k, v), x, d in zip(cfg["limits"].items(), (hard_max_file, hard_max_src, hard_max_test), defaults, strict=True)}
     src_lines, test_lines, violations = 0, 0, list(tamper_viol)
     skip_dirs = {".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".ruff_cache", "build", "dist"}
 

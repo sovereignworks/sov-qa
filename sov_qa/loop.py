@@ -153,10 +153,10 @@ def _match_story_pr(
     head_repo = str((head.get("repo") or {}).get("full_name") or "").lower()
     if (head.get("ref"), head_repo, bool(head_sha)) != (branch_ref, full_repo, True):
         return None
-    if actual_base != expected_base_branch and not (expected_base_branch == "main" and "base" not in cand):
+    if actual_base != expected_base_branch:
         return None
     is_merged = bool((cand.get("merged_at") or cand.get("merged")) and cand.get("merge_commit_sha"))
-    return None if cand.get("state") == "closed" and not is_merged else (head_sha, is_merged, actual_base or expected_base_branch)
+    return None if cand.get("state") == "closed" and not is_merged else (head_sha, is_merged, actual_base)
 
 
 def recover_story_pr(
@@ -273,29 +273,29 @@ def run_active_sprint(
                     agile.rpc("transition_story", story_id=sid, new_status="ready")
                     story = {**story, "status": "ready"}
                 recovered = recover_story_pr(gh_builder, agile, owner, short, sid) if story.get("status") == "in_review" else None
-                feedback, auth, rev, last_fail_reason = "", None, None, "author_failed"
+                feedback, authored, rev, last_fail_reason = "", None, None, "author_failed"
                 if recovered is not None and recovered.get("merged"):
-                    auth, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
+                    authored, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
                     rev = {"approved": True, "author_family": recovered.get("author_family")}
                 else:
                     for attempt in range(1, max(1, max_story_attempts) + 1):
                         if attempt == 1 and recovered is not None:
-                            auth, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
+                            authored, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
                         else:
                             t0 = time.monotonic()
-                            auth = author_story(
+                            authored = author_story(
                                 story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
                                 agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
                                 require_bwrap=require_bwrap, initial_feedback=feedback,
                             )
                             _add_phase_time(tel, "coding", t0)
-                            tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
-                            if attempt > 1 or int(auth.get("rounds") or 1) > 1:
+                            tel["model_calls"]["author"] += max(1, int(authored.get("rounds") or 1))
+                            if attempt > 1 or int(authored.get("rounds") or 1) > 1:
                                 recovered_in_story = True
-                            if not auth.get("ok"):
-                                last_fail_reason = str(auth.get("reason") or "author_failed")
+                            if not authored.get("ok"):
+                                last_fail_reason = str(authored.get("reason") or "author_failed")
                                 break
-                            raw_pr = auth.get("pr_number")
+                            raw_pr = authored.get("pr_number")
                             pr_number = int(raw_pr) if raw_pr is not None else None
                             if pr_number is None:
                                 last_fail_reason = "missing_pr_number"
@@ -305,16 +305,16 @@ def run_active_sprint(
                         if not sync_ok:
                             return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, telemetry=tel, pr_number=pr_number, detail=sync_err)
                         t0 = time.monotonic()
-                        ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
+                        ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, authored["commit_sha"], ci_check, timeout_s=ci_timeout_s)
                         _add_phase_time(tel, "ci_wait", t0)
                         if not ci_ok:
                             if _is_ci_timeout(ci_detail):
-                                return _pause(agile, sprint_id, sid, "ci_timeout", processed, telemetry=tel, pr_number=pr_number, commit_sha=auth["commit_sha"], detail=ci_detail)
+                                return _pause(agile, sprint_id, sid, "ci_timeout", processed, telemetry=tel, pr_number=pr_number, commit_sha=authored["commit_sha"], detail=ci_detail)
                             last_fail_reason, feedback, rev = "ci_failed", ci_detail, None
                             continue
                         rev = _timed_review_pr(
                             tel, repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
-                            agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"),
+                            agent=rev_agent, agile=rev_agile, review_id=authored.get("review_id"),
                             reviewer_id=reviewer_id, ledger_path=ledger_path,
                         )
                         if rev.get("approved"):
@@ -323,15 +323,15 @@ def run_active_sprint(
                         if rev.get("retryable") or attempt >= max(1, max_story_attempts):
                             break
                         feedback = _review_feedback(rev)
-                if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
+                if not authored or not authored.get("ok") or not rev or not rev.get("approved") or pr_number is None:
                     if pr_number is not None:
                         gh_builder.add_labels(owner, short, pr_number, ["needs-mark"])
-                    return _pause(agile, sprint_id, sid, last_fail_reason, processed, telemetry=tel, pr_number=pr_number, author=auth, review=rev)
+                    return _pause(agile, sprint_id, sid, last_fail_reason, processed, telemetry=tel, pr_number=pr_number, author=authored, review=rev)
                 t0 = time.monotonic()
                 shipped = ship_pr(
                     repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_builder, mirror_dir=mirror_dir,
                     required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
-                    agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
+                    agile=rev_agile, story_id=sid, review_id=authored.get("review_id"), provenance_dir=provenance_dir,
                 )
                 _add_phase_time(tel, "ship", t0)
                 if not shipped.get("delivered"):
