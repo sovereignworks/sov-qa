@@ -168,6 +168,7 @@ class CodexSprint1HardeningTests(unittest.TestCase):
                 "deploy_timeout_s": 30.0,
                 "smoke_timeout_s": 30.0,
                 "environment": "uat",
+                "idempotent_deploy": True,
             }
             ship_res = ship_pr(
                 repo_slug="sov-canary", pr_number=77, enrolled=enrolled, gh=gh, mirror_dir=td,

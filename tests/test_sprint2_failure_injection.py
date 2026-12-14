@@ -183,6 +183,7 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
                     "deploy_timeout_s": 10.0,
                     "smoke_timeout_s": 10.0,
                     "environment": "uat",
+                    "idempotent_deploy": True,
                 },
                 provenance_dir=Path(td) / "prov",
             )
@@ -223,6 +224,7 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
                     "deploy_timeout_s": 10.0,
                     "smoke_timeout_s": 10.0,
                     "environment": "uat",
+                    "idempotent_deploy": True,
                 },
                 provenance_dir=Path(td) / "prov",
             )

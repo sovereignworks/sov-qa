@@ -84,16 +84,12 @@ def _extract_clone_windows(
         return []
     out: list[tuple[str, str, int, int]] = []
     for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if len(node.body) < window_size:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or len(node.body) < window_size:
             continue
         shapes = [_normalize_stmt_shape(s) for s in node.body]
         for idx in range(len(shapes) - window_size + 1):
-            sig = "\n".join(shapes[idx : idx + window_size])
-            digest = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:16]
-            line = getattr(node.body[idx], "lineno", node.lineno)
-            out.append((digest, f"{rel}:{node.name}", idx, int(line)))
+            digest = hashlib.sha256("\n".join(shapes[idx : idx + window_size]).encode("utf-8")).hexdigest()[:16]
+            out.append((digest, f"{rel}:{node.name}", idx, int(getattr(node.body[idx], "lineno", node.lineno))))
     return out
 
 
@@ -107,18 +103,13 @@ def analyze_python_file(
     except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         return {"rel": rel, "parse_error": f"{type(exc).__name__}: {exc}"}
 
-    nbnc = count_nbnc_lines(text)
-    doc_ids = _docstring_node_ids(tree)
-    line_counts: dict[int, int] = {}
-    func_stmts: list[tuple[str, int, int]] = []
-    blobs: list[tuple[int, int]] = []
-    stmt_total = 0
+    nbnc, doc_ids = count_nbnc_lines(text), _docstring_node_ids(tree)
+    line_counts, func_stmts, blobs, stmt_total = {}, [], [], 0
 
     for node in ast.walk(tree):
         if isinstance(node, ast.stmt):
             stmt_total += 1
-            ln = getattr(node, "lineno", 0)
-            if ln:
+            if ln := getattr(node, "lineno", 0):
                 line_counts[ln] = line_counts.get(ln, 0) + 1
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             func_stmts.append((node.name, _owned_stmt_count(node), int(node.lineno)))
@@ -130,34 +121,23 @@ def analyze_python_file(
         ):
             blobs.append((int(getattr(node, "lineno", 0)), node.value.count("\n") + 1))
 
-    multi_lines = sorted(ln for ln, count in line_counts.items() if count > 1)
-    clones = _extract_clone_windows(tree, rel, clone_window)
     return {
-        "rel": rel,
-        "nbnc_lines": nbnc,
-        "statements": stmt_total,
-        "func_stmts": func_stmts,
-        "multi_stmt_lines": multi_lines,
-        "inline_blobs": blobs,
-        "clone_windows": clones,
+        "rel": rel, "nbnc_lines": nbnc, "statements": stmt_total, "func_stmts": func_stmts,
+        "multi_stmt_lines": sorted(ln for ln, count in line_counts.items() if count > 1),
+        "inline_blobs": blobs, "clone_windows": _extract_clone_windows(tree, rel, clone_window),
     }
 
 
 def find_duplicate_clones(windows: list[tuple[str, str, int, int]], window_size: int) -> list[str]:
     """Detect non-overlapping duplicate normalized AST statement windows across functions/files."""
-    seen: dict[str, tuple[str, int, int]] = {}
-    reported: set[tuple[str, str]] = set()
-    violations: list[str] = []
+    seen, reported, violations = {}, set(), []
     for digest, label, idx, line in windows:
-        prev = seen.get(digest)
-        if prev is None:
+        if (prev := seen.get(digest)) is None:
             seen[digest] = (label, idx, line)
             continue
         prev_label, prev_idx, prev_line = prev
-        if prev_label == label and abs(prev_idx - idx) < window_size:
-            continue
         pair = (min(prev_label, label), max(prev_label, label))
-        if pair in reported:
+        if (prev_label == label and abs(prev_idx - idx) < window_size) or pair in reported:
             continue
         reported.add(pair)
         violations.append(f"ast_clone_detected: {prev_label}:{prev_line} duplicates {label}:{line}")

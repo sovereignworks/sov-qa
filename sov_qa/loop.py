@@ -26,8 +26,7 @@ _STORY_CODE_RE = re.compile(r"^\s*([A-Z]{2,12}-\d+[A-Za-z0-9]*)\b")
 
 
 def _story_code(title: object) -> str:
-    m = _STORY_CODE_RE.match(str(title or ""))
-    return m.group(1) if m else ""
+    return m.group(1) if (m := _STORY_CODE_RE.match(str(title or ""))) else ""
 
 
 def _wait_for_ci(
@@ -103,11 +102,13 @@ def _already_delivered(agile: AgileClient, story_id: str, full_repo: str) -> dic
     if not deliveries or not reviews:
         return None
     latest_del, latest_rev = deliveries[-1], reviews[-1]
-    if latest_del.get("status") != "verified" or latest_del.get("repo") != full_repo:
-        return None
-    if latest_rev.get("status") != "merged" or not latest_rev.get("merge_sha"):
-        return None
-    if latest_rev.get("merge_sha") != latest_del.get("commit_sha"):
+    if (
+        latest_del.get("status") != "verified"
+        or latest_del.get("repo") != full_repo
+        or latest_rev.get("status") != "merged"
+        or not latest_rev.get("merge_sha")
+        or latest_rev.get("merge_sha") != latest_del.get("commit_sha")
+    ):
         return None
     return {"delivery_id": latest_del.get("id"), "merge_sha": latest_del["commit_sha"], "author_family": latest_rev.get("author_family")}
 
@@ -166,9 +167,9 @@ def _match_story_pr(cand: dict, branch_ref: str, full_repo: str) -> tuple[str, b
     return head_sha, is_merged
 
 
-def recover_story_pr(gh: GitHubClient, agile: AgileClient, owner: str, short: str, story_id: str) -> dict | None:
+def recover_story_pr(gh: GitHubClient, agile: AgileClient, owner: str, short: str, story_id: str, *, branch_name: str = "") -> dict | None:
     """Single canonical PR + review recovery (handles both open PRs and post-merge mid-ship crashes)."""
-    branch_ref, full_repo = f"story/{story_id[:12]}", f"{owner}/{short}".lower()
+    branch_ref, full_repo = (branch_name or f"story/{story_id[:12]}"), f"{owner}/{short}".lower()
     cands = list(gh.list_open_prs(owner, short, use_etag=False) or []) if hasattr(gh, "list_open_prs") else []
     if hasattr(gh, "list_prs_for_head"):
         cands.extend(gh.list_prs_for_head(owner, short, branch_ref, state="closed") or [])
@@ -268,10 +269,7 @@ def run_active_sprint(
                 return _pause(agile, sprint_id, sid, "story_lint_failed", processed, telemetry=tel, lint=lint)
 
             prior = _already_delivered(agile, sid, f"{owner}/{short}") if story.get("status") == "in_review" else None
-            pr_number: int | None = None
-            merge_sha: str | None = None
-            delivery_id: str | None = None
-            author_family: str | None = None
+            pr_number, merge_sha, delivery_id, author_family = None, None, None, None
 
             if prior is not None:
                 merge_sha, delivery_id, author_family = prior["merge_sha"], prior["delivery_id"], prior["author_family"]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -38,14 +39,8 @@ def _export_ref(repo: Path, ref: str, dest: Path) -> None:
     if proc.returncode != 0:
         raise RuntimeError(f"git_archive_failed:{ref}:{proc.stderr.decode('utf-8', 'replace')[:200]}")
     dest.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(suffix=".tar", delete=False) as tf:
-        tf.write(proc.stdout)
-        tar_path = Path(tf.name)
-    try:
-        with tarfile.open(tar_path, "r") as tar:
-            tar.extractall(dest, filter="data")
-    finally:
-        tar_path.unlink(missing_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tar:
+        tar.extractall(dest, filter="data")
 
 
 def _changed_test_files(repo: Path, base_ref: str, head_ref: str) -> list[str]:
@@ -126,6 +121,18 @@ def _changed_test_failed_on_base(base_out: str, changed_tests: list[str]) -> boo
     return False
 
 
+def _run_setup_pair(
+    setup_cmd: list[str], base_dir: Path, head_dir: Path, timeout_s: float, changed_tests: list[str], cmd_wrapper: object = None,
+) -> dict | None:
+    for label, target in (("base", base_dir), ("head", head_dir)):
+        rc, out = _run_cmd(setup_cmd, target, timeout_s, cmd_wrapper=cmd_wrapper)
+        if rc != 0:
+            res = {"ok": False, "reason": f"{label}_setup_failed", "changed_tests": changed_tests, "base_rc": None, "head_rc": None, "base_tail": "", "head_tail": ""}
+            res[f"{label}_rc"], res[f"{label}_tail"] = rc, out[-500:]
+            return res
+    return None
+
+
 def check_red_green(
     repo_dir: str | Path,
     base_ref: str,
@@ -143,25 +150,18 @@ def check_red_green(
         return {"ok": True, "skipped": True, "reason": "no_changed_test_files", "changed_tests": []}
 
     with tempfile.TemporaryDirectory(prefix="sov-redgreen-") as tmp:
-        base_dir = Path(tmp) / "base"
-        head_dir = Path(tmp) / "head"
+        base_dir, head_dir = Path(tmp) / "base", Path(tmp) / "head"
         _export_ref(repo, base_ref, base_dir)
         _export_ref(repo, head_ref, head_dir)
 
         # Copy the PR's changed/new test files onto the base tree and run tests -> MUST FAIL.
         for rel in changed_tests:
-            src = head_dir / rel
-            dst = base_dir / rel
+            src, dst = head_dir / rel, base_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-        if setup_cmd:
-            s_rc, s_out = _run_cmd(setup_cmd, base_dir, timeout_s, cmd_wrapper=cmd_wrapper)
-            if s_rc != 0:
-                return {"ok": False, "reason": "base_setup_failed", "changed_tests": changed_tests, "base_rc": s_rc, "head_rc": None, "base_tail": s_out[-500:], "head_tail": ""}
-            h_rc, h_out = _run_cmd(setup_cmd, head_dir, timeout_s, cmd_wrapper=cmd_wrapper)
-            if h_rc != 0:
-                return {"ok": False, "reason": "head_setup_failed", "changed_tests": changed_tests, "base_rc": None, "head_rc": h_rc, "base_tail": "", "head_tail": h_out[-500:]}
+        if setup_cmd and (setup_err := _run_setup_pair(setup_cmd, base_dir, head_dir, timeout_s, changed_tests, cmd_wrapper)):
+            return setup_err
 
         base_rc, base_out = _run_cmd(test_cmd, base_dir, timeout_s, cmd_wrapper=cmd_wrapper)
         head_rc, head_out = _run_cmd(test_cmd, head_dir, timeout_s, cmd_wrapper=cmd_wrapper)

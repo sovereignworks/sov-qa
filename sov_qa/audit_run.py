@@ -30,10 +30,9 @@ def _parse_json_line(line: str) -> dict[str, Any] | None:
     if not text.startswith("{"):
         return None
     try:
-        obj = json.loads(text)
+        return obj if isinstance((obj := json.loads(text)), dict) else None
     except ValueError:
         return None
-    return obj if isinstance(obj, dict) else None
 
 
 def _load_trace_events(trace_path: str | None) -> tuple[list[dict[str, Any]], bool]:

@@ -60,21 +60,19 @@ def _run_git(
         "GIT_COMMITTER_NAME": "SovWorks Author",
         "GIT_COMMITTER_EMAIL": "author@sovereignworks.local",
     }
-    tmp_dir = tempfile.TemporaryDirectory(prefix="sov-gitcfg-")
-    try:
-        gitconfig = Path(tmp_dir.name) / "gitconfig"
+    with tempfile.TemporaryDirectory(prefix="sov-gitcfg-") as td:
+        gitconfig = Path(td) / "gitconfig"
         gitconfig.write_text("[safe]\n\tdirectory = *\n", encoding="utf-8")
         env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
         if git_token:
-            askpass = Path(tmp_dir.name) / "askpass.sh"
+            askpass = Path(td) / "askpass.sh"
             askpass.write_text(
                 "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf 'x-access-token\\n' ;;\n"
                 "  *) printf '%s\\n' \"$SOV_GIT_TOKEN\" ;;\nesac\n",
                 encoding="utf-8",
             )
             os.chmod(askpass, 0o700)
-            env["GIT_ASKPASS"] = str(askpass)
-            env["SOV_GIT_TOKEN"] = git_token
+            env.update({"GIT_ASKPASS": str(askpass), "SOV_GIT_TOKEN": git_token})
         proc = subprocess.run(
             [
                 "git", "--literal-pathspecs",
@@ -90,8 +88,6 @@ def _run_git(
             check=False,
             timeout=timeout_s,
         )
-    finally:
-        tmp_dir.cleanup()
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:400]
         if git_token:
@@ -113,15 +109,14 @@ def _sandbox_cmd(
         if require_bwrap:
             raise RuntimeError("bwrap_required_for_local_tests")
         return cmd
-    wrapped = [bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent"]
-    if not allow_network:
-        wrapped.append("--unshare-net")
-    wrapped.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr"])
+    wrapped = [
+        bwrap, "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent",
+        *([] if allow_network else ["--unshare-net"]),
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr",
+    ]
     for sys_dir in ("/bin", "/lib", "/lib64", "/etc", "/opt", "/run/systemd/resolve"):
         wrapped.extend(["--ro-bind-try", sys_dir, sys_dir])
-    if os.path.isdir("/etc/sovworks"):
-        wrapped.extend(["--tmpfs", "/etc/sovworks"])
-    wrapped.extend(["--bind", str(test_dir), str(test_dir), "--chdir", str(test_dir), "--", *cmd])
+    wrapped.extend([*(["--tmpfs", "/etc/sovworks"] if os.path.isdir("/etc/sovworks") else []), "--bind", str(test_dir), str(test_dir), "--chdir", str(test_dir), "--", *cmd])
     return wrapped
 
 
@@ -163,19 +158,17 @@ def _run_local_tests(
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         setup_cmd = cfg["commands"].get("setup")
-        if setup_cmd:
+        steps = [c for c in (setup_cmd, cfg["commands"]["test"]) if c]
+        rc, out = 0, ""
+        for step_cmd in steps:
             proc = subprocess.run(
-                _sandbox_cmd(setup_cmd, test_copy, require_bwrap=require_bwrap, allow_network=allow_net),
+                _sandbox_cmd(step_cmd, test_copy, require_bwrap=require_bwrap, allow_network=allow_net),
                 cwd=str(test_copy), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
             )
-            if proc.returncode != 0:
-                return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
-        proc = subprocess.run(
-            _sandbox_cmd(cfg["commands"]["test"], test_copy, require_bwrap=require_bwrap, allow_network=allow_net),
-            cwd=str(test_copy), env=env, text=True, capture_output=True, check=False, timeout=timeout_s,
-        )
-        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-        return proc.returncode, out[-2000:]
+            rc, out = proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
+            if rc != 0:
+                break
+        return rc, out
 
 
 def _check_static_product_gates(
@@ -265,13 +258,14 @@ def _apply_and_capture_patch(
 def _build_author_call_payload(
     *, prompt: str, short: str, full_repo: str, branch: str, base_branch: str, story_id: str,
     pr_number: int | None, prior_patch: str, prior_base_sha: str, select: dict | None,
+    parent_commit_sha: str = "",
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "prompt": prompt,
         "input_tiers": ["external_ok"],
         "writable_workspace": True,
         "workspace_repo": short,
-        "workspace_ref": prior_base_sha or (branch if pr_number is not None else base_branch),
+        "workspace_ref": prior_base_sha or (branch if pr_number is not None else (parent_commit_sha or base_branch)),
         "target_repo": full_repo,
         "target_branch": branch,
         "story_id": story_id,
@@ -320,9 +314,10 @@ def _verify_test_coverage(
     commit_sha: str,
     cfg: dict,
     require_bwrap: bool,
+    require_red_green: bool = False,
 ) -> tuple[bool, str, str]:
     has_py_src = any(f.endswith(".py") and not (f.startswith("tests/") or Path(f).name.startswith("test_")) for f in safe_files)
-    if execution_mode == "architect_direct":
+    if execution_mode == "architect_direct" and not require_red_green:
         amr = [f for f in _run_git(work, ["diff", "--name-only", "--diff-filter=AMR", f"{main_base_sha}..{commit_sha}"]).splitlines() if f]
         has_test = any(f.endswith(".py") and (f.startswith("tests/") or Path(f).name.startswith("test_")) and (work / f).is_file() for f in amr)
         if has_py_src and not has_test:
@@ -339,6 +334,23 @@ def _verify_test_coverage(
     if not rg["ok"]:
         return False, f"red_green_failed:{rg['reason']}", f"Red-then-green gate failed ({rg['reason']}): changed tests must fail on base and pass on head."
     return True, "", ""
+
+
+def _checkout_author_worktree(
+    tmp: str, short: str, mirror_dir: str | Path, push_url: str, *, branch: str, base_branch: str,
+    pr_number: int | None, pinned_parent: str, prior_base_sha: str, run: dict, git_token: str | None,
+) -> tuple[Path, str, str, str]:
+    work = Path(tmp) / short
+    _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
+    fetch_specs = [*([] if pr_number is None else [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]), *([] if not pinned_parent else [f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}"])]
+    if fetch_specs:
+        _run_git(work, ["fetch", push_url, *fetch_specs], git_token=git_token)
+    default_ref = f"origin/{branch}" if pr_number is not None else (pinned_parent or f"origin/{base_branch}")
+    run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
+    _run_git(work, ["checkout", "-B", branch, prior_base_sha or (run_base_sha or default_ref if pr_number is not None else (pinned_parent or run_base_sha or default_ref))])
+    base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
+    main_base_sha = pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
+    return work, base_sha, main_base_sha, run_base_sha
 
 
 def author_story(
@@ -359,6 +371,9 @@ def author_story(
     initial_feedback: str = "",
     execution_mode: str = "autonomous_sprint",
     decision_brief: str = "",
+    parent_commit_sha: str = "",
+    branch_name: str = "",
+    require_red_green: bool = False,
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run deterministic gates locally, then commit/push/PR."""
     if execution_mode not in EXECUTION_MODES:
@@ -367,7 +382,8 @@ def author_story(
     validate_push_target(push_url, owner, short)
     full_repo, story_id = f"{owner}/{short}", str(story["id"])
     validate_branch(base_branch)
-    branch = validate_branch(f"story/{story_id[:12]}")
+    pinned_parent = validate_sha(parent_commit_sha) if parent_commit_sha else ""
+    branch = validate_branch(branch_name or f"story/{story_id[:12]}")
     skill_text = load_required_skill(SKILLS_DIR / "author.md")
     feedback, last_error, prior_patch, prior_base_sha = initial_feedback, "author_failed", "", ""
     usage_calls: list[dict] = []
@@ -379,14 +395,14 @@ def author_story(
         )
         call_payload = _build_author_call_payload(
             prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
-            story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha, select=select,
+            story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
+            select=select, parent_commit_sha=pinned_parent,
         )
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
         usage_calls.append(extract_run_usage(run))
         if run.get("state") != "done":
-            last_error = f"agent_call_failed:{run.get('error') or run.get('state')}"
-            feedback = last_error
+            last_error = feedback = f"agent_call_failed:{run.get('error') or run.get('state')}"
             continue
 
         patch, changed_files = str(run.get("workspace_patch") or ""), list(run.get("changed_files") or [])
@@ -398,19 +414,11 @@ def author_story(
         brief_out = extract_decision_brief(str(run.get("answer") or "")) if execution_mode == "architect_direct" else ""
 
         with tempfile.TemporaryDirectory(prefix="sov-author-git-") as tmp:
-            work = Path(tmp) / short
-            _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-            if pr_number is not None:
-                _run_git(
-                    work,
-                    ["fetch", push_url, f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
-                    git_token=gh.token if gh is not None else None,
-                )
-            default_ref = f"origin/{branch}" if pr_number is not None else f"origin/{base_branch}"
-            run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
-            _run_git(work, ["checkout", "-B", branch, prior_base_sha or run_base_sha or default_ref])
-            base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
-            main_base_sha = validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
+            work, base_sha, main_base_sha, run_base_sha = _checkout_author_worktree(
+                tmp, short, mirror_dir, push_url, branch=branch, base_branch=base_branch,
+                pr_number=pr_number, pinned_parent=pinned_parent, prior_base_sha=prior_base_sha,
+                run=run, git_token=gh.token if gh is not None else None,
+            )
             cfg = load_program_config(work)
             actual_files, combined_patch = _apply_and_capture_patch(
                 work, base_sha, patch, prior_patch=prior_patch, prior_base_sha=prior_base_sha, run_base_sha=run_base_sha,
@@ -437,17 +445,20 @@ def author_story(
             if set(safe_files) != set(actual_files):
                 raise PermissionError("working_tree_changed_unexpectedly")
             _run_git(work, ["add", "--", *safe_files])
+            parent_trailer = f"Sov-Parent-Sha: {pinned_parent}\n" if pinned_parent else ""
             msg = (
                 f"feat({short}): {story.get('title', story_id)[:72]}\n\n"
                 f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\n"
-                f"Sov-Execution-Mode: {execution_mode}\nSov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
+                f"Sov-Execution-Mode: {execution_mode}\n{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
             )
             _run_git(work, ["commit", "--no-gpg-sign", "-m", msg])
             commit_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
+            if pinned_parent:
+                _run_git(work, ["merge-base", "--is-ancestor", pinned_parent, commit_sha])
 
             cov_ok, cov_err, cov_fb = _verify_test_coverage(
                 work, safe_files, execution_mode=execution_mode, main_base_sha=main_base_sha,
-                commit_sha=commit_sha, cfg=cfg, require_bwrap=require_bwrap,
+                commit_sha=commit_sha, cfg=cfg, require_bwrap=require_bwrap, require_red_green=require_red_green,
             )
             if not cov_ok:
                 last_error, feedback, prior_patch, prior_base_sha = cov_err, cov_fb, combined_patch, base_sha
@@ -462,7 +473,7 @@ def author_story(
             pr_body = (
                 f"Automated external-product change for story `{story_id}`.\n\n"
                 f"Sov-Story-Id: {story_id}\nSov-Author-Call-Id: {call_id}\nSov-Execution-Mode: {execution_mode}\n"
-                f"Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
+                f"{parent_trailer}Sov-Base-Sha: {att_base_sha}\nSov-Patch-Sha256: {patch_sha}\n"
                 f"Local tests: PASS (`{' '.join(cfg['commands']['test'])}`)\n{brief_sec}"
             )
             pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
@@ -473,7 +484,8 @@ def author_story(
         )
 
         return {
-            "ok": True, "repo": full_repo, "story_id": story_id, "branch": branch, "commit_sha": commit_sha,
+            "ok": True, "repo": full_repo, "story_id": story_id, "branch": branch, "base_branch": base_branch,
+            "parent_commit_sha": pinned_parent, "commit_sha": commit_sha,
             "call_id": call_id, "changed_files": safe_files, "pr_number": pr_number, "pr_url": pr_url,
             "review_id": (review_req or {}).get("id") if review_req else None, "rounds": round_idx,
             "execution_mode": execution_mode, "decision_brief": brief_out, "advisory_warnings": advisory_warnings, "usage": usage_calls,
