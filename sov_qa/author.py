@@ -343,21 +343,21 @@ def _checkout_author_worktree(
 ) -> tuple[Path, str, str, str, str]:
     work = Path(tmp) / short
     _run_git(Path(tmp), ["clone", "--no-hardlinks", str(mirror_dir), str(work)])
-    fetch_specs = [s for s in (
+    if fetch_specs := [s for s in (
         f"+refs/heads/{branch}:refs/remotes/origin/{branch}" if pr_number is not None else "",
         f"+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}" if (pinned_parent or base_branch != "main") else "",
-    ) if s]
-    if fetch_specs:
+    ) if s]:
         _run_git(work, ["fetch", push_url, *fetch_specs], git_token=git_token)
     reparent = bool(reparent_onto_base and pr_number is not None and pinned_parent)
+    if reparent and validate_sha(_run_git(work, ["rev-parse", f"origin/{base_branch}"]).strip()) != pinned_parent:
+        raise RuntimeError(f"base_branch_advanced_during_conflict_repair:{base_branch}")
     run_base_sha = validate_sha(str(run["workspace_base_sha"])) if run.get("workspace_base_sha") else ""
     candidates = (prior_base_sha, pinned_parent) if reparent else (
         (prior_base_sha, run_base_sha, f"origin/{branch}") if pr_number is not None else (prior_base_sha, pinned_parent, run_base_sha, f"origin/{base_branch}")
     )
     _run_git(work, ["checkout", "-B", branch, next(ref for ref in candidates if ref)])
     base_sha = validate_sha(_run_git(work, ["rev-parse", "HEAD"]).strip())
-    main_base_sha = pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())
-    return work, base_sha, main_base_sha, run_base_sha, (expected_lease_sha if reparent else base_sha)
+    return work, base_sha, (pinned_parent or validate_sha(_run_git(work, ["merge-base", f"origin/{base_branch}", "HEAD"]).strip())), run_base_sha, (expected_lease_sha if reparent else base_sha)
 
 
 def _preflight_pr_target(

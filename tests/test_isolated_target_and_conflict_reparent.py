@@ -314,6 +314,23 @@ class IsolatedTargetAndConflictReparentTests(unittest.TestCase):
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/main"), main_sha)
             self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), new_sha)
 
+            # 3. If origin/trial advances past pinned parent_commit_sha before push, conflict repair MUST fail closed!
+            _git(work, "checkout", "-B", "trial-adv", t1_sha)
+            (work / "app.py").write_text("def greet():\n    return 'trial-base-v2'\n", encoding="utf-8")
+            _git(work, "commit", "-am", "trial advances again")
+            _git(work, "push", "origin", "HEAD:refs/heads/trial/recovery-20261214")
+            gh_adv = _FakeGH({"number": 42, "head": {"sha": new_sha}, "base": {"ref": "trial/recovery-20261214"}})
+            with self.assertRaises(RuntimeError) as ctx_adv:
+                author_story(
+                    {"id": "st-conflict", "title": "TRIAL-A Stale parent", "body": "Combine both changes"},
+                    repo_slug="sovereignworks/sov-canary", mirror_dir=remote, push_url=str(remote),
+                    enrolled=enrolled, agent=_FakeAgent(), gh=gh_adv,  # type: ignore[arg-type]
+                    base_branch="trial/recovery-20261214", parent_commit_sha=t1_sha,
+                    pr_number=42, branch_name="story/st-conflict", max_rounds=1, require_bwrap=False, reparent_onto_base=True,
+                )
+            self.assertIn("base_branch_advanced_during_conflict_repair", str(ctx_adv.exception))
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/story/st-conflict"), new_sha)
+
     def test_failed_disposable_deployment_rolls_back_and_blocks_verified_delivery(self) -> None:
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
         req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
