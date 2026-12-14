@@ -173,7 +173,7 @@ def _same_pr_repo(pr: dict[str, Any]) -> bool:
         str(((pr.get(side) or {}).get("repo") or {}).get("full_name") or "").strip().lower()
         for side in ("head", "base")
     )
-    return not (h_repo and b_repo) or h_repo == b_repo
+    return bool(h_repo and b_repo and h_repo == b_repo)
 
 
 def _head_matches_pr_sha(root: Path, head_ref: str, sha: str, base_sha: str) -> bool:
@@ -192,8 +192,8 @@ def owner_workflow_push_approver(
     ref_matches = [a for a in activities if isinstance(a, dict) and str(a.get("ref") or "") == f"refs/heads/{head_ref}"]
     if not ref_matches or ref_matches[0].get("activity_type") not in ("push", "branch_creation", "force_push") or str(ref_matches[0].get("after") or "").lower() != sha:
         return ""
-    head_actors = [_login(a.get("actor")) for a in ref_matches if str(a.get("after") or "").lower() == sha]
-    return head_actors[0] if head_actors and all(a in HUMAN_GATE_APPROVERS for a in head_actors) else ""
+    actor = _login(ref_matches[0].get("actor"))
+    return actor if actor in HUMAN_GATE_APPROVERS else ""
 
 
 def github_pr_owner_workflow_actor(root: Path, head_ref: str = "HEAD") -> str:

@@ -299,6 +299,9 @@ class TestGateTamperGuard(unittest.TestCase):
             _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head2, head_repo="fork/demo")
             with mock.patch.dict(os.environ, base_env, clear=False):
                 self.assertFalse(policy.check_size_gate(repo)["ok"])
+            _write_ev(action="synchronize", sender="markcromwell", pr_user="markcromwell", head_sha=head2, head_repo="")
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertFalse(policy.check_size_gate(repo)["ok"])
 
             # 4. Mixed protected edit (.github/workflows/ci.yml + sov_budget.toml) -> STILL BLOCKED
             (repo / "sov_budget.toml").write_text("schema_version = 1\nbase_statements = 9999\n", encoding="utf-8")
@@ -382,6 +385,16 @@ class TestGateTamperGuard(unittest.TestCase):
         self.assertEqual(r_ok["reviewer_families"], ["anthropic"])
         self.assertEqual(gh_ok.checks[0]["conclusion"], "success")
 
+        # 1b. Owner force-push restoring a SHA previously pushed by a bot -> latest owner push governs & passes
+        restored_acts = [
+            {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "markcromwell"}},
+            {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": old_sha, "actor": {"login": "markcromwell"}},
+            {"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}},
+        ]
+        gh_restored = _StubGH(patches=wf_patch, activities=restored_acts)
+        r_restored = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_restored, agent=_StubAgent("APPROVE"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
+        self.assertTrue(r_restored["approved"])
+
         # 2. Independent reviewer rejection still blocks an owner workflow PR
         gh_rej = _StubGH(patches=wf_patch, activities=owner_act)
         r_rej = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_rej, agent=_StubAgent("CHANGES_REQUESTED"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
@@ -398,6 +411,7 @@ class TestGateTamperGuard(unittest.TestCase):
             ("missing_actor", _StubGH(patches=wf_patch, activities=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {}}])),
             ("api_error", _StubGH(patches=wf_patch, activities=RuntimeError("403"))),
             ("fork_pr", _StubGH(patches=wf_patch, activities=owner_act, head_repo="fork/sov-workflow")),
+            ("missing_head_repo", _StubGH(patches=wf_patch, activities=owner_act, head_repo="")),
         ]
         for label, gh_bad in blocked_cases:
             res = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_bad, agent=_StubAgent("APPROVE"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
