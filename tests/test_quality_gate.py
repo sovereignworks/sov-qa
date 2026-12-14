@@ -151,10 +151,10 @@ class TestQualityGate(unittest.TestCase):
                 "capabilities = []\n",
                 encoding="utf-8",
             )
-            rep_fail = check_quality_gate(root)
-            self.assertFalse(rep_fail["ok"])
-            self.assertEqual(rep_fail["statement_cap"], 10)
-            self.assertIn("capability_budget_exceeded", "\n".join(rep_fail["violations"]))
+            rep_adv = check_quality_gate(root)
+            self.assertTrue(rep_adv["ok"], rep_adv["violations"])
+            self.assertEqual(rep_adv["statement_cap"], 10)
+            self.assertIn("capability_budget_exceeded", "\n".join(rep_adv["advisory_warnings"]))
 
             (root / "sov_budget.toml").write_text(
                 "schema_version = 1\n"

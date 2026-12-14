@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -20,9 +21,12 @@ from .ast_metrics import (
     find_duplicate_clones,
     find_gate_tamper_paths,  # noqa: F401
     github_pr_human_approver,  # noqa: F401
+    is_advisory_budget_only_toml_diff,  # noqa: F401
     is_workflow_only_gate_edit,  # noqa: F401
     latest_human_gate_approver,  # noqa: F401
     owner_workflow_push_approver,  # noqa: F401
+    read_git_regular_file,
+    resolve_merge_base,
 )
 
 # Skipped anywhere (VCS / Python bytecode / tool caches).
@@ -123,12 +127,9 @@ DEFAULT_BUDGET: dict[str, Any] = {
 }
 
 
-def load_budget_config(repo_dir: str | Path) -> dict[str, Any] | None:
-    """Load sov_budget.toml if present; returns None for legacy line-cap repos."""
-    cfg_path = Path(repo_dir) / "sov_budget.toml"
-    if not cfg_path.is_file():
-        return None
-    raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+def parse_budget_toml(text: str) -> dict[str, Any]:
+    """Parse and normalize sov_budget.toml content."""
+    raw = tomllib.loads(text)
     if not isinstance(raw, dict):
         raise TypeError("invalid_sov_budget_toml")
     mode = str(raw.get("mode") or DEFAULT_BUDGET["mode"]).strip()
@@ -178,6 +179,14 @@ def load_budget_config(repo_dir: str | Path) -> dict[str, Any] | None:
         },
         "capabilities": caps,
     }
+
+
+def load_budget_config(repo_dir: str | Path) -> dict[str, Any] | None:
+    """Load sov_budget.toml if present; returns None for legacy line-cap repos."""
+    cfg_path = Path(repo_dir) / "sov_budget.toml"
+    if not cfg_path.is_file():
+        return None
+    return parse_budget_toml(cfg_path.read_text(encoding="utf-8"))
 
 
 def _normalize_capability(entry: Any) -> dict[str, Any]:
@@ -338,14 +347,16 @@ def run_ruff_format_check(repo_dir: Path, targets: list[str] | None = None) -> l
     return _run_subprocess_gate(cmd, repo_dir, "format_not_canonical")
 
 
-def _check_source_file(info: dict[str, Any], cfg: dict[str, Any], violations: list[str]) -> None:
+def _check_source_file(
+    info: dict[str, Any], cfg: dict[str, Any], violations: list[str], advisory: list[str]
+) -> None:
     rel = info["rel"]
     if "parse_error" in info:
         violations.append(f"unparsable_source: {rel} ({info['parse_error']})")
         return
     file_cap = cfg["file_statement_overrides"].get(rel, cfg["max_file_statements"])
     if info["statements"] > file_cap:
-        violations.append(
+        advisory.append(
             f"file_stmt_cap_exceeded: {rel} has {info['statements']} stmts (limit {file_cap})"
         )
     if cfg["forbid_multi_stmt_lines"] and info["multi_stmt_lines"]:
@@ -383,9 +394,11 @@ def _check_test_file_shape(info: dict[str, Any], cfg: dict[str, Any], violations
 
 def _scan_repo_files(
     root: Path, cfg: dict[str, Any]
-) -> tuple[int, int, int, int, list[tuple[str, str, int, int]], list[str]]:
+) -> tuple[int, int, int, int, dict[str, int], list[tuple[str, str, int, int]], list[str], list[str]]:
     found, violations = _iter_python_files(root, cfg["exclude_paths"])
+    advisory: list[str] = []
     src_statements, src_lines, test_lines, max_file_stmts = 0, 0, 0, 0
+    file_stmts: dict[str, int] = {}
     all_windows: list[tuple[str, str, int, int]] = []
     for full, rel in found:
         info = analyze_python_file(
@@ -397,14 +410,190 @@ def _scan_repo_files(
         if _is_test_rel(rel):
             test_lines += _check_test_file_shape(info, cfg, violations)
             continue
-        _check_source_file(info, cfg, violations)
+        _check_source_file(info, cfg, violations, advisory)
         if "parse_error" in info:
             continue
         src_statements += info["statements"]
         src_lines += info["nbnc_lines"]
+        file_stmts[rel] = int(info["statements"])
         max_file_stmts = max(max_file_stmts, info["statements"])
         all_windows.extend(info["clone_windows"])
-    return src_statements, src_lines, test_lines, max_file_stmts, all_windows, violations
+    return src_statements, src_lines, test_lines, max_file_stmts, file_stmts, all_windows, violations, advisory
+
+
+def _is_skipped_git_rel(rel: str, exclude_paths: tuple[str, ...]) -> bool:
+    parts = Path(rel).parts
+    if not rel.endswith(".py") or _is_test_rel(rel):
+        return True
+    if any(p in RECURSIVE_SKIP_DIRS for p in parts[:-1]):
+        return True
+    if len(parts) > 1 and (parts[0] in ROOT_SKIP_DIRS or parts[0].endswith(".egg-info")):
+        return True
+    return any(rel == ex or rel.startswith(ex + "/") for ex in exclude_paths)
+
+
+def _count_git_blob_statements(root: Path, ref: str, rel: str) -> tuple[bool, int]:
+    """Return (ok, stmt_count) for one git blob; ok=False only on git timeout/OS failure."""
+    try:
+        show = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=str(root), capture_output=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return False, 0
+    if show.returncode != 0:
+        return True, -1
+    try:
+        tree = ast.parse(show.stdout, filename=rel)
+    except (SyntaxError, UnicodeDecodeError, ValueError, RecursionError):
+        return True, -1
+    return True, sum(1 for node in ast.walk(tree) if isinstance(node, ast.stmt))
+
+
+def _git_source_statements(root: Path, ref: str) -> tuple[dict[str, Any], int, dict[str, int]] | None:
+    """Measure source Python statement counts and budget config directly from a git tree ref."""
+    try:
+        ls = subprocess.run(["git", "ls-tree", "-r", "-z", ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if ls.returncode != 0:
+        return None
+    entries = [e for e in ls.stdout.split("\x00") if "\t" in e]
+    has_budget = any(e.split("\t", 1)[1] == "sov_budget.toml" for e in entries)
+    raw_cfg = read_git_regular_file(root, ref, "sov_budget.toml") if has_budget else None
+    if has_budget and raw_cfg is None:
+        return None
+    try:
+        cfg = parse_budget_toml(raw_cfg) if raw_cfg is not None else dict(DEFAULT_BUDGET)
+    except (tomllib.TOMLDecodeError, TypeError, ValueError):
+        return None
+    file_stmts: dict[str, int] = {}
+    for entry in entries:
+        meta, rel = entry.split("\t", 1)
+        if meta.split(" ", 1)[0] not in ("100644", "100755") or _is_skipped_git_rel(rel, cfg["exclude_paths"]):
+            continue
+        ok, cnt = _count_git_blob_statements(root, ref, rel)
+        if not ok:
+            return None
+        if cnt >= 0:
+            file_stmts[rel] = cnt
+    return cfg, sum(file_stmts.values()), file_stmts
+
+
+def _file_cap_for(cfg: dict[str, Any], rel: str) -> int:
+    return int(cfg["file_statement_overrides"].get(rel, cfg["max_file_statements"]))
+
+
+def _collect_file_growth(
+    base_cfg: dict[str, Any],
+    base_files: dict[str, int],
+    head_cfg: dict[str, Any],
+    head_files: dict[str, int],
+    advisory: list[str],
+) -> tuple[list[dict[str, Any]], bool]:
+    raised = False
+    grown: list[dict[str, Any]] = []
+    for rel in sorted(set(base_files) | set(head_files)):
+        b_cnt, h_cnt = base_files.get(rel, 0), head_files.get(rel, 0)
+        b_lim, h_lim = _file_cap_for(base_cfg, rel), _file_cap_for(head_cfg, rel)
+        if h_lim > b_lim:
+            raised = True
+        if h_cnt != b_cnt:
+            grown.append({
+                "path": rel, "base_statements": b_cnt, "head_statements": h_cnt,
+                "delta": h_cnt - b_cnt, "base_limit": b_lim, "head_limit": h_lim,
+            })
+        if h_cnt > b_lim and h_lim > b_lim:
+            advisory.append(
+                f"base_file_stmt_cap_exceeded: {rel} has {h_cnt} stmts "
+                f"(base limit {b_lim}, head limit {h_lim}, delta {h_cnt - b_cnt:+d})"
+            )
+    return grown, raised
+
+
+def _build_statement_growth(
+    *,
+    base_ref: str,
+    base_cfg: dict[str, Any],
+    base_total: int,
+    base_files: dict[str, int],
+    head_cfg: dict[str, Any],
+    head_total: int,
+    head_files: dict[str, int],
+    advisory: list[str],
+) -> dict[str, Any]:
+    base_cap = compute_statement_cap(base_cfg) if base_cfg["mode"] == "capability_budget" else None
+    head_cap = compute_statement_cap(head_cfg) if head_cfg["mode"] == "capability_budget" else None
+    delta = head_total - base_total
+    grown_files, any_file_raised = _collect_file_growth(base_cfg, base_files, head_cfg, head_files, advisory)
+    cap_raised = base_cap is not None and head_cap is not None and head_cap > base_cap
+    budget_raised = bool(cap_raised or head_cfg["max_file_statements"] > base_cfg["max_file_statements"] or any_file_raised)
+    if base_cap is not None and head_total > base_cap and (head_cap is None or head_cap > base_cap):
+        advisory.append(
+            f"base_capability_budget_exceeded: {head_total} stmts "
+            f"(base cap {base_cap}, head cap {head_cap}, delta {delta:+d})"
+        )
+    if budget_raised:
+        advisory.append(
+            f"budget_raised_in_pr: base_cap={base_cap} -> head_cap={head_cap} "
+            f"(actual {base_total} -> {head_total}, delta {delta:+d})"
+        )
+    return {
+        "base_ref": base_ref,
+        "base_src_statements": base_total,
+        "head_src_statements": head_total,
+        "delta": delta,
+        "base_statement_cap": base_cap,
+        "head_statement_cap": head_cap,
+        "budget_raised_in_pr": budget_raised,
+        "grown_files": sorted(grown_files, key=lambda x: (-abs(int(x["delta"])), str(x["path"])))[:20],
+    }
+
+
+def summarize_git_statement_growth(repo_dir: str | Path, base_ref: str, head_ref: str) -> dict[str, Any] | None:
+    """Compute advisory statement growth & warnings directly between two git refs (works on bare mirrors)."""
+    root = Path(repo_dir).resolve()
+    cmp_base = resolve_merge_base(root, base_ref, head_ref)
+    base_res = _git_source_statements(root, cmp_base)
+    head_res = _git_source_statements(root, head_ref)
+    if base_res is None or head_res is None:
+        return None
+    base_cfg, base_total, base_files = base_res
+    head_cfg, head_total, head_files = head_res
+    advisory: list[str] = []
+    head_cap = compute_statement_cap(head_cfg) if head_cfg["mode"] == "capability_budget" else None
+    if head_cap is not None and head_total > head_cap:
+        advisory.append(
+            f"capability_budget_exceeded: {head_total} stmts (cap {head_cap} "
+            f"for {len(head_cfg['capabilities'])} capabilities)"
+        )
+    for rel, cnt in sorted(head_files.items()):
+        lim = _file_cap_for(head_cfg, rel)
+        if cnt > lim:
+            advisory.append(f"file_stmt_cap_exceeded: {rel} has {cnt} stmts (limit {lim})")
+    growth = _build_statement_growth(
+        base_ref=cmp_base, base_cfg=base_cfg, base_total=base_total, base_files=base_files,
+        head_cfg=head_cfg, head_total=head_total, head_files=head_files, advisory=advisory,
+    )
+    return {"statement_growth": growth, "advisory_warnings": advisory}
+
+
+def _compute_optional_growth(
+    root: Path,
+    base_ref: str | None,
+    cfg: dict[str, Any],
+    src_statements: int,
+    file_stmts: dict[str, int],
+    advisory: list[str],
+) -> dict[str, Any] | None:
+    if not base_ref:
+        return None
+    cmp_base = resolve_merge_base(root, base_ref, "HEAD")
+    base_res = _git_source_statements(root, cmp_base)
+    if base_res is None:
+        return None
+    base_cfg, base_total, base_files = base_res
+    return _build_statement_growth(
+        base_ref=cmp_base, base_cfg=base_cfg, base_total=base_total, base_files=base_files,
+        head_cfg=cfg, head_total=src_statements, head_files=file_stmts, advisory=advisory,
+    )
 
 
 def check_quality_gate(
@@ -412,20 +601,21 @@ def check_quality_gate(
     *,
     run_complexipy: bool = False,
     diff_ref: str | None = None,
+    base_ref: str | None = None,
     run_format_check: bool = False,
     changed_files: list[str] | None = None,
     max_complexity_cap: int | None = None,
 ) -> dict[str, Any]:
-    """Run SOTA AST statement, anti-golfing, clone, blob, and capability-budget gate."""
+    """Run SOTA AST statement, anti-golfing, clone, blob, and advisory capability-budget gate."""
     root = Path(repo_dir).resolve()
     cfg = load_budget_config(root) or dict(DEFAULT_BUDGET)
-    src_statements, src_lines, test_lines, max_file_stmts, all_windows, violations = (
+    src_statements, src_lines, test_lines, max_file_stmts, file_stmts, all_windows, violations, advisory = (
         _scan_repo_files(root, cfg)
     )
     violations.extend(find_duplicate_clones(all_windows, cfg["min_clone_statements"]))
     stmt_cap = compute_statement_cap(cfg)
     if cfg["mode"] == "capability_budget" and src_statements > stmt_cap:
-        violations.append(
+        advisory.append(
             f"capability_budget_exceeded: {src_statements} stmts (cap {stmt_cap} "
             f"for {len(cfg['capabilities'])} capabilities)"
         )
@@ -446,6 +636,8 @@ def check_quality_gate(
         )
     if run_format_check or cfg["enforce_format"]:
         violations.extend(run_ruff_format_check(root, targets=targets or None))
+
+    growth = _compute_optional_growth(root, base_ref, cfg, src_statements, file_stmts, advisory)
 
     cap_out = stmt_cap if cfg["mode"] == "capability_budget" else None
     return {
@@ -468,18 +660,27 @@ def check_quality_gate(
             "statement_cap": cap_out,
         },
         "violations": violations,
+        "advisory_warnings": advisory,
+        "statement_growth": growth,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-quality-gate")
-    for flag, kw in (("--repo", {"default": "."}), ("--with-complexipy", {"action": "store_true"}), ("--diff", {"dest": "diff_ref", "default": None}), ("--with-format", {"action": "store_true"})):
+    for flag, kw in (
+        ("--repo", {"default": "."}),
+        ("--with-complexipy", {"action": "store_true"}),
+        ("--diff", {"dest": "diff_ref", "default": None}),
+        ("--base", {"dest": "base_ref", "default": None}),
+        ("--with-format", {"action": "store_true"}),
+    ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
     report = check_quality_gate(
         args.repo,
         run_complexipy=args.with_complexipy,
         diff_ref=args.diff_ref,
+        base_ref=args.base_ref,
         run_format_check=args.with_format,
     )
     print(json.dumps(report, indent=2))

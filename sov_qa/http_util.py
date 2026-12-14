@@ -1,6 +1,7 @@
 """Shared GitHub, sov-agent, and sov-agile HTTP clients with strict validation."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -173,6 +174,21 @@ class GitHubClient:
     def get_commit(self, owner: str, repo: str, sha: str) -> dict:
         return dict(self._req("GET", f"/repos/{owner}/{repo}/commits/{validate_sha(sha)}")[1] or {})
 
+    def get_file_content(self, owner: str, repo: str, path: str, *, ref: str) -> str | None:
+        clean_path = path.lstrip("/")
+        q = urllib.parse.urlencode({"ref": validate_sha(ref)})
+        try:
+            _, data = self._req("GET", f"/repos/{owner}/{repo}/contents/{clean_path}?{q}", use_etag=False)
+        except HttpClientError:
+            return None
+        if not isinstance(data, dict) or data.get("type") != "file" or data.get("encoding") != "base64":
+            return None
+        raw = str(data.get("content") or "")
+        try:
+            return base64.b64decode(raw, validate=False).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+
     def list_pr_files(self, owner: str, repo: str, number: int) -> list[str]:
         return [
             name
@@ -218,6 +234,14 @@ class GitHubClient:
             for f in ((data if isinstance(data, dict) else {}).get("files") or [])
             if isinstance(f, dict) and f.get("filename")
         ]
+
+    def get_merge_base_sha(self, owner: str, repo: str, base: str, head: str) -> str | None:
+        try:
+            data = self._req("GET", f"/repos/{owner}/{repo}/compare/{validate_sha(base)}...{validate_sha(head)}")[1]
+        except HttpClientError:
+            return None
+        sha = str(((data if isinstance(data, dict) else {}).get("merge_base_commit") or {}).get("sha") or "").strip()
+        return sha if _SHA_RE.fullmatch(sha) else None
 
     def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
         data = self._req("GET", f"/repos/{owner}/{repo}/commits/{validate_sha(sha)}/check-runs?per_page=100")[1]
