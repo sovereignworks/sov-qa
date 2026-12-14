@@ -64,8 +64,9 @@ def extract_decision_brief(answer: str, *, max_chars: int = 1600) -> str:
 
 _ENV_OR_TEST_MARKERS = (
     "connection refused", "timed out", "name or service not known",
-    "invalid_or_missing_http_check", "missing_expectation", "missing_path",
-    "status 0", '"status": 0', "missing_uat_auth", "uat_auth_path_mismatch",
+    "invalid_or_missing_http_check", "invalid_check_object", "invalid_headers",
+    "invalid expect_contains", "invalid expect_body_contains", "missing_expectation",
+    "missing_path", "status 0", '"status": 0', "missing_uat_auth", "uat_auth_path_mismatch",
 )
 
 

@@ -225,32 +225,28 @@ def load_program_config(repo_dir: str | Path) -> dict:
 
 def load_deploy_config(repo_dir: str | Path) -> dict | None:
     """Load .sovworks/deploy.toml if present."""
-    path = Path(repo_dir) / ".sovworks" / "deploy.toml"
-    if not path.is_file():
+    if not (path := Path(repo_dir) / ".sovworks" / "deploy.toml").is_file():
         return None
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    deploy_cmd = data.get("deploy_cmd")
-    smoke_cmd = data.get("smoke_cmd")
-    for label, cmd in (("deploy_cmd", deploy_cmd), ("smoke_cmd", smoke_cmd)):
-        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+    for label in ("deploy_cmd", "smoke_cmd"):
+        if not isinstance(cmd := data.get(label), list) or not cmd or not all(isinstance(x, str) for x in cmd):
             raise ValueError(f"invalid_{label}")
     return {
         "environment": str(data.get("environment") or "uat"),
-        "deploy_cmd": deploy_cmd,
-        "smoke_cmd": smoke_cmd,
+        "deploy_cmd": data["deploy_cmd"],
+        "smoke_cmd": data["smoke_cmd"],
         "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)),
         "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
         "idempotent_deploy": data.get("idempotent_deploy") is True,
     }
 
 
-def smoke_matches_live_sha(output: str, merge_sha: str) -> bool:
-    """Return True only when smoke output positively reports merge_sha as the live revision."""
-    return (
-        all(len(t) >= 12 and merge_sha.lower().startswith(t.lower()) for t in tags)
-        if (tags := re.findall(r"\b(?:live_sha|live|deployed_sha|sov_live_sha)\s*[=:]\s*([0-9a-f]{7,40})\b", output, re.IGNORECASE))
-        else any(bool(re.fullmatch(r"[0-9a-f]{12,40}", s := ln.strip(), re.IGNORECASE)) and merge_sha.lower().startswith(s.lower()) for ln in output.splitlines())
-    )
+def smoke_live_sha_state(output: str, merge_sha: str) -> str:
+    """Return 'match', 'mismatch', or 'none' for live revision tokens reported in smoke output."""
+    shas = re.findall(r"\b(?:live_sha|live|deployed_sha|sov_live_sha)\s*[=:]\s*([0-9a-f]{7,40})\b", output, re.IGNORECASE) or [
+        s for ln in output.splitlines() if re.fullmatch(r"[0-9a-f]{12,40}", s := ln.strip(), re.IGNORECASE)
+    ]
+    return "none" if not shas else ("match" if all(len(t) >= 12 and merge_sha.lower().startswith(t.lower()) for t in shas) else "mismatch")
 
 
 def _count_lines(path: Path) -> int:

@@ -455,6 +455,14 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
                 }))
                 self.assertTrue(conn_res["contract_update"]["eval_errors"])
                 self.assertEqual(classify_oracle_failure(conn_res)[:2], ("env_or_bad_test", False))
+                cpath_hdr = Path(td) / "contract_hdr.json"
+                cpath_hdr.write_text(json.dumps({"version": 1, "oracles": [{"id": "O2", "name": "h", "detail": "d", "status": "active", "check": {"name": "h1", "path": "/x", "headers": ["bad"], "expect_status": 200}}]}), encoding="utf-8")
+                hdr_res = run_oracle(repo_slug="sovereignworks/demo", uat_url=url, enrolled=enrolled, oracle_contract_path=cpath_hdr, agent=_agent({
+                    "passed": False, "summary": "endpoint failed", "qa_plan": {"checks": []},
+                    "defects": [{"title": "d", "repro": "GET /x", "expected": "200", "actual": "fail"}],
+                }))
+                self.assertIn("invalid_headers", hdr_res["contract_update"]["eval_errors"])
+                self.assertEqual(classify_oracle_failure(hdr_res)[:2], ("env_or_bad_test", False))
         finally:
             srv.shutdown()
             srv.server_close()

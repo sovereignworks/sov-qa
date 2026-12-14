@@ -180,15 +180,23 @@ class TestPhase3DeployIdempotency(unittest.TestCase):
             self.assertTrue(r3["delivered"] and r3["reconciled_deploy"])
             self.assertEqual(int(count_file.read_text()), 1)
 
-            # Attempt 4: expected={sha} live=<wrong> MUST NOT match live SHA, and quoted idempotent_deploy="false" MUST NOT enable redeploy!
+            # Attempt 4: expected={sha} live=<wrong>, contradictory bare SHAs, and receipt + mismatched live SHA MUST all pause ambiguous_deploy_state!
             from sov_qa.policy import load_deploy_config
             (sd / ".sovworks").mkdir(exist_ok=True)
             (sd / ".sovworks" / "deploy.toml").write_text('deploy_cmd = ["true"]\nsmoke_cmd = ["true"]\nidempotent_deploy = "false"\n', encoding="utf-8")
             self.assertFalse(load_deploy_config(sd)["idempotent_deploy"])  # type: ignore[index]
-            cfg_mismatch = {**cfg_generic, "idempotent_deploy": "false", "smoke_cmd": [sys.executable, "-c", f"print('expected={MERGE_SHA} live=' + 'b'*40)"]}
-            r4 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=sd, required_checks=req, deploy_config_override=cfg_mismatch, provenance_dir=unwritable_prov)  # type: ignore[arg-type]
-            self.assertFalse(r4["delivered"])
-            self.assertEqual(r4["reason"], "ambiguous_deploy_state")
+            prov_with_receipt = sd / "prov_rec"
+            prov_with_receipt.mkdir(exist_ok=True)
+            (prov_with_receipt / f"demo-{MERGE_SHA[:12]}.deployed.json").write_text('{"merge_sha":"' + MERGE_SHA + '"}\n', encoding="utf-8")
+            for pdir, smoke_expr in (
+                (unwritable_prov, f"print('expected={MERGE_SHA} live=' + 'b'*40)"),
+                (prov_with_receipt, f"print('expected={MERGE_SHA} live=' + 'b'*40)"),
+                (unwritable_prov, f"print('{MERGE_SHA}\\n' + 'b'*40)"),
+            ):
+                cfg_bad = {**cfg_generic, "idempotent_deploy": "false", "smoke_cmd": [sys.executable, "-c", smoke_expr]}
+                r_bad = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=sd, required_checks=req, deploy_config_override=cfg_bad, provenance_dir=pdir)  # type: ignore[arg-type]
+                self.assertFalse(r_bad["delivered"])
+                self.assertEqual(r_bad["reason"], "ambiguous_deploy_state")
             self.assertEqual(int(count_file.read_text()), 1)
 
 
