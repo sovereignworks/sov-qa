@@ -458,7 +458,7 @@ def _resolve_pr_merge_base(
     gh: GitHubClient, owner: str, short: str, mirror_root: Path | None, base_sha: str, head_sha: str,
 ) -> str | None:
     if mirror_root and _mirror_has_commit(mirror_root, short, base_sha) and _mirror_has_commit(mirror_root, short, head_sha):
-        return resolve_merge_base(mirror_root / f"{short}.git", base_sha, head_sha)
+        return resolve_merge_base(mirror_root / f"{short}.git", base_sha, head_sha, strict=True)
     if hasattr(gh, "get_merge_base_sha"):
         try:
             mb = gh.get_merge_base_sha(owner, short, base_sha, head_sha)

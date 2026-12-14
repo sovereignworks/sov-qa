@@ -550,7 +550,7 @@ def _build_statement_growth(
 def summarize_git_statement_growth(repo_dir: str | Path, base_ref: str, head_ref: str) -> dict[str, Any] | None:
     """Compute advisory statement growth & warnings directly between two git refs (works on bare mirrors)."""
     root = Path(repo_dir).resolve()
-    cmp_base = resolve_merge_base(root, base_ref, head_ref)
+    cmp_base = resolve_merge_base(root, base_ref, head_ref) or base_ref
     base_res = _git_source_statements(root, cmp_base)
     head_res = _git_source_statements(root, head_ref)
     if base_res is None or head_res is None:
@@ -585,7 +585,7 @@ def _compute_optional_growth(
 ) -> dict[str, Any] | None:
     if not base_ref:
         return None
-    cmp_base = resolve_merge_base(root, base_ref, "HEAD")
+    cmp_base = resolve_merge_base(root, base_ref, "HEAD") or base_ref
     base_res = _git_source_statements(root, cmp_base)
     if base_res is None:
         return None

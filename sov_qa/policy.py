@@ -272,7 +272,7 @@ def _detect_ci_gate_base(root: Path) -> str:
 def _ci_gate_tamper_violations(root: Path, base: str) -> list[str]:
     if not base:
         return []
-    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver())
+    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver(root))
     tampered = [str(x) for x in (rep.get("tampered_files") or [])]
     return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(tampered) or 'diff_error'}"]
 
@@ -430,9 +430,13 @@ def main(argv: list[str] | None = None) -> int:
     gg = sub.add_parser("gate-guard")
     for fl, df in (("--repo", "."), ("--base", ""), ("--head", "HEAD"), ("--human-approver", "")):
         gg.add_argument(fl, default=df, required=(fl == "--base"))
+    gg.add_argument("--github-pr-approver", action="store_true")
     args = parser.parse_args(argv)
+    approver = args.human_approver if args.cmd != "size-gate" else ""
+    if args.cmd == "gate-guard" and not approver and args.github_pr_approver:
+        approver = github_pr_human_approver(Path(args.repo).resolve(), args.head)
     report = check_size_gate(args.repo) if args.cmd == "size-gate" else check_gate_tamper(
-        args.repo, args.base, args.head, human_approved_by=args.human_approver
+        args.repo, args.base, args.head, human_approved_by=approver
     )
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1

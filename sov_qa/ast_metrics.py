@@ -249,25 +249,49 @@ def latest_human_gate_approver(reviews: list[Any], sha: str) -> str:
     return next((u for u, st in latest.items() if st == "APPROVED"), "")
 
 
-def github_pr_human_approver() -> str:
+def _fetch_pr_reviews(api: str, repo: str, num: int, tok: str) -> list[Any]:
+    all_reviews: list[Any] = []
+    for page in range(1, 11):
+        req = urllib.request.Request(
+            f"{api}/repos/{repo}/pulls/{num}/reviews?per_page=100&page={page}",
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            batch = json.loads(resp.read())
+        if not isinstance(batch, list):
+            break
+        all_reviews.extend(batch)
+        if len(batch) < 100:
+            break
+    return all_reviews
+
+
+def _load_verified_pr_ref(ev_path: str, root: Path | None, head_ref: str) -> tuple[int, str] | None:
+    pr = json.loads(Path(ev_path).read_text(encoding="utf-8")).get("pull_request") or {}
+    num = int(pr.get("number") or 0)
+    head = pr.get("head") or {}
+    sha = str(head.get("sha") or "").strip().lower()
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip().lower()
+    if not (num and len(sha) == 40):
+        return None
+    if root is not None and not _head_matches_pr_sha(root, head_ref, sha, base_sha):
+        return None
+    if head.get("repo") is not None and not _same_pr_repo(pr):
+        return None
+    return num, sha
+
+
+def github_pr_human_approver(root: Path | None = None, head_ref: str = "HEAD") -> str:
     """Return approved human login when running in GitHub Actions PR with an exact-SHA approval."""
     tok, repo, ev_path = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH"))
     if not (tok and repo and ev_path and Path(ev_path).is_file()):
         return ""
     try:
-        pr = json.loads(Path(ev_path).read_text(encoding="utf-8")).get("pull_request") or {}
-        num, sha, api = int(pr.get("number") or 0), str((pr.get("head") or {}).get("sha") or ""), os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-        all_reviews: list[Any] = []
-        for page in range(1, 11 if (num and len(sha) == 40) else 1):
-            req = urllib.request.Request(f"{api}/repos/{repo}/pulls/{num}/reviews?per_page=100&page={page}", headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                batch = json.loads(resp.read())
-            if not isinstance(batch, list):
-                break
-            all_reviews.extend(batch)
-            if len(batch) < 100:
-                break
-        return latest_human_gate_approver(all_reviews, sha)
+        pr_ref = _load_verified_pr_ref(ev_path, root, head_ref)
+        if pr_ref is None:
+            return ""
+        api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        return latest_human_gate_approver(_fetch_pr_reviews(api, repo, pr_ref[0], tok), pr_ref[1])
     except Exception:  # noqa: BLE001
         return ""
 
@@ -370,23 +394,33 @@ def read_git_regular_file(root: Path, ref: str, rel_path: str) -> str | None:
     return show.stdout if show.returncode == 0 else None
 
 
-def resolve_merge_base(root: Path, base_ref: str, head_ref: str) -> str:
-    """Resolve git merge-base between base_ref and head_ref (falls back to base_ref if unavailable)."""
+def resolve_merge_base(root: Path, base_ref: str, head_ref: str, *, strict: bool = False) -> str | None:
+    """Resolve git merge-base between base_ref and head_ref (None on failure if strict=True, else base_ref)."""
+    fallback: str | None = None if strict else base_ref
     try:
         proc = subprocess.run(["git", "merge-base", base_ref, head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
     except (subprocess.TimeoutExpired, OSError):
-        return base_ref
-    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else base_ref
+        return fallback
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else fallback
 
 
 def _is_git_advisory_budget_only_change(root: Path, base_ref: str, head_ref: str, diff_rows: list[tuple[str, list[str]]]) -> bool:
     budget_rows = [(st, ps) for st, ps in diff_rows if any(p.replace("\\", "/").lstrip("/").lower() == "sov_budget.toml" for p in ps)]
     if len(budget_rows) != 1 or budget_rows[0][0] != "M" or budget_rows[0][1] != ["sov_budget.toml"]:
         return False
-    cmp_base = resolve_merge_base(root, base_ref, head_ref)
+    cmp_base = resolve_merge_base(root, base_ref, head_ref, strict=True)
+    if cmp_base is None:
+        return False
     base_txt = read_git_regular_file(root, cmp_base, "sov_budget.toml")
     head_txt = read_git_regular_file(root, head_ref, "sov_budget.toml")
     return is_advisory_budget_only_toml_diff(base_txt, head_txt)
+
+
+def _pyproject_gate_changed(root: Path, base_ref: str, head_ref: str) -> bool:
+    cmp_base = resolve_merge_base(root, base_ref, head_ref, strict=True)
+    if cmp_base is None:
+        return True
+    return _load_git_pyproject_gates(root, cmp_base) != _load_git_pyproject_gates(root, head_ref)
 
 
 def check_gate_tamper(
@@ -400,9 +434,7 @@ def check_gate_tamper(
     diff_rows = [(parts[0], parts[1:]) for ln in proc.stdout.splitlines() if ln.strip() and len(parts := ln.split("\t")) >= 2]
     paths = [p for _, ps in diff_rows for p in ps]
     tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
-    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and (
-        _load_git_pyproject_gates(root, base_ref) != _load_git_pyproject_gates(root, head_ref)
-    ):
+    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and _pyproject_gate_changed(root, base_ref, head_ref):
         tampered.append("pyproject.toml:gate_config")
     advisory_budget_edit = False
     if tampered == ["sov_budget.toml"] and _is_git_advisory_budget_only_change(root, base_ref, head_ref, diff_rows):
