@@ -25,6 +25,7 @@ from .policy import (
     check_changed_paths,
     load_deploy_config,
     load_enrolled_repos,
+    smoke_matches_live_sha,
 )
 from .review import REVIEW_CHECK_NAME, extract_story_id
 
@@ -276,9 +277,9 @@ def _deploy_or_reconcile_live(
     if reconciled_merge:
         has_receipt = _has_deploy_receipt(provenance_dir, short, merge_sha)
         pre_rc, pre_out = _run_hook(deploy_cfg["smoke_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["smoke_timeout_s"])
-        if pre_rc == 0 and (merge_sha[:12] in pre_out or has_receipt):
+        if pre_rc == 0 and (smoke_matches_live_sha(pre_out, merge_sha) or has_receipt):
             return True, 0, pre_out, None
-        if not (bool(deploy_cfg.get("idempotent_deploy")) and not has_receipt):
+        if not (deploy_cfg.get("idempotent_deploy") is True and not has_receipt):
             return False, pre_rc, pre_out, {"ok": False, "delivered": False, "reason": "ambiguous_deploy_state", "merge_sha": merge_sha, "exit_code": pre_rc, "output": pre_out}
     dep_rc, dep_out = _run_hook(deploy_cfg["deploy_cmd"], sha=merge_sha, repo=full_repo, cwd=work_cwd, timeout_s=deploy_cfg["deploy_timeout_s"])
     if dep_rc != 0:

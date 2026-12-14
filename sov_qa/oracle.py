@@ -329,7 +329,7 @@ def _apply_living_oracle_updates(
         return {
             "updated": True, "applied": applied, "version": contract["version"], "eval_ok": eval_ok,
             "needs_human_review": has_unreviewed, "http_checks": len(http_results),
-            "eval_errors": [e for r in http_results for e in (r.get("errors") or [])][:10],
+            "eval_errors": [e for r in http_results for e in (*(r.get("errors") or ()), *([r["error"]] if r.get("error") else ()))][:10],
             "failed_checks": [by_name[str(r.get("name") or "")] for r in http_results if not r.get("ok") and str(r.get("name") or "") in by_name],
             "deferred_oracles": deferred_ids,
         }

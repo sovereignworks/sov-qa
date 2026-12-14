@@ -240,8 +240,17 @@ def load_deploy_config(repo_dir: str | Path) -> dict | None:
         "smoke_cmd": smoke_cmd,
         "deploy_timeout_s": float(data.get("deploy_timeout_s", 120.0)),
         "smoke_timeout_s": float(data.get("smoke_timeout_s", 60.0)),
-        "idempotent_deploy": bool(data.get("idempotent_deploy", False)),
+        "idempotent_deploy": data.get("idempotent_deploy") is True,
     }
+
+
+def smoke_matches_live_sha(output: str, merge_sha: str) -> bool:
+    """Return True only when smoke output positively reports merge_sha as the live revision."""
+    return (
+        all(len(t) >= 12 and merge_sha.lower().startswith(t.lower()) for t in tags)
+        if (tags := re.findall(r"\b(?:live_sha|live|deployed_sha|sov_live_sha)\s*[=:]\s*([0-9a-f]{7,40})\b", output, re.IGNORECASE))
+        else any(bool(re.fullmatch(r"[0-9a-f]{12,40}", s := ln.strip(), re.IGNORECASE)) and merge_sha.lower().startswith(s.lower()) for ln in output.splitlines())
+    )
 
 
 def _count_lines(path: Path) -> int:

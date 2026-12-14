@@ -180,6 +180,17 @@ class TestPhase3DeployIdempotency(unittest.TestCase):
             self.assertTrue(r3["delivered"] and r3["reconciled_deploy"])
             self.assertEqual(int(count_file.read_text()), 1)
 
+            # Attempt 4: expected={sha} live=<wrong> MUST NOT match live SHA, and quoted idempotent_deploy="false" MUST NOT enable redeploy!
+            from sov_qa.policy import load_deploy_config
+            (sd / ".sovworks").mkdir(exist_ok=True)
+            (sd / ".sovworks" / "deploy.toml").write_text('deploy_cmd = ["true"]\nsmoke_cmd = ["true"]\nidempotent_deploy = "false"\n', encoding="utf-8")
+            self.assertFalse(load_deploy_config(sd)["idempotent_deploy"])  # type: ignore[index]
+            cfg_mismatch = {**cfg_generic, "idempotent_deploy": "false", "smoke_cmd": [sys.executable, "-c", f"print('expected={MERGE_SHA} live=' + 'b'*40)"]}
+            r4 = ship_pr(repo_slug="sovereignworks/demo", pr_number=10, enrolled=enrolled, gh=gh, mirror_dir=sd, required_checks=req, deploy_config_override=cfg_mismatch, provenance_dir=unwritable_prov)  # type: ignore[arg-type]
+            self.assertFalse(r4["delivered"])
+            self.assertEqual(r4["reason"], "ambiguous_deploy_state")
+            self.assertEqual(int(count_file.read_text()), 1)
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--child":

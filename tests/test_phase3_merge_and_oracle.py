@@ -444,6 +444,17 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
                 "defects": [{"title": "d", "repro": "GET /x", "expected": "200", "actual": "500"}],
             }))
             self.assertEqual(classify_oracle_failure(bad_res)[:2], ("env_or_bad_test", False))
+
+            # 5) Contract-only HTTP transport error ("error" singular) preserved in eval_errors -> classified env_or_bad_test!
+            with tempfile.TemporaryDirectory() as td:
+                cpath = Path(td) / "contract_conn.json"
+                cpath.write_text(json.dumps({"version": 1, "oracles": [{"id": "O1", "name": "c", "detail": "d", "status": "active", "check": {"name": "c1", "path": "/x", "expect_status": 200}}]}), encoding="utf-8")
+                conn_res = run_oracle(repo_slug="sovereignworks/demo", uat_url="http://127.0.0.1:1", enrolled=enrolled, oracle_contract_path=cpath, agent=_agent({
+                    "passed": False, "summary": "endpoint failed", "qa_plan": {"checks": []},
+                    "defects": [{"title": "d", "repro": "GET /x", "expected": "200", "actual": "fail"}],
+                }))
+                self.assertTrue(conn_res["contract_update"]["eval_errors"])
+                self.assertEqual(classify_oracle_failure(conn_res)[:2], ("env_or_bad_test", False))
         finally:
             srv.shutdown()
             srv.server_close()
