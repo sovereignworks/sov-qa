@@ -104,13 +104,15 @@ def _rev_check(conclusion: str = "success", *, status: str = "completed", app_id
 class TestRoutinePRReconciler(unittest.TestCase):
     def test_routine_pr_waits_ci_triggers_review_merges_and_reconciles_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            gh = _FakeGH(checks_by_sha={SHA1: [_ci_check("test-pg17", "", status="in_progress")]})
+            # GitHub reports mergeable_state="blocked" while required sov-qa/review check is missing
+            gh = _FakeGH(mergeable_state="blocked", checks_by_sha={SHA1: [_ci_check("test-pg17", "", status="in_progress")]})
             target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test-pg17",))
             review_calls: list[tuple[str, int, str]] = []
 
             def _runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
                 review_calls.append((repo, pr_num, fam))
                 gh.checks_by_sha[SHA1].append(_rev_check("success"))
+                gh.mergeable_state = "clean"
                 return {"returncode": 0}
 
             r1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))

@@ -39,7 +39,6 @@ HOLD_LABELS = frozenset({
     "hold", "do-not-merge", "wip", "needs-human-decision",
     "production-rollout", "paid-run", "policy-change", "permissions-change", "irreversible",
 })
-_UNMERGEABLE_STATES = frozenset({"dirty", "behind", "blocked", "unstable", "draft"})
 _FAILED_CI = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure"})
 
 
@@ -193,7 +192,7 @@ def _check_mergeability(
     if pr.get("mergeable") is False or mstate in ("dirty", "behind"):
         reason = "branch_behind" if mstate == "behind" else "merge_conflict"
         return _route_failure(state, failure_router, target, full_repo, head_sha, "behind_routed" if reason == "branch_behind" else "conflict_routed", reason, mstate)
-    return _res(ok=False, action="held", reason=f"merge_blocked:{mstate}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha) if mstate in _UNMERGEABLE_STATES else None
+    return None
 
 
 def _evaluate_review_gate(
