@@ -175,7 +175,12 @@ def _direct_prompt(
         ),
     ]
     if advisory_budget_lines:
-        parts.append("\nADVISORY STATEMENT BUDGET TELEMETRY (computed from trusted base/head):\n" + "\n".join(advisory_budget_lines))
+        parts.append(
+            "\nADVISORY STATEMENT BUDGET TELEMETRY (computed from trusted base/head):\n"
+            "Policy: repo-total and per-file statement thresholds are advisory; assess growth for "
+            "unnecessary bloat or maintainability regressions while keeping all other hard gates intact.\n"
+            + "\n".join(advisory_budget_lines)
+        )
     if prior_sha and incremental_files is not None:
         prior_txt = "\n".join(f"- {f}" for f in (prior_findings or [])) or "- (none recorded)"
         parts.append(
