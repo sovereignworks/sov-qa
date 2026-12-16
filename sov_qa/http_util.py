@@ -284,6 +284,20 @@ class GitHubClient:
         data = self._req("PUT", f"/repos/{owner}/{repo}/pulls/{int(number)}/merge", {"sha": validate_sha(sha), "merge_method": method})[1]
         return dict(data) if isinstance(data, dict) else {}
 
+    def list_workflow_runs_for_sha(self, owner: str, repo: str, head_sha: str) -> list[dict]:
+        data = self._req("GET", f"/repos/{owner}/{repo}/actions/runs?head_sha={validate_sha(head_sha)}&per_page=30")[1]
+        runs = (data if isinstance(data, dict) else {}).get("workflow_runs", [])
+        return [dict(r) for r in runs if isinstance(r, dict)]
+
+    def list_workflow_run_jobs(self, owner: str, repo: str, run_id: int) -> list[dict]:
+        data = self._req("GET", f"/repos/{owner}/{repo}/actions/runs/{int(run_id)}/jobs?per_page=100")[1]
+        jobs = (data if isinstance(data, dict) else {}).get("jobs", [])
+        return [dict(j) for j in jobs if isinstance(j, dict)]
+
+    def rerun_failed_jobs(self, owner: str, repo: str, run_id: int) -> dict:
+        _, data = self._req("POST", f"/repos/{owner}/{repo}/actions/runs/{int(run_id)}/rerun-failed-jobs", {})
+        return dict(data) if isinstance(data, dict) else {"ok": True}
+
     def _graphql(self, query: str, variables: dict) -> dict:
         _, data = self._req("POST", "/graphql", {"query": query, "variables": variables})
         if not isinstance(data, dict) or data.get("errors"):
@@ -356,6 +370,10 @@ class AgentClient:
             _, run, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}", token=self.token, timeout_s=15.0)
             assert isinstance(run, dict)
         return run
+
+    def get_call(self, call_id: str) -> dict:
+        _, data, _ = http_json("GET", f"{self.base_url}/v1/calls/{validate_call_id(call_id)}", token=self.token, timeout_s=15.0)
+        return dict(data) if isinstance(data, dict) else {}
 
     def get_attestation(self, call_id: str) -> dict:
         validate_call_id(call_id)

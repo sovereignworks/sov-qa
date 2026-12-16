@@ -87,17 +87,16 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
             self.assertEqual(res_down["reason"], "reviewer_infra_failure")
             gh.create_check_run.assert_not_called()
 
-            # Real HttpClientError(429) and TimeoutError exceptions also fail over cleanly!
+            # Real HttpClientError(429) fails over once to next healthy family; local TimeoutError parks for call-ID reconciliation (no blind 2nd fallback).
             gh.reset_mock()
             agent_exc = mock.Mock(spec=AgentClient)
             agent_exc.call_and_wait.side_effect = [
                 HttpClientError(429, "rate_limited"),
-                TimeoutError("agent poll timed out"),
                 {
-                    "id": "c-xai-ok",
+                    "id": "c-openai-429-ok",
                     "state": "done",
-                    "family": "xai",
-                    "answer": json.dumps({"verdict": "APPROVE", "summary": "OK after 429+timeout", "findings": []}),
+                    "family": "openai",
+                    "answer": json.dumps({"verdict": "APPROVE", "summary": "OK after 429", "findings": []}),
                 },
             ]
             res_exc = review_direct_pr(
@@ -112,7 +111,7 @@ class Sprint2FailureInjectionTests(unittest.TestCase):
                 mirror_root=Path(td) / "no-mirrors",
             )
             self.assertTrue(res_exc["approved"], res_exc)
-            self.assertEqual(res_exc["reviewer_families"], ["xai"])
+            self.assertEqual(res_exc["reviewer_families"], ["openai"])
 
             # 2-seat review where Seat 1 fails over and exhausts remaining families returns retryable infra_error (not RuntimeError!)
             gh.reset_mock()

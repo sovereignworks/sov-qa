@@ -401,7 +401,9 @@ def _build_architect_decision(
     }
 
 
-_LEDGER_STATUS_RANK = {"awaiting_architect_decision": 4, "in_progress": 3, "rejected": 2, "approved": 1}
+_LEDGER_STATUS_RANK = {
+    "awaiting_architect_decision": 4, "in_progress": 3, "pending_seat_recovery": 3, "rejected": 2, "approved": 1,
+}
 
 
 def _all_alias_keys(ledger: dict, task_key: str, pr_key: str) -> set[str]:
@@ -502,12 +504,30 @@ def _check_r2_binding(
     return None
 
 
+def _check_seat_recovery_hold(
+    prev: dict, *, task_key: str, pr_key: str, head_sha: str, base_sha: str | None,
+    prior_sha: str | None, next_round: int, max_rounds: int,
+) -> dict | None:
+    raw_rec = prev.get("seat_recovery")
+    rec: dict = raw_rec if isinstance(raw_rec, dict) else {}
+    raw_bind = rec.get("binding")
+    bind: dict = raw_bind if isinstance(raw_bind, dict) else {}
+    if bind.get("head_sha") == head_sha and str(bind.get("base_sha") or "") == str(base_sha or ""):
+        return None
+    return _escalation_block(
+        "stale_head_during_seat_recovery", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        prior_sha=prior_sha, round_number=int(prev.get("in_progress_round") or next_round), max_rounds=max_rounds,
+        prev=prev, extra={"expected_recovery_head_sha": bind.get("head_sha"), "expected_recovery_base_sha": bind.get("base_sha")},
+    )
+
+
 def _check_status_holds(
     prev: dict,
     *,
     task_key: str,
     pr_key: str,
     head_sha: str,
+    base_sha: str | None = None,
     prior_sha: str | None,
     rounds_done: int,
     next_round: int,
@@ -519,6 +539,11 @@ def _check_status_holds(
             "interrupted_review_requires_reconciliation", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
             prior_sha=prior_sha, round_number=int(prev.get("in_progress_round") or next_round), max_rounds=max_rounds,
             prev=prev, extra={"in_progress_head_sha": prev.get("in_progress_head_sha"), "reserved_at": prev.get("reserved_at")},
+        )
+    if status == "pending_seat_recovery":
+        return _check_seat_recovery_hold(
+            prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, base_sha=base_sha,
+            prior_sha=prior_sha, next_round=next_round, max_rounds=max_rounds,
         )
     if status == "awaiting_architect_decision":
         return _escalation_block(
@@ -547,17 +572,19 @@ def _check_round_preconditions(
 ) -> tuple[dict | None, int]:
     """Enforce bounded two-round cap, exact-head evidence, durable in-progress hold, and base binding BEFORE model call."""
     rounds_done = int(prev.get("rounds_completed") or prev.get("attempts") or 0)
-    next_round, prior_sha = rounds_done + 1, _prior_reviewed_sha(prev)
+    resuming = prev.get("status") == "pending_seat_recovery"
+    next_round = int(prev.get("in_progress_round") or (rounds_done + 1)) if resuming else (rounds_done + 1)
+    prior_sha = _prior_reviewed_sha(prev)
     if expected_head_sha and validate_sha(expected_head_sha) != head_sha:
         return _escalation_block(
             "stale_head_evidence", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
             prior_sha=prior_sha, round_number=next_round, max_rounds=max_rounds, prev=prev,
             extra={"expected_head_sha": expected_head_sha},
         ), next_round
-    if (hold := _check_status_holds(prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, prior_sha=prior_sha, rounds_done=rounds_done, next_round=next_round, max_rounds=max_rounds)) is not None:
+    if (hold := _check_status_holds(prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, rounds_done=rounds_done, next_round=next_round, max_rounds=max_rounds)) is not None:
         return hold, next_round
     rejected_shas = set(prev.get("rejected_shas") or []) | ({str(prev["rejected_sha"])} if prev.get("rejected_sha") else set())
-    if head_sha in rejected_shas:
+    if not resuming and head_sha in rejected_shas:
         return {"ok": False, "approved": False, "reason": "rework_shopping_blocked", "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}, next_round
     if rounds_done >= max_rounds:
         return _escalation_block(
@@ -760,6 +787,37 @@ def _restore_unstarted_round(
             for key in aliases:
                 ledger.pop(key, None)
         _save_ledger(ledger_file, ledger)
+
+
+def _persist_seat_recovery(
+    ledger_file: Path | None,
+    task_key: str,
+    pr_key: str,
+    prev: dict,
+    *,
+    head_sha: str,
+    base_sha: str | None,
+    prior_sha: str | None,
+    round_number: int,
+    max_rounds: int,
+    seat_recovery: dict,
+    status: str = "in_progress",
+) -> None:
+    """Persist per-seat verdicts, call IDs, attempts, and binding durably across restarts."""
+    entry = {
+        **prev,
+        "task_key": task_key,
+        "pr_key": pr_key,
+        "status": status,
+        "in_progress_round": round_number,
+        "in_progress_head_sha": head_sha,
+        "in_progress_base_sha": str(base_sha or prev.get("base_sha") or ""),
+        "in_progress_prior_sha": prior_sha,
+        "max_rounds": max_rounds,
+        "seat_recovery": seat_recovery,
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    _write_round_ledger(ledger_file, task_key, pr_key, entry)
 
 
 def _record_retryable_state(
