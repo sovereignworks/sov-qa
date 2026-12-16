@@ -84,8 +84,9 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                     self.send_json(200, st["prs"][num])
                     return
                 if "/compare/" in self.path:
+                    base_ref = self.path.split("/compare/")[1].split("...")[0]
                     files = [{"filename": e if isinstance(e, str) else e["filename"], "patch": "@@ -10,3 +10,5 @@\n+fixed = True\n"} for e in st["pr_files"].get(1, [])]
-                    self.send_json(200, {"files": files})
+                    self.send_json(200, {"status": "ahead", "merge_base_commit": {"sha": base_ref}, "files": files})
                     return
                 if "/check-runs" in self.path:
                     sha = self.path.split("/commits/")[1].split("/")[0]

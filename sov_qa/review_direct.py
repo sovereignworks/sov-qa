@@ -33,21 +33,22 @@ from .policy import (
 )
 from .review import (
     _CALL_TRAILER_RE,
-    _FILE_LINE_RE,
+    DEFAULT_REVIEW_LEDGER_PATH,
     REVIEW_CHECK_NAME,
     SKILLS_DIR,
     _build_architect_decision,
     _check_round_preconditions,
+    _extract_prior_scope_lines,
     _finalize_round_outcome,
     _load_ledger,
     _load_strict_r2_delta,
     _load_task_entry,
     _max_rounds_for_profile,
-    _norm_ref_path,
     _persist_escalation,
     _prior_reviewed_sha,
     _record_retryable_state,
     _reserve_round_dispatch,
+    _resolve_ledger_path,
     _resolve_task_key,
     _retryable_result,
     _review_file_lock,
@@ -335,16 +336,16 @@ def _run_review_seats(
 
 def _prepare_rereview_scope(
     gh: GitHubClient, owner: str, short: str, head_sha: str, prev: dict, round_number: int,
-) -> tuple[str | None, list[str], dict[str, set[int]] | None, set[str], str, str]:
+) -> tuple[str | None, list[str], dict[str, set[int]] | None, dict[str, set[int]], str, str]:
     prior_sha = _prior_reviewed_sha(prev)
     prior_findings = [str(f) for f in (prev.get("findings") or [])]
-    prior_files = {_norm_ref_path(p) for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
+    prior_lines = _extract_prior_scope_lines(prior_findings)
     if round_number < 2 and not prior_sha:
-        return None, prior_findings, None, prior_files, "", ""
+        return None, prior_findings, None, prior_lines, "", ""
     if not prior_sha:
-        return None, prior_findings, None, prior_files, "", "r2_delta_unavailable"
+        return None, prior_findings, None, prior_lines, "", "r2_delta_unavailable"
     changed, delta_diff, delta_err = _load_strict_r2_delta(gh, owner, short, prior_sha, head_sha)
-    return prior_sha, prior_findings, changed, prior_files, delta_diff, delta_err
+    return prior_sha, prior_findings, changed, prior_lines, delta_diff, delta_err
 
 
 def _collect_policy_paths(patches: list[dict]) -> tuple[list[str], list[str]]:
@@ -415,7 +416,7 @@ def _resolve_alias(alias: str | None, needed: int) -> str | None:
 
 
 def _retryable_reason(
-    seats: list[dict], *, infra_error: bool, changed_lines: dict[str, set[int]] | None, prior_files: set[str]
+    seats: list[dict], *, infra_error: bool, changed_lines: dict[str, set[int]] | None, prior_lines: dict[str, set[int]]
 ) -> tuple[str | None, list[str], list[str]]:
     if infra_error:
         return "reviewer_infra_failure", [], []
@@ -425,7 +426,7 @@ def _retryable_reason(
     if conflicts:
         return None, [], conflicts
     if changed_lines is not None:
-        ok, oos_crit = _scope_r2_seats(seats, changed_lines=changed_lines, prior_files=prior_files)
+        ok, oos_crit = _scope_r2_seats(seats, changed_lines=changed_lines, prior_lines=prior_lines)
         if not ok:
             return "out_of_scope_rereview_findings", oos_crit, []
         return None, oos_crit, []
@@ -576,7 +577,14 @@ def _r2_missing_delta_response(
 def _direct_verdict_approved(seats: list[dict], clean_author: str, needed: int, conflicts: list[str]) -> tuple[list[str], bool]:
     reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != clean_author]
     criticals = [f for s in seats for f in (s.get("critical_findings") or [])]
-    approved = len(set(reviewer_families)) >= needed and all(s["verdict"] == "APPROVE" for s in seats) and not conflicts and not criticals
+    blocking = [f for s in seats for f in (s.get("grounded_findings") or [])]
+    approved = (
+        len(set(reviewer_families)) >= needed
+        and all(s["verdict"] == "APPROVE" for s in seats)
+        and not conflicts
+        and not criticals
+        and not blocking
+    )
     return reviewer_families, approved
 
 
@@ -629,7 +637,7 @@ def review_direct_pr(
         return blocked
 
     advisory_budget_lines, budget_telemetry = _format_advisory_budget_lines(mirror_root, short, base_sha, head_sha)
-    ledger_file = Path(ledger_path) if ledger_path else None
+    ledger_file = _resolve_ledger_path(ledger_path)
     resolved_task_key, pr_key = _resolve_task_key(full_repo, pr_number, task_key=task_key)
     with _review_file_lock(ledger_file, scope_name=resolved_task_key, non_blocking=True) as acquired:
         if not acquired:
@@ -641,7 +649,7 @@ def review_direct_pr(
             return pre_err
 
         needed = max(1, required_reviewer_families(policy_paths))
-        prior_sha, prior_findings, changed_lines, prior_files, delta_diff, delta_err = _prepare_rereview_scope(gh, owner, short, head_sha, prev, round_number)
+        prior_sha, prior_findings, changed_lines, prior_lines, delta_diff, delta_err = _prepare_rereview_scope(gh, owner, short, head_sha, prev, round_number)
         if delta_err or ((round_number >= 2 or prior_sha) and changed_lines is None):
             return _r2_missing_delta_response(ledger_file, resolved_task_key, pr_key, prev, reason=delta_err, head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prior_findings=prior_findings)
         has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
@@ -666,7 +674,7 @@ def review_direct_pr(
             author_family=clean_author, needed=needed, has_workspace=has_workspace,
             primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
         )
-        retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_files=prior_files)
+        retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_lines=prior_lines)
         if retry_reason is not None:
             return _record_retryable(ledger_file, resolved_task_key, pr_key, prev, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
 
@@ -702,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--github-token-file", {"required": True}),
         ("--agent-url", {"default": "http://127.0.0.1:18790"}),
         ("--agent-token-file", {"required": True}),
-        ("--ledger-file", {"default": "/var/lib/sovworks/qa/direct_review_ledger.json"}),
+        ("--ledger-file", {"default": DEFAULT_REVIEW_LEDGER_PATH}),
         ("--mirror-root", {"default": str(DEFAULT_MIRROR_ROOT)}),
         ("--task-key", {"default": None}),
         ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),

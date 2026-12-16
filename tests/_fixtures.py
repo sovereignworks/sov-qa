@@ -289,3 +289,4 @@ class StubAgile:
         self.calls.append((op, dict(kwargs)))
         val = self.responses.get(op, self.default)
         return val(kwargs) if callable(val) else val
+

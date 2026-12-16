@@ -198,6 +198,7 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             gh.list_pr_files.return_value = ["app.py", "other.py"]
             gh.get_commit.return_value = {"commit": {"message": "fix\n\nSov-Author-Call-Id: call-r2\n"}}
             gh.compare_commits.return_value = [{"filename": "app.py", "patch": "@@ -10,2 +10,4 @@\n+    return 1\n"}]
+            gh.compare_commits_meta.return_value = {"status": "ahead", "merge_base_sha": sha1, "files": gh.compare_commits.return_value}
             agent = mock.Mock()
             agent.get_attestation.return_value = {
                 "id": "call-r2", "state": "done", "family": "openai",

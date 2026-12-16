@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from .policy import (
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 REVIEW_CHECK_NAME = "sov-qa/review"
+DEFAULT_REVIEW_LEDGER_PATH = "/var/lib/sovworks/qa/review_ledger.json"
 _CALL_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Author-Call-Id:\s*([A-Za-z0-9_-]{4,64})\s*$")
 _STORY_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Story-Id:\s*([A-Za-z0-9_-]{4,64})\s*$")
 _BASE_SHA_TRAILER_RE = re.compile(r"(?im)^\s*Sov-Base-Sha:\s*([0-9a-f]{40})\s*$")
@@ -91,22 +93,35 @@ def _changed_lines_by_file(compare_files: list[dict]) -> dict[str, set[int]]:
     return by_file
 
 
+def _extract_prior_scope_lines(prior_findings: list[str]) -> dict[str, set[int]]:
+    lines: dict[str, set[int]] = {}
+    for finding in prior_findings:
+        for path, raw_ln in _FILE_LINE_RE.findall(finding):
+            lines.setdefault(_norm_ref_path(path), set()).add(int(raw_ln))
+    return lines
+
+
 def _finding_in_rereview_scope(
-    finding: str, *, changed_lines: dict[str, set[int]], prior_files: set[str],
+    finding: str,
+    *,
+    changed_lines: dict[str, set[int]],
+    prior_lines: dict[str, set[int]] | None = None,
+    prior_files: set[str] | None = None,
 ) -> bool:
-    """Allow re-review blocking findings ONLY on failing tests, prior findings, or lines touched since prior_sha."""
+    """Allow re-review blocking findings ONLY on failing tests, prior finding lines (±3), or lines touched since prior_sha."""
     if _RUNTIME_FAIL_RE.search(finding):
         return True
     refs = _FILE_LINE_RE.findall(finding)
     if not refs:
         return False
     for path, raw_ln in refs:
-        norm = _norm_ref_path(path)
-        ln = int(raw_ln)
-        if norm in prior_files:
+        norm, ln = _norm_ref_path(path), int(raw_ln)
+        if prior_lines is not None:
+            if any(abs(ln - t) <= 3 for t in prior_lines.get(norm, ())):
+                return True
+        elif prior_files and norm in prior_files:
             return True
-        touched = changed_lines.get(norm)
-        if touched and any(abs(ln - t) <= 3 for t in touched):
+        if any(abs(ln - t) <= 3 for t in changed_lines.get(norm, ())):
             return True
     return False
 
@@ -164,11 +179,6 @@ def _classify_severity(item: object, issue: str) -> tuple[str, bool, bool]:
     if _EXPLICIT_NIT_RE.search(issue) or (_NIT_TEXT_RE.search(issue) and not _DEFECT_TEXT_RE.search(issue)):
         return "low", True, False
     return "high", False, False
-
-
-def _is_non_blocking_nit(item: object, issue: str) -> bool:
-    _, non_blocking, _ = _classify_severity(item, issue)
-    return non_blocking
 
 
 def _finding_fingerprint(text: str) -> str:
@@ -279,6 +289,18 @@ def _retryable_result(
         "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha,
         "author_family": author_family, "seats": seats,
     }
+
+
+def _resolve_ledger_path(ledger_path: str | Path | None) -> Path:
+    """Always resolve a durable review ledger path; never silently disable round-cap enforcement."""
+    if ledger_path:
+        return Path(ledger_path)
+    if (env := os.environ.get("SOV_QA_REVIEW_LEDGER", "").strip()):
+        return Path(env)
+    prod = Path(DEFAULT_REVIEW_LEDGER_PATH)
+    if prod.parent.is_dir() and os.access(prod.parent, os.W_OK):
+        return prod
+    return Path(tempfile.gettempdir()) / f"sov_qa_review_ledger_{os.getpid()}.json"
 
 
 def _load_ledger(path: Path | None) -> dict:
@@ -527,14 +549,38 @@ def _collect_r2_patch_chunks(comp: list[dict]) -> list[str] | None:
     return chunks
 
 
+def _fetch_compare_with_ancestry(
+    gh: GitHubClient, owner: str, short: str, prior_sha: str, head_sha: str,
+) -> tuple[list[dict] | None, str]:
+    meta_fn = getattr(gh, "compare_commits_meta", None)
+    if callable(meta_fn):
+        meta = meta_fn(owner, short, prior_sha, head_sha)
+        if not isinstance(meta, dict):
+            return None, "r2_delta_unavailable"
+        mb, st = str(meta.get("merge_base_sha") or "").strip(), str(meta.get("status") or "").strip().lower()
+        if mb != prior_sha or (st and st not in ("ahead", "identical")):
+            return None, "r2_prior_sha_not_ancestor"
+        files = meta.get("files")
+        return (files if isinstance(files, list) else None), ""
+    mb_fn = getattr(gh, "get_merge_base_sha", None)
+    if callable(mb_fn):
+        mb = mb_fn(owner, short, prior_sha, head_sha)
+        if mb != prior_sha:
+            return None, "r2_prior_sha_not_ancestor"
+    comp = gh.compare_commits(owner, short, prior_sha, head_sha)
+    return (comp if isinstance(comp, list) else None), ""
+
+
 def _load_strict_r2_delta(
     gh: GitHubClient, owner: str, short: str, prior_sha: str, head_sha: str,
 ) -> tuple[dict[str, set[int]] | None, str, str]:
-    """Fetch complete exact prior_sha..head_sha delta for R2; fail closed on API failure, missing patch, or truncation."""
+    """Fetch complete exact prior_sha..head_sha delta for R2; fail closed on non-ancestor, missing patch, or truncation."""
     try:
-        comp = gh.compare_commits(owner, short, prior_sha, head_sha)
+        comp, anc_err = _fetch_compare_with_ancestry(gh, owner, short, prior_sha, head_sha)
     except Exception:  # noqa: BLE001
         return None, "", "r2_delta_unavailable"
+    if anc_err:
+        return None, "", anc_err
     if not isinstance(comp, list) or not comp:
         return None, "", "r2_delta_unavailable"
     if len(comp) >= MAX_R2_COMPARE_FILES:
@@ -552,12 +598,12 @@ def _load_strict_r2_delta(
 
 
 def _scope_one_r2_seat(
-    seat: dict, *, changed_lines: dict[str, set[int]], prior_files: set[str],
+    seat: dict, *, changed_lines: dict[str, set[int]], prior_lines: dict[str, set[int]],
 ) -> tuple[bool, list[str]]:
     crit_set = set(seat.get("critical_findings") or [])
     in_scope, oos_crit = [], []
     for finding in (seat.get("grounded_findings") or []):
-        if _finding_in_rereview_scope(finding, changed_lines=changed_lines, prior_files=prior_files):
+        if _finding_in_rereview_scope(finding, changed_lines=changed_lines, prior_lines=prior_lines):
             in_scope.append(finding)
         elif finding in crit_set:
             oos_crit.append(finding)
@@ -571,14 +617,14 @@ def _scope_one_r2_seat(
 
 
 def _scope_r2_seats(
-    seats: list[dict], *, changed_lines: dict[str, set[int]], prior_files: set[str],
+    seats: list[dict], *, changed_lines: dict[str, set[int]], prior_lines: dict[str, set[int]],
 ) -> tuple[bool, list[str]]:
-    """Scope R2 findings to delta/prior findings while preserving any observed out-of-scope critical failures separately."""
+    """Scope R2 findings to delta/prior finding lines while preserving any observed out-of-scope critical failures separately."""
     out_of_scope_criticals: list[str] = []
     for seat in seats:
         if seat["verdict"] != "CHANGES_REQUESTED" or str(seat.get("summary") or "").startswith("reviewer_same_family:"):
             continue
-        ok, oos_crit = _scope_one_r2_seat(seat, changed_lines=changed_lines, prior_files=prior_files)
+        ok, oos_crit = _scope_one_r2_seat(seat, changed_lines=changed_lines, prior_lines=prior_lines)
         out_of_scope_criticals.extend(oos_crit)
         if not ok:
             return False, out_of_scope_criticals
@@ -934,7 +980,7 @@ def review_pr(
         )
         return {"ok": False, "approved": False, "reason": str(exc), "head_sha": head_sha}
 
-    ledger_file = Path(ledger_path) if ledger_path else None
+    ledger_file = _resolve_ledger_path(ledger_path)
     pr_key = f"{full_repo}#{pr_number}"
     # Fast fail-closed check before attestation/model calls when PR key already locked/exhausted/interrupted.
     pre_ledger = _load_ledger(ledger_file)
@@ -975,7 +1021,7 @@ def review_pr(
         prior_sha = _prior_reviewed_sha(prev)
         prior_findings = [str(f) for f in (prev.get("findings") or [])]
         changed_lines: dict[str, set[int]] | None = None
-        prior_files = {_norm_ref_path(p) for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
+        prior_lines = _extract_prior_scope_lines(prior_findings)
         if round_number >= 2 or prior_sha:
             changed_lines, _, delta_err = _load_strict_r2_delta(gh, owner, short, prior_sha or "", head_sha)
             if changed_lines is None:
@@ -1024,17 +1070,19 @@ def review_pr(
         conflicting_findings = [f for s in seats for f in (s.get("conflicting_findings") or [])]
         critical_findings = [f for s in seats for f in (s.get("critical_findings") or [])]
         if changed_lines is not None and not conflicting_findings:
-            scope_ok, out_of_scope_critical = _scope_r2_seats(seats, changed_lines=changed_lines, prior_files=prior_files)
+            scope_ok, out_of_scope_critical = _scope_r2_seats(seats, changed_lines=changed_lines, prior_lines=prior_lines)
             if not scope_ok:
                 _record_retryable_state(ledger_file, resolved_task_key, pr_key, prev, head_sha)
                 return _retryable_result("out_of_scope_rereview_findings", full_repo, pr_number, head_sha, author_family, seats)
 
+        blocking_findings = [f for s in seats for f in (s.get("grounded_findings") or [])]
         reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != author_family]
         approved = (
             len(set(reviewer_families)) >= needed
             and all(s["verdict"] == "APPROVE" for s in seats)
             and not conflicting_findings
             and not critical_findings
+            and not blocking_findings
         )
         summary_lines = [
             f"Author family (broker-attested): `{author_family}` (call `{author_call_id}`) | Round `{round_number}/{max_rounds}`",
@@ -1074,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--agent-url", {"default": "http://127.0.0.1:18790"}), ("--agent-token-file", {"required": True}),
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {}),
         ("--review-id", {}), ("--reviewer-id", {}),
-        ("--ledger-file", {"default": "/var/lib/sovworks/qa/review_ledger.json"}),
+        ("--ledger-file", {"default": DEFAULT_REVIEW_LEDGER_PATH}),
         ("--task-key", {"default": None}),
         ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
         ("--expected-head-sha", {"default": None}),
