@@ -83,6 +83,11 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                     num = int(self.path.split("/pulls/")[1].split("?")[0])
                     self.send_json(200, st["prs"][num])
                     return
+                if "/compare/" in self.path:
+                    base_ref = self.path.split("/compare/")[1].split("...")[0]
+                    files = [{"filename": e if isinstance(e, str) else e["filename"], "patch": "@@ -10,3 +10,5 @@\n+fixed = True\n"} for e in st["pr_files"].get(1, [])]
+                    self.send_json(200, {"status": "ahead", "merge_base_commit": {"sha": base_ref}, "files": files})
+                    return
                 if "/check-runs" in self.path:
                     sha = self.path.split("/commits/")[1].split("/")[0]
                     self.send_json(200, {"check_runs": st["check_runs"].get(sha, [])})
@@ -246,7 +251,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.state["commits"][pr_sha] = "feat: round 1\n\nSov-Author-Call-Id: call-auth1\n"
         self.state["prs"][1] = {
             "number": 1, "title": "Auth update", "body": "Sov-Author-Call-Id: call-auth1\nSov-Story-Id: st-1",
-            "head": {"sha": pr_sha, "ref": "story/st-1"}, "base": {"ref": "main"},
+            "head": {"sha": pr_sha, "ref": "story/st-1"}, "base": {"ref": "main", "sha": self.base_sha},
         }
         self.state["pr_files"][1] = ["app/auth_guard.py", "tests/test_auth.py"]
         ledger = self.base / "review_ledger.json"
@@ -416,7 +421,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertFalse(res1["ok"])
         self.assertTrue(res1["retryable"])
         self.assertEqual(res1["reason"], "reviewer_infra_failure")
-        self.assertFalse(ledger.exists())
+        self.assertNotIn("rejected_sha", ledger.read_text(encoding="utf-8"))
 
         # 2. Retry on the SAME SHA succeeds once reviewer recovers.
         self.state["next_agent_responses"] = [
@@ -433,13 +438,13 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
             review_pr(
                 repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
-                agent=self.agent, ledger_path=ledger,
+                agent=self.agent, ledger_path=self.base / "att.json",
             )
         self.state["prs"][5]["body"] = f"Sov-Author-Call-Id: call-auth5\nSov-Base-Sha: {self.base_sha}\n"
         with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
             review_pr(
                 repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
-                agent=self.agent, ledger_path=ledger,
+                agent=self.agent, ledger_path=self.base / "att.json",
             )
 
 

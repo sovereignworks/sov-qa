@@ -227,21 +227,22 @@ class TestGateTamperGuard(unittest.TestCase):
             params.update(kw)
             return _ReviewStubGH(**params)  # type: ignore[arg-type]
 
-        gh_ok = _mk(patches=wf_patch, activities=owner_act)
-        r_ok = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent("APPROVE"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
-        self.assertTrue(r_ok["approved"] and r_ok["reviewer_families"] == ["anthropic"] and gh_ok.checks[0]["conclusion"] == "success")
+        with tempfile.TemporaryDirectory() as td:
+            gh_ok = _mk(patches=wf_patch, activities=owner_act)
+            r_ok = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent("APPROVE"), author_family="google", ledger_path=Path(td) / "l1.json", mirror_root=None)  # type: ignore[arg-type]
+            self.assertTrue(r_ok["approved"] and r_ok["reviewer_families"] == ["anthropic"] and gh_ok.checks[0]["conclusion"] == "success")
 
-        restored_acts = [
-            {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "markcromwell"}},
-            {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": old_sha, "actor": {"login": "markcromwell"}},
-            {"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}},
-        ]
-        self.assertTrue(review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=_mk(patches=wf_patch, activities=restored_acts), agent=_ReviewStubAgent("APPROVE"), author_family="google", mirror_root=None)["approved"])  # type: ignore[arg-type]
+            restored_acts = [
+                {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "markcromwell"}},
+                {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": old_sha, "actor": {"login": "markcromwell"}},
+                {"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}},
+            ]
+            self.assertTrue(review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=_mk(patches=wf_patch, activities=restored_acts), agent=_ReviewStubAgent("APPROVE"), author_family="google", ledger_path=Path(td) / "l2.json", mirror_root=None)["approved"])  # type: ignore[arg-type]
 
-        gh_rej = _mk(patches=wf_patch, activities=owner_act)
-        r_rej = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_rej, agent=_ReviewStubAgent("CHANGES_REQUESTED"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
-        self.assertFalse(r_rej["approved"])
-        self.assertEqual(gh_rej.checks[0]["conclusion"], "action_required")
+            gh_rej = _mk(patches=wf_patch, activities=owner_act)
+            r_rej = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_rej, agent=_ReviewStubAgent("CHANGES_REQUESTED"), author_family="google", ledger_path=Path(td) / "l3.json", mirror_root=None)  # type: ignore[arg-type]
+            self.assertFalse(r_rej["approved"])
+            self.assertEqual(gh_rej.checks[0]["conclusion"], "action_required")
 
         blocked_cases = [
             ("bot_later_push", _mk(patches=wf_patch, activities=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}}])),
