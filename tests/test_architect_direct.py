@@ -17,7 +17,7 @@ from sov_qa.quality_gate import (
     extract_run_usage,
     split_gate_violations,
 )
-from tests._fixtures import StubAgile, init_product_repo
+from tests._fixtures import QueuedAgent, StubAgile, StubGitHub, init_product_repo
 from tests._fixtures import run_git as _git
 
 
@@ -49,33 +49,8 @@ def _make_product_repos(root: Path) -> tuple[Path, Path, str]:
     return mirror, remote, base_sha
 
 
-class _FakeAgent:
-    def __init__(self, responses: list[dict]) -> None:
-        self._responses = list(responses)
-        self.payloads: list[dict] = []
-
-    def call_and_wait(self, payload: dict, **_: object) -> dict:
-        self.payloads.append(payload)
-        return self._responses.pop(0)
-
-
 def _FakeAgile() -> StubAgile:
     return StubAgile({"request_review": {"id": "rev-1"}}, default={"id": "op-1"})
-
-
-class _FakeGH:
-    token = None
-
-    def __init__(self) -> None:
-        self.created_prs: list[dict] = []
-        self.labels: list[tuple[int, list[str]]] = []
-
-    def create_pr(self, owner: str, repo: str, **kwargs: object) -> dict:
-        self.created_prs.append({"owner": owner, "repo": repo, **kwargs})
-        return {"number": 42, "html_url": f"https://github.com/{owner}/{repo}/pull/42"}
-
-    def add_labels(self, owner: str, repo: str, pr_number: int, labels: list[str]) -> None:
-        self.labels.append((pr_number, list(labels)))
 
 
 _VALID_PATCH = (
@@ -187,7 +162,7 @@ class TestArchitectDirect(unittest.TestCase):
             root = Path(td)
             mirror, remote, base_sha = _make_product_repos(root)
             enrolled = {"owner": "sovereignworks", "external_product_repos": ("demo",)}
-            agent = _FakeAgent([{
+            agent = QueuedAgent([{
                 "id": "call-arch-1",
                 "state": "done",
                 "family": "openai",
@@ -200,7 +175,7 @@ class TestArchitectDirect(unittest.TestCase):
                 "answer": "Implemented multiply.\n\nARCHITECT_BRIEF:\n- Intent: add multiply\n- Rationale: pure helper\n",
             }])
             agile = _FakeAgile()
-            gh = _FakeGH()
+            gh = StubGitHub()
             story = {"id": "story-arch-0001", "title": "Add multiply helper", "body": "Implement multiply", "status": "ready"}
             with mock.patch("sov_qa.author.validate_push_target"), mock.patch("sov_qa.author.check_red_green") as rg_mock:
                 res = author_story(
@@ -222,8 +197,8 @@ class TestArchitectDirect(unittest.TestCase):
             self.assertTrue(res["advisory_warnings"])
             self.assertEqual(res["usage"][0]["input_tokens"], 500)
             rg_mock.assert_not_called()
-            self.assertIn("Prior decision brief", agent.payloads[0]["prompt"])
-            self.assertIn("ARCHITECT_BRIEF:", agent.payloads[0]["prompt"])
+            self.assertIn("Prior decision brief", agent.dispatches[0]["prompt"])
+            self.assertIn("ARCHITECT_BRIEF:", agent.dispatches[0]["prompt"])
             self.assertIn("Sov-Execution-Mode: architect_direct", gh.created_prs[0]["body"])
             self.assertIn("### Decision Brief", gh.created_prs[0]["body"])
             ev_kinds = [kw.get("kind") for op, kw in agile.calls if op == "record_evidence"]
@@ -235,7 +210,7 @@ class TestArchitectDirect(unittest.TestCase):
             root = Path(td)
             mirror, remote, base_sha = _make_product_repos(root)
             enrolled = {"owner": "sovereignworks", "external_product_repos": ("demo",)}
-            agent = _FakeAgent([{
+            agent = QueuedAgent([{
                 "id": "call-cpx-1",
                 "state": "done",
                 "family": "openai",
@@ -334,7 +309,7 @@ class TestArchitectDirect(unittest.TestCase):
                 mirror_dir=".",
                 push_url="https://github.com/sovereignworks/demo.git",
                 enrolled={},
-                agent=_FakeAgent([]),  # type: ignore[arg-type]
+                agent=QueuedAgent([]),  # type: ignore[arg-type]
                 execution_mode="unsafe_mode",
             )
 

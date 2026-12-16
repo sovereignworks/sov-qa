@@ -12,37 +12,22 @@ from unittest import mock
 from sov_qa import loop as loop_mod
 from sov_qa import review as review_mod
 from sov_qa import review_direct as direct_mod
+from tests._fixtures import StubGitHub
 
 SHA1, SHA2, SHA3, BASE0, BASE1 = "1" * 40, "2" * 40, "3" * 40, "0" * 40, "f" * 40
 ENROLLED = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"], "direct_review_repos": ["sov-canary"]}
 review_pr, parse_verdict_json, review_direct_pr = review_mod.review_pr, review_mod.parse_verdict_json, direct_mod.review_direct_pr
 
 
-class _StubGH:
+class _StubGH(StubGitHub):
     def __init__(self, sha: str, pr_files: list[dict], *, compare_files: list[dict] | Exception | None = None, branch: str = "feat/t1", base_sha: str = BASE0) -> None:
-        self.sha, self.pr_files, self.compare_files, self.branch, self.base_sha, self.compare_calls, self.check_runs = sha, pr_files, compare_files, branch, base_sha, [], []
-
-    def get_pr(self, _o: str, _r: str, num: int) -> dict:
-        return {"number": num, "title": f"PR {num}", "body": "Task", "state": "open", "draft": False, "head": {"sha": self.sha, "ref": self.branch}, "base": {"sha": self.base_sha, "ref": "main"}}
-
-    def get_commit(self, _o: str, _r: str, sha: str) -> dict:
-        return {"sha": sha, "commit": {"message": "Author change\n\nSov-Author-Call-Id: call-a1\nSov-Story-Id: story-77\n"}}
-
-    def list_pr_files(self, _o: str, _r: str, _n: int) -> list[str]:
-        return [f["filename"] for f in self.pr_files]
-
-    def list_pr_file_patches(self, _o: str, _r: str, _n: int) -> list[dict]:
-        return list(self.pr_files)
-
-    def compare_commits(self, _o: str, _r: str, base: str, head: str) -> list[dict]:
-        self.compare_calls.append((base, head))
-        if isinstance(self.compare_files, Exception):
-            raise self.compare_files
-        return list(self.compare_files or [])
-
-    def create_check_run(self, _o: str, _r: str, **kw: object) -> dict:
-        self.check_runs.append(dict(kw))
-        return {"id": len(self.check_runs)}
+        super().__init__(
+            head_sha=sha, base_sha=base_sha, head_ref=branch, patches=pr_files,
+            compare_files=[] if compare_files is None or isinstance(compare_files, Exception) else compare_files,
+            compare_error=compare_files if isinstance(compare_files, Exception) else None,
+            commit_message="Author change\n\nSov-Author-Call-Id: call-a1\nSov-Story-Id: story-77\n",
+        )
+        self.check_runs = self.checks
 
 
 class _StubAgent:

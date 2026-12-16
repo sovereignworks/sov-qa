@@ -19,6 +19,7 @@ from .http_util import GitHubClient, HttpClientError, load_token_file, validate_
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     find_gate_tamper_paths,
+    latest_unrevoked_human_approval,
     normalize_rel_path,
 )
 from .review import REVIEW_CHECK_NAME
@@ -375,14 +376,15 @@ def _parse_iso_ts(raw: object) -> datetime.datetime | None:
         return None
 
 
-def _current_human_approval_ts(gh_read: GitHubClient, owner: str, short: str, pr_number: int, head_sha: str) -> tuple[str, datetime.datetime | None]:
-    reviews = gh_read.list_pr_reviews(owner, short, pr_number)
-    approver = latest_human_gate_approver(reviews, head_sha)
-    if not approver:
+def _current_human_approval_ts(gh_read: GitHubClient, owner: str, short: str, pr: dict[str, Any], head_sha: str) -> tuple[str, datetime.datetime | None]:
+    reviews = gh_read.list_pr_reviews(owner, short, int(pr["number"]))
+    approver = resolve_pr_human_gate_approver(gh_read, owner, short, pr, head_sha, reviews=reviews)
+    _, approved_sha = latest_unrevoked_human_approval(reviews)
+    if not approver or not approved_sha:
         return "", None
     matched = [
         r for r in reviews
-        if isinstance(r, dict) and str(r.get("commit_id") or "") == head_sha
+        if isinstance(r, dict) and str(r.get("commit_id") or "").strip().lower() == approved_sha
         and str(r.get("state") or "").upper() == "APPROVED"
         and str((r.get("user") or {}).get("login") or "").strip().lower() == approver.lower()
     ]
@@ -415,12 +417,12 @@ def _find_stale_approval_run(runs: list[dict[str, Any]]) -> tuple[bool, int]:
 
 
 def _maybe_rerun_stale_approval_ci(
-    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str, head_sha: str,
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any], full_repo: str, head_sha: str,
     protected: list[str], state: dict[str, Any], *, ci_rerun_client: GitHubClient | None, dry_run: bool,
 ) -> dict[str, Any] | None:
     if not protected or not hasattr(gh_read, "list_workflow_runs_for_sha") or not hasattr(gh_read, "list_workflow_run_jobs"):
         return None
-    approver, approved_at = _current_human_approval_ts(gh_read, owner, short, target.pr_number, head_sha)
+    approver, approved_at = _current_human_approval_ts(gh_read, owner, short, pr, head_sha)
     if not approver or approved_at is None:
         return None
     active, run_id = _find_stale_approval_run(gh_read.list_workflow_runs_for_sha(owner, short, head_sha))
@@ -465,7 +467,7 @@ def _reconcile_locked(
     if ci_state == "pending":
         return _res(ok=True, action="waiting", reason=f"waiting_for_ci:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, revision_changed=rev_changed)
     if ci_state == "failed":
-        if (rerun_res := _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run)) is not None:
+        if (rerun_res := _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run)) is not None:
             return rerun_res
         return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items, dedupe_reason="ci_failed", dry_run=dry_run)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)

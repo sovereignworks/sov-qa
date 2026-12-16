@@ -115,18 +115,27 @@ class StubGitHub:
     mergeable_state: str = "clean"
     labels: list[dict[str, str]] = field(default_factory=list)
     patches: list[dict[str, Any]] = field(default_factory=lambda: [{"filename": "src/app.py", "patch": "@@ -1 +1 @@"}])
-    compare_files: list[dict[str, Any]] = field(default_factory=list)
+    compare_files: list[dict[str, Any]] | None = None
+    compare_map: dict[tuple[str, str], dict[str, Any]] | None = None
+    compare_error: Exception | None = None
     reviews: list[dict[str, Any]] = field(default_factory=list)
     activities: list[dict[str, Any]] | Exception | None = None
     checks_by_sha: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    workflow_runs: list[dict[str, Any]] = field(default_factory=list)
+    workflow_jobs: list[dict[str, Any]] = field(default_factory=list)
+    rerun_error: Exception | None = None
     by_ref: dict[str, str | None] = field(default_factory=dict)
     commit_message: str = ""
     merge_base: str | None = None
     merge_error: HttpClientError | None = None
     merged_sha: str = "a" * 40
+    token: str | None = None
     checks: list[dict[str, Any]] = field(default_factory=list, init=False)
     merge_calls: list[tuple[str, str, int, str, str]] = field(default_factory=list, init=False)
     compare_calls: list[tuple[str, str]] = field(default_factory=list, init=False)
+    reruns: list[int] = field(default_factory=list, init=False)
+    created_prs: list[dict[str, Any]] = field(default_factory=list, init=False)
+    labels_added: list[tuple[int, list[str]]] = field(default_factory=list, init=False)
 
     def get_pr(self, owner: str, repo: str, number: int) -> dict[str, Any]:
         del owner, repo
@@ -153,10 +162,38 @@ class StubGitHub:
     def compare_commits(self, owner: str, repo: str, base: str, head: str) -> list[dict[str, Any]]:
         del owner, repo
         self.compare_calls.append((base, head))
-        return list(self.compare_files or self.patches)
+        if self.compare_error is not None:
+            raise self.compare_error
+        return list(self.patches if self.compare_files is None else self.compare_files)
 
     def compare_commits_meta(self, owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
+        if self.compare_map is not None:
+            self.compare_calls.append((base, head))
+            return dict(self.compare_map[(base, head)])
         return {"status": "ahead", "merge_base_sha": base, "files": self.compare_commits(owner, repo, base, head)}
+
+    def list_workflow_runs_for_sha(self, owner: str, repo: str, sha: str) -> list[dict[str, Any]]:
+        del owner, repo, sha
+        return list(self.workflow_runs)
+
+    def list_workflow_run_jobs(self, owner: str, repo: str, run_id: int) -> list[dict[str, Any]]:
+        del owner, repo, run_id
+        return list(self.workflow_jobs)
+
+    def rerun_failed_jobs(self, owner: str, repo: str, run_id: int) -> dict[str, Any]:
+        del owner, repo
+        if self.rerun_error is not None:
+            raise self.rerun_error
+        self.reruns.append(run_id)
+        return {"ok": True}
+
+    def create_pr(self, owner: str, repo: str, **kwargs: Any) -> dict[str, Any]:
+        self.created_prs.append({"owner": owner, "repo": repo, **kwargs})
+        return {"number": 42, "html_url": f"https://github.com/{owner}/{repo}/pull/42"}
+
+    def add_labels(self, owner: str, repo: str, pr_number: int, labels: list[str]) -> None:
+        del owner, repo
+        self.labels_added.append((pr_number, list(labels)))
 
     def list_pr_reviews(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
         del owner, repo, number
@@ -193,6 +230,32 @@ class StubGitHub:
             raise HttpClientError(409, "Head branch was modified")
         self.merged, self.state, self.merge_commit_sha = True, "closed", self.merged_sha
         return {"merged": True, "sha": self.merged_sha}
+
+
+class QueuedAgent:
+    """Queued stub AgentClient supporting sequential responses/exceptions, get_call reconciliation, and health checks."""
+
+    def __init__(self, responses: list[dict[str, Any] | Exception], *, get_calls: dict[str, list[dict[str, Any] | Exception]] | None = None, unhealthy: set[str] | None = None) -> None:
+        self.responses, self.get_calls, self.unhealthy = list(responses), {k: list(v) for k, v in (get_calls or {}).items()}, set(unhealthy or ())
+        self.dispatches: list[dict[str, Any]] = []
+        self.reconciles: list[str] = []
+
+    def is_family_healthy(self, family: str) -> bool:
+        return family.strip().lower() not in self.unhealthy
+
+    def _pop(self, items: list[dict[str, Any] | Exception]) -> dict[str, Any]:
+        item = items.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def get_call(self, call_id: str) -> dict[str, Any]:
+        self.reconciles.append(call_id)
+        return self._pop(self.get_calls[call_id])
+
+    def call_and_wait(self, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        self.dispatches.append(dict(payload))
+        return self._pop(self.responses)
 
 
 class StaticAgent:
