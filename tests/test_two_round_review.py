@@ -200,6 +200,28 @@ class TestTwoRoundReviewConvergence(unittest.TestCase):
             finally:
                 release.set()
                 t1.join(timeout=5)
+            # Atomic compare-and-reserve blocks concurrent R2 across story/PR aliases (barrier in compare_commits) AND preserves nominal APPROVE blocking feedback!
+            race_l = Path(td) / "alias_race.json"
+            review_pr(repo_slug="sovereignworks/sov-canary", pr_number=10, enrolled=ENROLLED, gh=_StubGH(SHA1, pf), agent=_StubAgent([_rej("R1", [{"severity": "high", "issue": "Bug", "evidence": "app.py:10"}])]), ledger_path=race_l)
+            bar, race_out = threading.Barrier(2, timeout=0.5), []
+            class _BarGH(_StubGH):
+                def compare_commits_meta(self, o: str, r: str, b: str, h: str) -> dict:
+                    try:
+                        bar.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                    return {"status": "ahead", "merge_base_sha": b, "files": self.compare_commits(o, r, b, h)}
+            gh_b1, gh_b2, ag_b1, ag_b2 = _BarGH(SHA2, pf, compare_files=pf), _BarGH(SHA2, pf, compare_files=pf), _StubAgent([_ok()]), _StubAgent([_ok()])
+            rt1 = threading.Thread(target=lambda: race_out.append(review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=10, enrolled=ENROLLED, gh=gh_b1, agent=ag_b1, author_family="google", ledger_path=race_l, mirror_root=nm)))
+            rt2 = threading.Thread(target=lambda: race_out.append(review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=10, enrolled=ENROLLED, gh=gh_b2, agent=ag_b2, author_family="google", ledger_path=race_l, mirror_root=nm, task_key="sovereignworks/sov-canary:story:story-77")))
+            rt1.start()
+            rt2.start()
+            rt1.join(timeout=5)
+            rt2.join(timeout=5)
+            self.assertEqual((sum(1 for r in race_out if r.get("approved")), len(ag_b1.calls) + len(ag_b2.calls), len(gh_b1.check_runs) + len(gh_b2.check_runs)), (1, 1, 1))
+            fb_blk = loop_mod._review_feedback({"approved": False, "reason": "changes_requested", "seats": [{"verdict": "APPROVE", "summary": "High issue", "grounded_findings": ["Null deref [evidence: app.py:1]"], "findings": ["Null deref [evidence: app.py:1]"]}]})
+            fb_ok = loop_mod._review_feedback({"approved": True, "reason": "changes_requested", "seats": [{"verdict": "APPROVE", "summary": "Clean", "grounded_findings": [], "findings": []}]})
+            self.assertTrue("Null deref" in fb_blk and "app.py:1" in fb_blk and fb_ok == "changes_requested")
             tok, enr = Path(td) / "t.txt", Path(td) / "e.json"
             tok.write_text("tok\n", encoding="utf-8")
             tok.chmod(0o600)

@@ -345,6 +345,17 @@ def _review_file_lock(ledger_file: Path | None, *, scope_name: str | None = None
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def _review_scope_locks(ledger_file: Path | None, task_key: str, pr_key: str):
+    """Acquire non-blocking locks for all distinct scope keys in canonical sorted order."""
+    with contextlib.ExitStack() as stack:
+        for name in sorted({k for k in (task_key, pr_key) if k}):
+            if not stack.enter_context(_review_file_lock(ledger_file, scope_name=name, non_blocking=True)):
+                yield False
+                return
+        yield True
+
+
 def _resolve_task_key(full_repo: str, pr_number: int, *, task_key: str | None = None, story_id: str | None = None) -> tuple[str, str]:
     pr_key = f"{full_repo}#{pr_number}"
     if isinstance(task_key, str) and task_key.strip():
@@ -691,32 +702,64 @@ def _scope_r2_seats(
     return True, out_of_scope_criticals
 
 
-def _reserve_round_dispatch(
+def _atomic_check_and_reserve_round(
     ledger_file: Path | None,
     task_key: str,
     pr_key: str,
-    prev: dict,
     *,
     head_sha: str,
     base_sha: str | None,
-    prior_sha: str | None,
-    round_number: int,
     max_rounds: int,
+    expected_head_sha: str | None,
+    max_retryable: int | None,
+) -> tuple[dict, dict | None, int]:
+    """Atomically check round preconditions and reserve in_progress across all aliases under one ledger lock."""
+    if ledger_file is None:
+        return {}, None, 1
+    with _review_file_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        prev = _load_task_entry(ledger, task_key, pr_key)
+        pre_err, round_number = _check_round_preconditions(
+            prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+            max_retryable=max_retryable,
+        )
+        if pre_err is not None:
+            if (
+                pre_err.get("escalate_to_architect")
+                and pre_err.get("reason") != "interrupted_review_requires_reconciliation"
+                and isinstance(pre_err.get("architect_decision"), dict)
+            ):
+                esc = {**prev, "status": "awaiting_architect_decision", "architect_decision": pre_err["architect_decision"]}
+                _store_aliased_entry(ledger, task_key, pr_key, esc)
+                _save_ledger(ledger_file, ledger)
+            return prev, pre_err, round_number
+        entry = {
+            **prev, "task_key": task_key, "pr_key": pr_key, "status": "in_progress",
+            "in_progress_round": round_number, "in_progress_head_sha": head_sha,
+            "in_progress_base_sha": str(base_sha or prev.get("base_sha") or ""),
+            "in_progress_prior_sha": _prior_reviewed_sha(prev), "max_rounds": max_rounds,
+            "reserved_at": datetime.now(UTC).isoformat(),
+        }
+        _store_aliased_entry(ledger, task_key, pr_key, entry)
+        _save_ledger(ledger_file, ledger)
+        return prev, None, round_number
+
+
+def _restore_unstarted_round(
+    ledger_file: Path | None, task_key: str, pr_key: str, prev: dict,
 ) -> None:
-    """Persist durable in-progress reservation BEFORE first seat invocation so crashes hold for reconciliation."""
-    entry = {
-        **prev,
-        "task_key": task_key,
-        "pr_key": pr_key,
-        "status": "in_progress",
-        "in_progress_round": round_number,
-        "in_progress_head_sha": head_sha,
-        "in_progress_base_sha": str(base_sha or prev.get("base_sha") or ""),
-        "in_progress_prior_sha": prior_sha,
-        "max_rounds": max_rounds,
-        "reserved_at": datetime.now(UTC).isoformat(),
-    }
-    _write_round_ledger(ledger_file, task_key, pr_key, entry)
+    if ledger_file is None:
+        return
+    with _review_file_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        aliases = _all_alias_keys(ledger, task_key, pr_key)
+        if prev:
+            _store_aliased_entry(ledger, task_key, pr_key, prev)
+        else:
+            for key in aliases:
+                ledger.pop(key, None)
+        _save_ledger(ledger_file, ledger)
 
 
 def _record_retryable_state(
@@ -1057,22 +1100,17 @@ def review_pr(
     author_call_id, author_family, att, trailer_src = _verify_author_attestation(gh, agent, owner, short, full_repo, pr, head_sha)
     story_id = extract_story_id(trailer_src) or (str(att["story_id"]) if att.get("story_id") else None)
     resolved_task_key, pr_key = _resolve_task_key(full_repo, pr_number, task_key=task_key, story_id=story_id)
-    with _review_file_lock(ledger_file, scope_name=resolved_task_key, non_blocking=True) as acquired:
+    with _review_scope_locks(ledger_file, resolved_task_key, pr_key) as acquired:
         if not acquired:
             return {
                 "ok": False, "approved": False, "reason": "duplicate_concurrent_review",
                 "task_key": resolved_task_key, "head_sha": head_sha, "stop_automatic_calls": True, "seats": [],
             }
-        with _review_file_lock(ledger_file):
-            prev = _load_task_entry(_load_ledger(ledger_file), resolved_task_key, pr_key)
-        pre_err, round_number = _check_round_preconditions(
-            prev, task_key=resolved_task_key, pr_key=pr_key, head_sha=head_sha,
-            base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
-            max_retryable=MAX_RETRYABLE_PER_SHA_PR,
+        prev, pre_err, round_number = _atomic_check_and_reserve_round(
+            ledger_file, resolved_task_key, pr_key, head_sha=head_sha, base_sha=base_sha,
+            max_rounds=max_rounds, expected_head_sha=expected_head_sha, max_retryable=MAX_RETRYABLE_PER_SHA_PR,
         )
         if pre_err is not None:
-            if pre_err.get("escalate_to_architect") and isinstance(pre_err.get("architect_decision"), dict):
-                _persist_escalation(ledger_file, resolved_task_key, pr_key, prev, pre_err["architect_decision"])
             return pre_err
 
         needed = required_reviewer_families(safe_files)
@@ -1108,12 +1146,6 @@ def review_pr(
             full_repo, pr, safe_files, skill_text, story_context=story_context,
             prior_sha=prior_sha, prior_findings=prior_findings,
             incremental_files=sorted(changed_lines) if changed_lines is not None else None,
-        )
-        # Durable pre-invocation reservation BEFORE first model call so crash/restart holds for reconciliation.
-        _reserve_round_dispatch(
-            ledger_file, resolved_task_key, pr_key, prev,
-            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha,
-            round_number=round_number, max_rounds=max_rounds,
         )
         seats, infra_error = _run_pr_review_seats(
             agent=agent, att=att, prompt=prompt, short=short, full_repo=full_repo,

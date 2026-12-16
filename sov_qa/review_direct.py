@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import secrets
 import subprocess
 import sys
-from contextlib import contextmanager
 from pathlib import Path
 
 from .http_util import (
@@ -36,23 +34,21 @@ from .review import (
     DEFAULT_REVIEW_LEDGER_PATH,
     REVIEW_CHECK_NAME,
     SKILLS_DIR,
+    _atomic_check_and_reserve_round,
     _build_architect_decision,
-    _check_round_preconditions,
     _escalation_block,
     _extract_prior_scope_lines,
     _finalize_round_outcome,
-    _load_ledger,
     _load_strict_r2_delta,
-    _load_task_entry,
     _max_rounds_for_profile,
     _persist_escalation,
     _prior_reviewed_sha,
     _record_retryable_state,
-    _reserve_round_dispatch,
     _resolve_ledger_path,
     _resolve_task_key,
+    _restore_unstarted_round,
     _retryable_result,
-    _review_file_lock,
+    _review_scope_locks,
     _scope_r2_seats,
     parse_verdict_json,
 )
@@ -115,21 +111,6 @@ def _assert_direct_pr_eligible(pr: dict) -> None:
         or _CALL_TRAILER_RE.search(str(pr.get("body") or ""))
     ):
         raise PermissionError("factory_pr_must_use_review_pr")
-
-
-@contextmanager
-def _ledger_lock(ledger_file: Path | None, *, scope_name: str | None = None):
-    if ledger_file is None:
-        yield
-        return
-    lock_path = (ledger_file.parent / "pr_locks" / f"{scope_name}.lock") if scope_name else ledger_file.with_suffix(ledger_file.suffix + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _mirror_has_commit(mirror_root: Path | None, short_repo: str, sha: str) -> bool:
@@ -593,15 +574,10 @@ def _check_direct_round_gate(
     ledger_file: Path | None, task_key: str, pr_key: str,
     *, head_sha: str, base_sha: str, max_rounds: int, expected_head_sha: str | None,
 ) -> tuple[dict, dict | None, int]:
-    with _ledger_lock(ledger_file):
-        prev = _load_task_entry(_load_ledger(ledger_file), task_key, pr_key)
-    pre_err, round_number = _check_round_preconditions(
-        prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, base_sha=base_sha,
+    return _atomic_check_and_reserve_round(
+        ledger_file, task_key, pr_key, head_sha=head_sha, base_sha=base_sha,
         max_rounds=max_rounds, expected_head_sha=expected_head_sha, max_retryable=MAX_RETRYABLE_PER_SHA,
     )
-    if pre_err is not None and pre_err.get("escalate_to_architect") and isinstance(pre_err.get("architect_decision"), dict):
-        _persist_escalation(ledger_file, task_key, pr_key, prev, pre_err["architect_decision"])
-    return prev, pre_err, round_number
 
 
 def review_direct_pr(
@@ -645,7 +621,7 @@ def review_direct_pr(
             "review_ledger_unavailable", task_key=resolved_task_key, pr_key=pr_key,
             head_sha=head_sha, prior_sha=None, round_number=0, max_rounds=max_rounds, prev={},
         )
-    with _review_file_lock(ledger_file, scope_name=resolved_task_key, non_blocking=True) as acquired:
+    with _review_scope_locks(ledger_file, resolved_task_key, pr_key) as acquired:
         if not acquired:
             return {"ok": False, "approved": False, "reason": "duplicate_concurrent_review", "task_key": resolved_task_key, "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}
         prev, pre_err, round_number = _check_direct_round_gate(
@@ -661,14 +637,9 @@ def review_direct_pr(
         has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
         diff_text, unseen = _select_direct_diff(has_workspace, prior_sha, delta_diff, patches)
         if unseen:
+            _restore_unstarted_round(ledger_file, resolved_task_key, pr_key, prev)
             return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
 
-        # Durable pre-invocation reservation BEFORE first model call so crash/restart holds for reconciliation.
-        _reserve_round_dispatch(
-            ledger_file, resolved_task_key, pr_key, prev,
-            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha,
-            round_number=round_number, max_rounds=max_rounds,
-        )
         seats, infra_error = _run_review_seats(
             agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
             prompt=_direct_prompt(

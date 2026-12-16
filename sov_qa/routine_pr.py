@@ -317,28 +317,41 @@ def _evaluate_review_gate(
     return checks, None
 
 
+def _pre_merge_refresh_checks(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget,
+    full_repo: str, head_sha: str, state: dict[str, Any], failure_router: Callable[[dict[str, Any]], None] | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    live_pr = gh_read.get_pr(owner, short, target.pr_number)
+    if (elig := _check_pr_eligibility(live_pr, target, full_repo)) is not None:
+        return live_pr, {}, elig
+    if validate_sha(str((live_pr.get("head") or {}).get("sha") or "")) != head_sha:
+        return live_pr, {}, _res(ok=True, action="waiting", reason="head_sha_changed_before_merge", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+    if (m_blk := _check_mergeability(live_pr, target, full_repo, head_sha, state, failure_router)) is not None:
+        return live_pr, {}, m_blk
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, full_repo, head_sha, False)
+    if prot_hold is not None:
+        return live_pr, {}, {**prot_hold, "human_approved_by": ""}
+    return live_pr, {"protected_files": protected, "human_approved_by": approver}, None
+
+
 def _merge_exact_head(
     gh_read: GitHubClient, gh_merge: GitHubClient, owner: str, short: str, target: RoutinePRTarget,
     full_repo: str, head_sha: str, required_map: dict[str, set[int]], state: dict[str, Any], failure_router: Callable[[dict[str, Any]], None] | None,
 ) -> dict[str, Any]:
-    live_pr = gh_read.get_pr(owner, short, target.pr_number)
-    if (elig := _check_pr_eligibility(live_pr, target, full_repo)) is not None:
-        return elig
-    if validate_sha(str((live_pr.get("head") or {}).get("sha") or "")) != head_sha:
-        return _res(ok=True, action="waiting", reason="head_sha_changed_before_merge", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-    if (m_blk := _check_mergeability(live_pr, target, full_repo, head_sha, state, failure_router)) is not None:
-        return m_blk
+    live_pr, fresh_meta, block = _pre_merge_refresh_checks(gh_read, owner, short, target, full_repo, head_sha, state, failure_router)
+    if block is not None:
+        return block
     if target.use_merge_queue:
         mq_sha = _enqueue_and_wait(gh_merge, owner, short, target.pr_number, live_pr, head_sha)
-        return _res(ok=True, action="merged", reason="merged_via_queue", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, merged=True, merge_sha=mq_sha) if mq_sha else _res(ok=False, action="held", reason="merge_queue_failed", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+        return {**(_res(ok=True, action="merged", reason="merged_via_queue", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, merged=True, merge_sha=mq_sha) if mq_sha else _res(ok=False, action="held", reason="merge_queue_failed", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)), **fresh_meta}
     try:
         merged = gh_merge.merge_pr(owner, short, target.pr_number, sha=head_sha, method="squash")
     except HttpClientError as exc:
         if (classified := _classify_merge_http_error(gh_read, owner, short, target.pr_number, head_sha, required_map, exc)) is None:
             raise
         reason = str(classified.get("reason") or "merge_refused")
-        return _route_failure(state, failure_router, target, full_repo, head_sha, "conflict_routed", reason, classified) if reason in ("merge_conflict", "branch_behind") else _res(ok=False, action="held", reason=reason, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, detail=classified)
-    return _res(ok=True, action="merged", reason="routine_pr_merged", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, merged=True, merge_sha=validate_sha(str(merged["sha"]))) if merged.get("merged") else _res(ok=False, action="held", reason="github_merge_refused", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+        return {**(_route_failure(state, failure_router, target, full_repo, head_sha, "conflict_routed", reason, classified) if reason in ("merge_conflict", "branch_behind") else _res(ok=False, action="held", reason=reason, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, detail=classified)), **fresh_meta}
+    return {**(_res(ok=True, action="merged", reason="routine_pr_merged", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, merged=True, merge_sha=validate_sha(str(merged["sha"]))) if merged.get("merged") else _res(ok=False, action="held", reason="github_merge_refused", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)), **fresh_meta}
 
 
 def _reconcile_locked(
@@ -375,7 +388,7 @@ def _reconcile_locked(
         return {**_res(ok=True, action="ready_to_merge", reason="dry_run_merge_eligible", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha), **meta}
     if gh_merge is None:
         return _res(ok=False, action="held", reason="merge_client_missing", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-    return {**_merge_exact_head(gh_read, gh_merge, owner, short, target, full_repo, head_sha, required_map, state, failure_router), **meta}
+    return {**meta, **_merge_exact_head(gh_read, gh_merge, owner, short, target, full_repo, head_sha, required_map, state, failure_router)}
 
 
 def reconcile_routine_pr(

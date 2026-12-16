@@ -125,9 +125,10 @@ def _run_mirror_sync(cmd: list[str] | None) -> tuple[bool, str]:
 def _review_feedback(rev: dict) -> str:
     lines: list[str] = []
     for seat in rev.get("seats") or []:
-        if seat.get("verdict") != "APPROVE":
+        blocked = [str(f) for f in (seat.get("grounded_findings") or seat.get("critical_findings") or []) if f]
+        if seat.get("verdict") != "APPROVE" or blocked:
             lines.append(str(seat.get("summary") or ""))
-            lines.extend(str(f) for f in (seat.get("grounded_findings") or seat.get("findings") or []))
+            lines.extend(blocked or [str(f) for f in (seat.get("findings") or []) if f])
     return "\n".join(line for line in lines if line)[:1500] or str(rev.get("reason") or "changes_requested")
 
 

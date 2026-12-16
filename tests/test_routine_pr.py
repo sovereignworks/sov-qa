@@ -105,13 +105,28 @@ class TestRoutinePRReconciler(unittest.TestCase):
             self.assertTrue(r_stale["revision_changed"])
             self.assertEqual(review_calls, [])
 
-            # Exact-head approval on SHA2 unblocks independent review and merge
+            # Exact-head approval on SHA2 unblocks independent review and merge (control: preserved approval merges)
             gh.reviews.append({"commit_id": SHA2, "user": {"login": "markcromwell"}, "state": "APPROVED"})
             r_ok = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
             self.assertTrue(r_ok["ok"])
             self.assertEqual(r_ok["action"], "merged")
             self.assertEqual(r_ok["human_approved_by"], "markcromwell")
             self.assertEqual(review_calls, [16])
+
+            # Failure case: human approval withdrawn during review -> blocks final merge/queue write and clears approver!
+            gh_wd = _FakeGH(
+                patches=[{"filename": "tach.toml", "patch": "@@ -1 +1 @@"}],
+                reviews=[{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED"}],
+                checks_by_sha={SHA1: [_ci_check("test", "success")]},
+            )
+
+            def _withdraw_runner(_r: str, _p: int, _f: str) -> dict[str, Any]:
+                gh_wd.reviews.clear()
+                gh_wd.checks_by_sha[SHA1].append(_rev_check("success"))
+                return {"returncode": 0}
+
+            r_wd = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_wd, gh_merge=gh_wd, review_runner=_withdraw_runner, state_dir=None)
+            self.assertEqual((r_wd["ok"], r_wd["action"], r_wd["reason"], r_wd["merged"], r_wd.get("human_approved_by"), gh_wd.merge_calls), (False, "held", "protected_path_requires_exact_head_human_approval", False, "", []))
 
     def test_changes_requested_routes_once_and_new_revision_reevaluates_to_merge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
