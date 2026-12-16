@@ -22,6 +22,7 @@ from .quality_gate import (
     latest_human_gate_approver,  # noqa: F401
     latest_unrevoked_human_approval,  # noqa: F401
     owner_workflow_push_approver,  # noqa: F401
+    pyproject_gate_sections_equal,  # noqa: F401
     read_git_regular_file,  # noqa: F401
     resolve_merge_base,  # noqa: F401
     summarize_git_statement_growth,  # noqa: F401

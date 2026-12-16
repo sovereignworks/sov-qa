@@ -263,15 +263,30 @@ def github_pr_owner_workflow_actor(
         return ""
 
 
+def _parse_pyproject_gates(text: str | None) -> dict[str, Any] | None:
+    if text is None or not text.strip():
+        return {}
+    try:
+        tools = tomllib.loads(text).get("tool") or {}
+    except tomllib.TOMLDecodeError:
+        return None
+    if not isinstance(tools, dict):
+        return None
+    return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
+
+
+def pyproject_gate_sections_equal(text_a: str | None, text_b: str | None) -> bool:
+    """Return True iff both pyproject.toml texts parse cleanly and have identical gate tool sections."""
+    ga, gb = _parse_pyproject_gates(text_a), _parse_pyproject_gates(text_b)
+    return ga is not None and gb is not None and ga == gb
+
+
 def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
     proc = subprocess.run(["git", "show", f"{ref}:pyproject.toml"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
     if proc.returncode != 0 or not proc.stdout.strip():
         return {}
-    try:
-        tools = tomllib.loads(proc.stdout).get("tool") or {}
-    except tomllib.TOMLDecodeError:
-        return {"__invalid_toml__": proc.stdout}
-    return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
+    parsed = _parse_pyproject_gates(proc.stdout)
+    return {"__invalid_toml__": proc.stdout} if parsed is None else parsed
 
 
 def _is_hex_sha(val: Any) -> bool:
@@ -320,15 +335,37 @@ def _protected_paths_with_github(paths: list[str]) -> list[str]:
     return sorted(found)
 
 
-def _git_protected_delta_paths(root: Path, ref_a: str, ref_b: str) -> list[str] | None:
-    """Return protected paths changed between ref_a and ref_b (two-dot exact tree diff), or None on error."""
+def _git_diff_name_status_z(root: Path, *diff_args: str) -> list[tuple[str, list[str]]] | None:
+    """Run NUL-delimited unquoted git diff --name-status (handles non-ASCII, spaces, renames)."""
     try:
-        proc = subprocess.run(["git", "diff", "--name-status", ref_a, ref_b], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "-z", "--name-status", *diff_args],
+            cwd=str(root), capture_output=True, text=True, check=False, timeout=30,
+        )
     except (subprocess.TimeoutExpired, OSError):
         return None
     if proc.returncode != 0:
         return None
-    rows = [(parts[0], parts[1:]) for ln in proc.stdout.splitlines() if ln.strip() and len(parts := ln.split("\t")) >= 2]
+    tokens = proc.stdout.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    rows: list[tuple[str, list[str]]] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        need = 2 if status[:1] in ("R", "C") else 1
+        if idx + need >= len(tokens):
+            return None
+        rows.append((status, tokens[idx + 1 : idx + 1 + need]))
+        idx += 1 + need
+    return rows
+
+
+def _git_protected_delta_paths(root: Path, ref_a: str, ref_b: str) -> list[str] | None:
+    """Return protected paths changed between ref_a and ref_b (two-dot exact tree diff), or None on error."""
+    rows = _git_diff_name_status_z(root, ref_a, ref_b)
+    if rows is None:
+        return None
     paths = [p for _, ps in rows for p in ps]
     tampered = [p for p in _protected_paths_with_github(paths) if p != "pyproject.toml:gate_config"]
     if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and _load_git_pyproject_gates(root, ref_a) != _load_git_pyproject_gates(root, ref_b):
@@ -560,10 +597,9 @@ def check_gate_tamper(
 ) -> dict[str, Any]:
     """Fail closed if git diff base_ref...head_ref modifies gate/budget/quality/CI config without human approval."""
     root = Path(repo_dir).resolve()
-    proc = subprocess.run(["git", "diff", "--name-status", f"{base_ref}...{head_ref}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
-    if proc.returncode != 0:
+    diff_rows = _git_diff_name_status_z(root, f"{base_ref}...{head_ref}")
+    if diff_rows is None:
         return {"ok": False, "reason": "gate_guard_git_diff_failed", "tampered_files": []}
-    diff_rows = [(parts[0], parts[1:]) for ln in proc.stdout.splitlines() if ln.strip() and len(parts := ln.split("\t")) >= 2]
     paths = [p for _, ps in diff_rows for p in ps]
     tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
     if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and _pyproject_gate_changed(root, base_ref, head_ref):

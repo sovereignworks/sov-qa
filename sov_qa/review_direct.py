@@ -25,6 +25,7 @@ from .policy import (
     load_required_skill,
     owner_workflow_push_approver,
     parse_repo_slug,
+    pyproject_gate_sections_equal,
     read_git_regular_file,
     required_reviewer_families,
     resolve_merge_base,
@@ -422,6 +423,25 @@ def _same_pr_repo(pr: dict) -> bool:
     return bool(h_repo and b_repo and h_repo == b_repo)
 
 
+def _is_single_modified_file(files: list[dict], target_low: str) -> bool:
+    matches = [
+        it for it in files
+        if str(it.get("filename") or "").replace("\\", "/").lstrip("/").lower() == target_low
+        or str(it.get("previous_filename") or "").replace("\\", "/").lstrip("/").lower() == target_low
+    ]
+    return len(matches) == 1 and matches[0].get("status") == "modified" and not matches[0].get("previous_filename")
+
+
+def _can_exempt_modified_file(
+    gh: GitHubClient, owner: str, short: str, approved_sha: str, head_sha: str, files: list[dict], target_low: str, check_fn,
+) -> bool:
+    return (
+        _is_single_modified_file(files, target_low)
+        and hasattr(gh, "get_file_content")
+        and bool(check_fn(gh.get_file_content(owner, short, target_low, ref=approved_sha), gh.get_file_content(owner, short, target_low, ref=head_sha)))
+    )
+
+
 def _compare_protected_delta_clean(
     gh: GitHubClient, owner: str, short: str, approved_sha: str, head_sha: str, files: list[dict],
 ) -> bool:
@@ -433,16 +453,11 @@ def _compare_protected_delta_clean(
         norm = p.replace("\\", "/").lstrip("/")
         if norm.lower().startswith(".github/"):
             tampered.add(norm)
-    if not tampered:
-        return True
-    if tampered == {"sov_budget.toml"} and hasattr(gh, "get_file_content"):
-        b_files = [it for it in files if str(it.get("filename") or "").replace("\\", "/").lstrip("/").lower() == "sov_budget.toml" or str(it.get("previous_filename") or "").replace("\\", "/").lstrip("/").lower() == "sov_budget.toml"]
-        if len(b_files) == 1 and b_files[0].get("status") == "modified" and not b_files[0].get("previous_filename"):
-            return is_advisory_budget_only_toml_diff(
-                gh.get_file_content(owner, short, "sov_budget.toml", ref=approved_sha),
-                gh.get_file_content(owner, short, "sov_budget.toml", ref=head_sha),
-            )
-    return False
+    if "pyproject.toml:gate_config" in tampered and _can_exempt_modified_file(gh, owner, short, approved_sha, head_sha, files, "pyproject.toml", pyproject_gate_sections_equal):
+        tampered.discard("pyproject.toml:gate_config")
+    if "sov_budget.toml" in tampered and _can_exempt_modified_file(gh, owner, short, approved_sha, head_sha, files, "sov_budget.toml", is_advisory_budget_only_toml_diff):
+        tampered.discard("sov_budget.toml")
+    return not tampered
 
 
 def _compare_unchanged_protected(
