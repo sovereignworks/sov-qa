@@ -16,7 +16,13 @@ from .quality_gate import (
     check_quality_gate,
     find_gate_tamper_paths,  # noqa: F401
     github_pr_human_approver,
+    is_advisory_budget_only_toml_diff,  # noqa: F401
+    is_workflow_only_gate_edit,  # noqa: F401
     latest_human_gate_approver,  # noqa: F401
+    owner_workflow_push_approver,  # noqa: F401
+    read_git_regular_file,  # noqa: F401
+    resolve_merge_base,  # noqa: F401
+    summarize_git_statement_growth,  # noqa: F401
 )
 
 # Hard-blocked internal SovWorks repos — SovWorks NEVER modifies SovWorks in code.
@@ -255,14 +261,18 @@ def _count_lines(path: Path) -> int:
         return sum(1 for line in handle if (s := line.strip()) and not s.startswith("#"))
 
 
-def _ci_gate_tamper_violations(root: Path) -> list[str]:
+def _detect_ci_gate_base(root: Path) -> str:
     base = os.environ.get("SOV_GATE_GUARD_BASE", "").strip()
     ws, bref = os.environ.get("GITHUB_WORKSPACE", "").strip(), os.environ.get("GITHUB_BASE_REF", "").strip()
     if not base and os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and bref and (root / ".git").exists() and (not ws or root == Path(ws).resolve()):
-        base = f"origin/{bref}"
+        return f"origin/{bref}"
+    return base
+
+
+def _ci_gate_tamper_violations(root: Path, base: str) -> list[str]:
     if not base:
         return []
-    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver())
+    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver(root))
     tampered = [str(x) for x in (rep.get("tampered_files") or [])]
     return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(tampered) or 'diff_error'}"]
 
@@ -276,9 +286,10 @@ def check_size_gate(
 ) -> dict:
     """Enforce sov_budget.toml (SOTA AST statement/capability gate) or legacy sov-program.toml caps."""
     root = Path(repo_dir).resolve()
-    tamper_viol = _ci_gate_tamper_violations(root)
+    ci_base = _detect_ci_gate_base(root)
+    tamper_viol = _ci_gate_tamper_violations(root, ci_base)
     if (root / "sov_budget.toml").is_file() and hard_max_file is None and hard_max_src is None and hard_max_test is None:
-        rep = check_quality_gate(root)
+        rep = check_quality_gate(root, base_ref=ci_base or None)
         return {**rep, "violations": [*rep["violations"], *tamper_viol], "ok": not (rep["violations"] or tamper_viol)}
     cfg = load_program_config(root)
     limits = dict(cfg["limits"])
@@ -419,9 +430,13 @@ def main(argv: list[str] | None = None) -> int:
     gg = sub.add_parser("gate-guard")
     for fl, df in (("--repo", "."), ("--base", ""), ("--head", "HEAD"), ("--human-approver", "")):
         gg.add_argument(fl, default=df, required=(fl == "--base"))
+    gg.add_argument("--github-pr-approver", action="store_true")
     args = parser.parse_args(argv)
+    approver = args.human_approver if args.cmd != "size-gate" else ""
+    if args.cmd == "gate-guard" and not approver and args.github_pr_approver:
+        approver = github_pr_human_approver(Path(args.repo).resolve(), args.head)
     report = check_size_gate(args.repo) if args.cmd == "size-gate" else check_gate_tamper(
-        args.repo, args.base, args.head, human_approved_by=args.human_approver
+        args.repo, args.base, args.head, human_approved_by=approver
     )
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1

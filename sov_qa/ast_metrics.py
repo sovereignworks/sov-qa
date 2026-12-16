@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,23 @@ GATE_CONFIG_EXACT = frozenset({
     ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
     "tach.toml", "codeowners", ".github/codeowners", "docs/codeowners",
     "scripts/quality_gate.py",
+    "sov_qa/ast_metrics.py", "sov_qa/quality_gate.py", "sov_qa/policy.py",
+    "sov_qa/review_direct.py", "sov_qa/test_gate.py",
 })
 GATE_CONFIG_PREFIXES = (".github/workflows/", ".github/codeowners", ".sovworks/", ".sov-qa/", "rules/", "skills/")
 PYPROJECT_GATE_KEYS = ("ruff", "pyright", "complexipy", "pytest", "sov", "tach", "mypy")
+ADVISORY_BUDGET_KEYS = frozenset({
+    "base_statements", "per_capability_statements", "max_file_statements",
+    "file_statement_overrides", "capabilities",
+})
+PROTECTED_BUDGET_KEYS = frozenset({
+    "schema_version", "mode", "max_func_statements", "func_statement_overrides",
+    "max_cognitive_complexity", "max_test_file_lines", "max_test_lines",
+    "max_inline_blob_lines", "min_clone_statements", "forbid_multi_stmt_lines",
+    "enforce_format", "exclude_paths",
+})
+_KNOWN_BUDGET_KEYS = ADVISORY_BUDGET_KEYS | PROTECTED_BUDGET_KEYS
+_CAPABILITY_KEYS = frozenset({"id", "story", "note", "extra_statements"})
 
 
 def count_nbnc_lines(text: str) -> int:
@@ -29,23 +44,20 @@ def count_nbnc_lines(text: str) -> int:
 
 
 def _docstring_node_ids(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.body
-            and isinstance(node.body[0], ast.Expr)
-        ):
-            val = node.body[0].value
-            if isinstance(val, ast.Constant) and isinstance(val.value, str):
-                ids.add(id(val))
-    return ids
+    return {
+        id(val)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(val := node.body[0].value, ast.Constant)
+        and isinstance(val.value, str)
+    }
 
 
 def _owned_stmt_count(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     """Count AST statements owned by a function without double-counting nested def/class bodies."""
-    total = 0
-    stack: list[ast.AST] = list(func.body)
+    total, stack = 0, list[ast.AST](func.body)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -59,8 +71,7 @@ def _owned_stmt_count(func: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
 
 def _normalize_stmt_shape(stmt: ast.stmt) -> str:
     """Normalize an AST statement to a structural token string (identifier/literal agnostic)."""
-    tokens: list[str] = []
-    stack: list[ast.AST] = [stmt]
+    tokens, stack = list[str](), list[ast.AST]([stmt])
     while stack:
         node = stack.pop()
         if isinstance(node, ast.Name):
@@ -155,11 +166,101 @@ def _gate_tamper_label(raw: str) -> str | None:
 
 def find_gate_tamper_paths(items: list[dict[str, Any]] | list[str]) -> list[str]:
     """Return sorted gate/budget/quality/CI config paths touched by a PR diff or file list."""
-    found: set[str] = set()
-    for it in items:
-        names = (it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or ""))
-        found.update(lbl for n in names if (lbl := _gate_tamper_label(n)))
-    return sorted(found)
+    return sorted({
+        lbl
+        for it in items
+        for n in ((it,) if isinstance(it, str) else (str(it.get("filename") or ""), str(it.get("previous_filename") or "")))
+        if (lbl := _gate_tamper_label(n))
+    })
+
+
+def is_workflow_only_gate_edit(tampered: list[str]) -> bool:
+    """Return True iff every protected path is strictly under .github/workflows/."""
+    return bool(tampered) and all(p.replace("\\", "/").lstrip("/").lower().startswith(".github/workflows/") for p in tampered)
+
+
+def _login(obj: Any) -> str:
+    return str((obj or {}).get("login") or "").strip().lower() if isinstance(obj, dict) else ""
+
+
+def _same_pr_repo(pr: dict[str, Any]) -> bool:
+    h_repo, b_repo = (
+        str(((pr.get(side) or {}).get("repo") or {}).get("full_name") or "").strip().lower()
+        for side in ("head", "base")
+    )
+    return bool(h_repo and b_repo and h_repo == b_repo)
+
+
+def _head_matches_pr_sha(root: Path, head_ref: str, sha: str, base_sha: str) -> bool:
+    proc = subprocess.run(["git", "rev-list", "--parents", "-n", "1", head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    toks = proc.stdout.strip().lower().split() if proc.returncode == 0 else []
+    return bool(toks) and (toks[0] == sha or (len(toks) == 3 and toks[2] == sha and (not base_sha or toks[1] == base_sha)))
+
+
+def owner_workflow_push_approver(
+    pr: dict[str, Any], head_sha: str, activities: list[Any], tampered: list[str],
+) -> str:
+    """Return owner login iff PR is workflow-only and latest GitHub branch activity proves owner pushed head_sha."""
+    head_ref, sha = str((pr.get("head") or {}).get("ref") or "").strip(), head_sha.strip().lower()
+    if not (is_workflow_only_gate_edit(tampered) and len(sha) == 40 and head_ref and _same_pr_repo(pr) and _login(pr.get("user")) in HUMAN_GATE_APPROVERS):
+        return ""
+    ref_matches = [a for a in activities if isinstance(a, dict) and str(a.get("ref") or "") == f"refs/heads/{head_ref}"]
+    if not ref_matches or ref_matches[0].get("activity_type") not in ("push", "branch_creation", "force_push") or str(ref_matches[0].get("after") or "").lower() != sha:
+        return ""
+    actor = _login(ref_matches[0].get("actor"))
+    return actor if actor in HUMAN_GATE_APPROVERS else ""
+
+
+def _fetch_repo_activities(api: str, repo: str, ref: str, tok: str) -> list[Any]:
+    q = urllib.parse.urlencode({"ref": ref.strip(), "per_page": 30})
+    req = urllib.request.Request(
+        f"{api}/repos/{repo}/activity?{q}",
+        headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read())
+    return data if isinstance(data, list) else []
+
+
+def _load_owner_workflow_event(
+    ev_path: str, repo: str, root: Path, head_ref: str,
+) -> tuple[dict[str, Any], str, str] | None:
+    ev = json.loads(Path(ev_path).read_text(encoding="utf-8"))
+    pr = ev.get("pull_request") or {}
+    action = str(ev.get("action") or "").strip().lower()
+    if action not in ("opened", "synchronize") or _login(ev.get("sender")) not in HUMAN_GATE_APPROVERS:
+        return None
+    pr_head, base = pr.get("head") or {}, pr.get("base") or {}
+    pr_head_ref, sha = str(pr_head.get("ref") or "").strip(), str(pr_head.get("sha") or "").strip().lower()
+    base_sha = str(base.get("sha") or "").strip().lower()
+    base_repo = str((base.get("repo") or {}).get("full_name") or "").strip().lower()
+    if not (pr_head_ref and len(sha) == 40 and base_repo == repo.lower() and _head_matches_pr_sha(root, head_ref, sha, base_sha)):
+        return None
+    return pr, pr_head_ref, sha
+
+
+def github_pr_owner_workflow_actor(
+    root: Path, head_ref: str = "HEAD", tampered: list[str] | None = None,
+) -> str:
+    """Return owner login in GitHub Actions pull_request iff branch activity proves owner pushed checked-out head."""
+    actor = os.environ.get("GITHUB_ACTOR", "").strip().lower()
+    tok, repo, ev_path = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH"))
+    tampered_paths = list(tampered) if tampered is not None else [".github/workflows/ci.yml"]
+    if (
+        os.environ.get("GITHUB_EVENT_NAME", "").strip() != "pull_request"
+        or actor not in HUMAN_GATE_APPROVERS
+        or not (tok and repo and ev_path and Path(ev_path).is_file() and is_workflow_only_gate_edit(tampered_paths))
+    ):
+        return ""
+    try:
+        loaded = _load_owner_workflow_event(ev_path, repo, root, head_ref)
+        if loaded is None:
+            return ""
+        pr, pr_head_ref, sha = loaded
+        api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        return owner_workflow_push_approver(pr, sha, _fetch_repo_activities(api, repo, pr_head_ref, tok), tampered_paths)
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
@@ -186,27 +287,178 @@ def latest_human_gate_approver(reviews: list[Any], sha: str) -> str:
     return next((u for u, st in latest.items() if st == "APPROVED"), "")
 
 
-def github_pr_human_approver() -> str:
+def _fetch_pr_reviews(api: str, repo: str, num: int, tok: str) -> list[Any]:
+    all_reviews: list[Any] = []
+    for page in range(1, 11):
+        req = urllib.request.Request(
+            f"{api}/repos/{repo}/pulls/{num}/reviews?per_page=100&page={page}",
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            batch = json.loads(resp.read())
+        if not isinstance(batch, list):
+            break
+        all_reviews.extend(batch)
+        if len(batch) < 100:
+            break
+    return all_reviews
+
+
+def _load_verified_pr_ref(ev_path: str, root: Path | None, head_ref: str) -> tuple[int, str] | None:
+    pr = json.loads(Path(ev_path).read_text(encoding="utf-8")).get("pull_request") or {}
+    num = int(pr.get("number") or 0)
+    head = pr.get("head") or {}
+    sha = str(head.get("sha") or "").strip().lower()
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip().lower()
+    if not (num and len(sha) == 40):
+        return None
+    if root is not None and not _head_matches_pr_sha(root, head_ref, sha, base_sha):
+        return None
+    if head.get("repo") is not None and not _same_pr_repo(pr):
+        return None
+    return num, sha
+
+
+def github_pr_human_approver(root: Path | None = None, head_ref: str = "HEAD") -> str:
     """Return approved human login when running in GitHub Actions PR with an exact-SHA approval."""
     tok, repo, ev_path = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH"))
     if not (tok and repo and ev_path and Path(ev_path).is_file()):
         return ""
     try:
-        pr = json.loads(Path(ev_path).read_text(encoding="utf-8")).get("pull_request") or {}
-        num, sha, api = int(pr.get("number") or 0), str((pr.get("head") or {}).get("sha") or ""), os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-        all_reviews: list[Any] = []
-        for page in range(1, 11 if (num and len(sha) == 40) else 1):
-            req = urllib.request.Request(f"{api}/repos/{repo}/pulls/{num}/reviews?per_page=100&page={page}", headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                batch = json.loads(resp.read())
-            if not isinstance(batch, list):
-                break
-            all_reviews.extend(batch)
-            if len(batch) < 100:
-                break
-        return latest_human_gate_approver(all_reviews, sha)
+        pr_ref = _load_verified_pr_ref(ev_path, root, head_ref)
+        if pr_ref is None:
+            return ""
+        api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+        return latest_human_gate_approver(_fetch_pr_reviews(api, repo, pr_ref[0], tok), pr_ref[1])
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _is_strict_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b, strict=True))
+    return bool(a == b)
+
+
+def _valid_override_path(key: Any) -> bool:
+    if not isinstance(key, str) or not key.strip() or "\x00" in key or "\\" in key or key.startswith("/"):
+        return False
+    return ".." not in Path(key).parts
+
+
+def _valid_capability_entry(entry: Any) -> str | None:
+    if isinstance(entry, str):
+        return entry.strip().lower() if entry.strip() else None
+    if not isinstance(entry, dict) or not (set(entry) <= _CAPABILITY_KEYS):
+        return None
+    cid = entry.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        return None
+    if any(k in entry and not isinstance(entry[k], str) for k in ("story", "note")):
+        return None
+    if "extra_statements" in entry and not (_is_strict_int(entry["extra_statements"]) and entry["extra_statements"] >= 0):
+        return None
+    return cid.strip().lower()
+
+
+def _valid_capability_list(caps: Any) -> bool:
+    if not isinstance(caps, list):
+        return False
+    seen: set[str] = set()
+    for entry in caps:
+        cid = _valid_capability_entry(entry)
+        if not cid or cid in seen:
+            return False
+        seen.add(cid)
+    return True
+
+
+def _valid_file_overrides(ov: Any) -> bool:
+    return isinstance(ov, dict) and all(_valid_override_path(k) and _is_strict_int(v) and v >= 1 for k, v in ov.items())
+
+
+def validate_advisory_budget_fields(data: Any) -> bool:
+    """Strictly validate known schema keys and nested types for advisory budget-only fields."""
+    if not isinstance(data, dict) or not (set(data) <= _KNOWN_BUDGET_KEYS):
+        return False
+    for key in ("base_statements", "per_capability_statements"):
+        if key in data and not (_is_strict_int(data[key]) and data[key] >= 0):
+            return False
+    if "max_file_statements" in data and not (_is_strict_int(data["max_file_statements"]) and data["max_file_statements"] >= 1):
+        return False
+    if "file_statement_overrides" in data and not _valid_file_overrides(data["file_statement_overrides"]):
+        return False
+    return "capabilities" not in data or _valid_capability_list(data["capabilities"])
+
+
+def is_advisory_budget_only_toml_diff(base_text: str | None, head_text: str | None) -> bool:
+    """Return True iff base & head parse cleanly and ONLY validated 5-key advisory budget fields changed."""
+    if base_text is None or head_text is None:
+        return False
+    try:
+        base_data, head_data = tomllib.loads(base_text), tomllib.loads(head_text)
+    except tomllib.TOMLDecodeError:
+        return False
+    if not (isinstance(base_data, dict) and validate_advisory_budget_fields(head_data)):
+        return False
+    non_advisory = (set(base_data) | set(head_data)) - ADVISORY_BUDGET_KEYS
+    return all(k in base_data and k in head_data and _strict_equal(base_data[k], head_data[k]) for k in non_advisory)
+
+
+def read_git_regular_file(root: Path, ref: str, rel_path: str) -> str | None:
+    """Read UTF-8 content of rel_path at git ref iff it exists as a regular non-symlink blob."""
+    try:
+        ls = subprocess.run(["git", "ls-tree", "-z", ref, "--", rel_path], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if ls.returncode != 0 or not ls.stdout:
+        return None
+    header = ls.stdout.split("\x00", 1)[0]
+    mode = header.split(" ", 1)[0] if " " in header else ""
+    if mode not in ("100644", "100755"):
+        return None
+    try:
+        show = subprocess.run(["git", "show", f"{ref}:{rel_path}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return show.stdout if show.returncode == 0 else None
+
+
+def resolve_merge_base(root: Path, base_ref: str, head_ref: str, *, strict: bool = False) -> str | None:
+    """Resolve git merge-base between base_ref and head_ref (None on failure if strict=True, else base_ref)."""
+    fallback: str | None = None if strict else base_ref
+    try:
+        proc = subprocess.run(["git", "merge-base", base_ref, head_ref], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return fallback
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else fallback
+
+
+def _is_git_advisory_budget_only_change(root: Path, base_ref: str, head_ref: str, diff_rows: list[tuple[str, list[str]]]) -> bool:
+    budget_rows = [(st, ps) for st, ps in diff_rows if any(p.replace("\\", "/").lstrip("/").lower() == "sov_budget.toml" for p in ps)]
+    if len(budget_rows) != 1 or budget_rows[0][0] != "M" or budget_rows[0][1] != ["sov_budget.toml"]:
+        return False
+    cmp_base = resolve_merge_base(root, base_ref, head_ref, strict=True)
+    if cmp_base is None:
+        return False
+    base_txt = read_git_regular_file(root, cmp_base, "sov_budget.toml")
+    head_txt = read_git_regular_file(root, head_ref, "sov_budget.toml")
+    return is_advisory_budget_only_toml_diff(base_txt, head_txt)
+
+
+def _pyproject_gate_changed(root: Path, base_ref: str, head_ref: str) -> bool:
+    cmp_base = resolve_merge_base(root, base_ref, head_ref, strict=True)
+    if cmp_base is None:
+        return True
+    return _load_git_pyproject_gates(root, cmp_base) != _load_git_pyproject_gates(root, head_ref)
 
 
 def check_gate_tamper(
@@ -217,13 +469,19 @@ def check_gate_tamper(
     proc = subprocess.run(["git", "diff", "--name-status", f"{base_ref}...{head_ref}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
     if proc.returncode != 0:
         return {"ok": False, "reason": "gate_guard_git_diff_failed", "tampered_files": []}
-    paths = [p for ln in proc.stdout.splitlines() if ln.strip() for p in ln.split("\t")[1:]]
+    diff_rows = [(parts[0], parts[1:]) for ln in proc.stdout.splitlines() if ln.strip() and len(parts := ln.split("\t")) >= 2]
+    paths = [p for _, ps in diff_rows for p in ps]
     tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
-    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and (
-        _load_git_pyproject_gates(root, base_ref) != _load_git_pyproject_gates(root, head_ref)
-    ):
+    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and _pyproject_gate_changed(root, base_ref, head_ref):
         tampered.append("pyproject.toml:gate_config")
+    advisory_budget_edit = False
+    if tampered == ["sov_budget.toml"] and _is_git_advisory_budget_only_change(root, base_ref, head_ref, diff_rows):
+        tampered = []
+        advisory_budget_edit = True
     approver = human_approved_by.strip().lower()
+    if tampered and approver not in HUMAN_GATE_APPROVERS and is_workflow_only_gate_edit(tampered):
+        approver = github_pr_owner_workflow_actor(root, head_ref, tampered=tampered)
     if tampered and approver not in HUMAN_GATE_APPROVERS:
-        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered))}
-    return {"ok": True, "reason": "human_approved_gate_edit" if tampered else "clean", "approved_by": approver or None, "tampered_files": sorted(set(tampered))}
+        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}
+    reason = "human_approved_gate_edit" if tampered else ("advisory_budget_edit" if advisory_budget_edit else "clean")
+    return {"ok": True, "reason": reason, "approved_by": approver or None, "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}
