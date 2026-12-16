@@ -18,6 +18,20 @@ from sov_qa.quality_gate import (
 )
 
 
+def _write_budget(root: Path, **fields: object) -> None:
+    lines = ["schema_version = 1"]
+    for key, value in fields.items():
+        if key == "capabilities" and isinstance(value, str):
+            lines.append(f"capabilities = {value}")
+        elif isinstance(value, bool):
+            lines.append(f"{key} = {'true' if value else 'false'}")
+        elif isinstance(value, str):
+            lines.append(f'{key} = "{value}"')
+        else:
+            lines.append(f"{key} = {value}")
+    (root / "sov_budget.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 class TestQualityGate(unittest.TestCase):
     def test_budget_files_are_protected_paths(self) -> None:
         for protected in (
@@ -32,16 +46,15 @@ class TestQualityGate(unittest.TestCase):
     def test_source_named_test_and_nested_build_dirs_are_counted_as_source(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "sov_budget.toml").write_text(
-                "schema_version = 1\n"
-                'mode = "capability_budget"\n'
-                "base_statements = 100\n"
-                "per_capability_statements = 50\n"
-                "max_file_statements = 100\n"
-                "max_func_statements = 50\n"
-                "forbid_multi_stmt_lines = true\n"
-                'capabilities = [{ id = "core" }]\n',
-                encoding="utf-8",
+            _write_budget(
+                root,
+                mode="capability_budget",
+                base_statements=100,
+                per_capability_statements=50,
+                max_file_statements=100,
+                max_func_statements=50,
+                forbid_multi_stmt_lines=True,
+                capabilities='[{ id = "core" }]',
             )
             (root / "sov_qa").mkdir()
             (root / "sov_qa" / "test_gate.py").write_text(
@@ -64,18 +77,17 @@ class TestQualityGate(unittest.TestCase):
     def test_anti_golfing_multi_stmt_blob_clone_and_unparsable_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "sov_budget.toml").write_text(
-                "schema_version = 1\n"
-                'mode = "capability_budget"\n'
-                "base_statements = 200\n"
-                "per_capability_statements = 100\n"
-                "max_file_statements = 200\n"
-                "max_func_statements = 50\n"
-                "max_inline_blob_lines = 5\n"
-                "min_clone_statements = 6\n"
-                "forbid_multi_stmt_lines = true\n"
-                'capabilities = [{ id = "core" }]\n',
-                encoding="utf-8",
+            _write_budget(
+                root,
+                mode="capability_budget",
+                base_statements=200,
+                per_capability_statements=100,
+                max_file_statements=200,
+                max_func_statements=50,
+                max_inline_blob_lines=5,
+                min_clone_statements=6,
+                forbid_multi_stmt_lines=True,
+                capabilities='[{ id = "core" }]',
             )
             (root / "pkg").mkdir()
             (root / "pkg" / "golf.py").write_text(
@@ -124,50 +136,26 @@ class TestQualityGate(unittest.TestCase):
                     "\n".join(f"x_{i} = {i}" for i in range(12)) + "\n", encoding="utf-8"
                 )
 
-            (root / "sov_budget.toml").write_text(
-                "schema_version = 1\n"
-                'mode = "capability_budget"\n'
-                "base_statements = 10\n"
-                "per_capability_statements = 5\n"
-                "max_file_statements = 50\n"
-                "max_func_statements = 30\n"
-                "max_test_file_lines = 20\n"
-                "max_test_lines = 100\n"
-                'capabilities = [{ id = "dup" }, { id = "dup" }]\n',
-                encoding="utf-8",
-            )
+            base_cfg: dict[str, object] = {
+                "mode": "capability_budget",
+                "base_statements": 10,
+                "per_capability_statements": 5,
+                "max_file_statements": 50,
+                "max_func_statements": 30,
+                "max_test_file_lines": 20,
+                "max_test_lines": 100,
+            }
+            _write_budget(root, **base_cfg, capabilities='[{ id = "dup" }, { id = "dup" }]')
             with self.assertRaises(ValueError):
                 load_budget_config(root)
 
-            (root / "sov_budget.toml").write_text(
-                "schema_version = 1\n"
-                'mode = "capability_budget"\n'
-                "base_statements = 10\n"
-                "per_capability_statements = 5\n"
-                "max_file_statements = 50\n"
-                "max_func_statements = 30\n"
-                "max_test_file_lines = 20\n"
-                "max_test_lines = 100\n"
-                "capabilities = []\n",
-                encoding="utf-8",
-            )
+            _write_budget(root, **base_cfg, capabilities="[]")
             rep_adv = check_quality_gate(root)
             self.assertTrue(rep_adv["ok"], rep_adv["violations"])
             self.assertEqual(rep_adv["statement_cap"], 10)
             self.assertIn("capability_budget_exceeded", "\n".join(rep_adv["advisory_warnings"]))
 
-            (root / "sov_budget.toml").write_text(
-                "schema_version = 1\n"
-                'mode = "capability_budget"\n'
-                "base_statements = 10\n"
-                "per_capability_statements = 5\n"
-                "max_file_statements = 50\n"
-                "max_func_statements = 30\n"
-                "max_test_file_lines = 20\n"
-                "max_test_lines = 100\n"
-                'capabilities = [{ id = "cap-a" }, { id = "cap-b" }]\n',
-                encoding="utf-8",
-            )
+            _write_budget(root, **base_cfg, capabilities='[{ id = "cap-a" }, { id = "cap-b" }]')
             cfg = load_budget_config(root)
             assert cfg is not None
             self.assertEqual(compute_statement_cap(cfg), 20)
@@ -186,13 +174,12 @@ class TestQualityGate(unittest.TestCase):
                 errs = _run_subprocess_gate(["fake"], root, "cognitive_complexity_exceeded")
             self.assertEqual(errs, ["cognitive_complexity_exceeded: exited_nonzero_code_137"])
 
-            (root / "sov_budget.toml").write_text(
-                "schema_version = 1\n"
-                'mode = "product_auto"\n'
-                "max_file_statements = 100\n"
-                "max_func_statements = 60\n"
-                "max_cognitive_complexity = 5\n",
-                encoding="utf-8",
+            _write_budget(
+                root,
+                mode="product_auto",
+                max_file_statements=100,
+                max_func_statements=60,
+                max_cognitive_complexity=5,
             )
             (root / "app").mkdir()
             (root / "app" / "nested.py").write_text(

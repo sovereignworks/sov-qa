@@ -1,11 +1,9 @@
 """Regression tests for Codex Audit Sprint 1 hardening in sov-qa."""
 from __future__ import annotations
 
-import http.server
 import json
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,6 +13,7 @@ from sov_qa.http_util import AgentClient, AgileClient, GitHubClient, HttpClientE
 from sov_qa.oracle import replay_qa_plan, run_oracle
 from sov_qa.review import REVIEW_CHECK_NAME, _normalize_finding
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr
+from tests._fixtures import json_server
 
 
 class CodexSprint1HardeningTests(unittest.TestCase):
@@ -31,23 +30,7 @@ class CodexSprint1HardeningTests(unittest.TestCase):
         self.assertTrue(g_http)
 
     def test_oracle_rejects_vacuous_http_check_and_empty_plan_without_contract(self) -> None:
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_a):
-                pass
-
-            def do_GET(self):
-                body = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            url = f"http://127.0.0.1:{srv.server_address[1]}"
+        with json_server(lambda _path, _auth: (200, {"ok": True})) as url:
             vacuous = replay_qa_plan({"checks": [{"name": "no_assert", "method": "GET", "path": "/health"}]}, url)
             self.assertFalse(vacuous["ok"])
             self.assertIn("missing_expectation", vacuous["results"][0]["errors"])
@@ -69,9 +52,6 @@ class CodexSprint1HardeningTests(unittest.TestCase):
             enrolled = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}
             res = run_oracle(repo_slug="sov-canary", uat_url=url, enrolled=enrolled, agent=fake_agent)
             self.assertFalse(res["passed"], res)
-        finally:
-            srv.shutdown()
-            srv.server_close()
 
     def test_select_active_sprint_enforces_binding_and_rejects_ambiguity(self) -> None:
         sprints = [{"id": "sp1", "status": "active"}, {"id": "sp2", "status": "active"}]

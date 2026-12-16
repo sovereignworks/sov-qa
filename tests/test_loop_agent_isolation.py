@@ -10,19 +10,17 @@ from unittest import mock
 from sov_qa import loop as loop_mod
 from sov_qa.http_util import AgentClient
 from sov_qa.loop import run_active_sprint
+from tests._fixtures import StubAgile
 
 ENROLLED = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}
 
 
-class _FakeAgile:
-    def rpc(self, op, **kwargs):
-        if op == "list_sprints":
-            return [{"id": "sp-iso", "status": "active"}]
-        if op == "list_sprint_stories":
-            return [{"id": "st-iso", "title": "t", "status": "ready"}]
-        if op == "lint_story":
-            return {"ok": True, "findings": []}
-        return {"ok": True}
+def _FakeAgile() -> StubAgile:
+    return StubAgile({
+        "list_sprints": [{"id": "sp-iso", "status": "active"}],
+        "list_sprint_stories": [{"id": "st-iso", "title": "t", "status": "ready"}],
+        "lint_story": {"ok": True, "findings": []},
+    })
 
 
 class TestLoopAgentIsolation(unittest.TestCase):

@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from sov_qa.http_util import HttpClientError
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.routine_pr import (
     SOVWORKS_REVIEWER_APP_ID,
@@ -14,83 +13,12 @@ from sov_qa.routine_pr import (
     reconcile_routine_pr,
 )
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
+from tests._fixtures import StubGitHub as _FakeGH
 
 SHA1 = "1" * 40
 SHA2 = "2" * 40
 MERGE_SHA = "a" * 40
 ENROLLED = {"owner": "sovereignworks", "direct_review_repos": ("sov-agile", "sov-control", "sov-qa")}
-
-
-class _FakeGH:
-    def __init__(
-        self,
-        *,
-        head_sha: str = SHA1,
-        base_ref: str = "main",
-        state: str = "open",
-        draft: bool = False,
-        merged: bool = False,
-        merge_commit_sha: str = "",
-        mergeable: bool | None = True,
-        mergeable_state: str = "clean",
-        labels: list[dict[str, str]] | None = None,
-        patches: list[dict[str, Any]] | None = None,
-        reviews: list[dict[str, Any]] | None = None,
-        checks_by_sha: dict[str, list[dict[str, Any]]] | None = None,
-        merge_error: HttpClientError | None = None,
-    ) -> None:
-        self.head_sha = head_sha
-        self.base_ref = base_ref
-        self.state = state
-        self.draft = draft
-        self.merged = merged
-        self.merge_commit_sha = merge_commit_sha
-        self.mergeable = mergeable
-        self.mergeable_state = mergeable_state
-        self.labels = labels or []
-        self.patches = patches if patches is not None else [{"filename": "src/app.py", "patch": "@@ -1 +1 @@"}]
-        self.reviews = reviews or []
-        self.checks_by_sha = checks_by_sha or {}
-        self.merge_error = merge_error
-        self.merge_calls: list[tuple[str, str, int, str, str]] = []
-
-    def get_pr(self, owner: str, repo: str, number: int) -> dict[str, Any]:
-        del owner, repo
-        return {
-            "number": number,
-            "state": self.state,
-            "draft": self.draft,
-            "merged": self.merged,
-            "merge_commit_sha": self.merge_commit_sha,
-            "mergeable": self.mergeable,
-            "mergeable_state": self.mergeable_state,
-            "labels": self.labels,
-            "head": {"sha": self.head_sha},
-            "base": {"ref": self.base_ref, "sha": "b" * 40},
-        }
-
-    def list_pr_file_patches(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
-        del owner, repo, number
-        return list(self.patches)
-
-    def list_pr_reviews(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
-        del owner, repo, number
-        return list(self.reviews)
-
-    def list_check_runs(self, owner: str, repo: str, sha: str) -> list[dict[str, Any]]:
-        del owner, repo
-        return list(self.checks_by_sha.get(sha, []))
-
-    def merge_pr(self, owner: str, repo: str, number: int, *, sha: str, method: str = "squash") -> dict[str, Any]:
-        self.merge_calls.append((owner, repo, number, sha, method))
-        if self.merge_error is not None:
-            raise self.merge_error
-        if sha != self.head_sha:
-            raise HttpClientError(409, "Head branch was modified")
-        self.merged = True
-        self.state = "closed"
-        self.merge_commit_sha = MERGE_SHA
-        return {"merged": True, "sha": MERGE_SHA}
 
 
 def _ci_check(name: str, conclusion: str = "success", *, status: str = "completed", app_id: int = GITHUB_ACTIONS_APP_ID, cid: int = 10) -> dict[str, Any]:

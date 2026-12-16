@@ -1,10 +1,8 @@
 """Regression tests for bugs found during live E2E runs (oracle schema, audit re-lint, post-ship resume)."""
 from __future__ import annotations
 
-import http.server
 import json
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
@@ -12,12 +10,7 @@ from sov_qa.http_util import AgentClient, AgileClient, GitHubClient
 from sov_qa.loop import run_active_sprint
 from sov_qa.oracle import parse_oracle_json, replay_qa_plan
 from sov_qa.plan import run_plan_stage
-
-
-def _serve(handler_cls):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+from tests._fixtures import JsonHandler, StaticAgent, StubAgile, serve_http
 
 
 class TestE2ERegressions(unittest.TestCase):
@@ -43,12 +36,9 @@ class TestE2ERegressions(unittest.TestCase):
 
         state = {"lint_calls": 0, "transitions": [], "stale_rework": False}
 
-        class AgileHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
+        class AgileHandler(JsonHandler):
             def do_POST(self):
-                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or b"{}")
+                req = self.read_json()
                 op = req.get("op")
                 if op == "query_backlog":
                     res = [{"id": "s1", "title": "T1", "status": "backlog"}]
@@ -75,33 +65,16 @@ class TestE2ERegressions(unittest.TestCase):
                     res = {"id": "ev1"}
                 else:
                     res = {"ok": True}
-                body = json.dumps({"ok": True, "result": res}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.send_json(200, {"ok": True, "result": res})
 
-        class AgentHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
+        class AgentHandler(JsonHandler):
             def do_POST(self):
-                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0)
+                _ = self.read_json()
                 ans = json.dumps({"passed": True, "summary": "ok", "qa_plan": {"checks": []}, "defects": []})
-                body = json.dumps({"id": "a" * 32, "state": "done", "family": "anthropic", "lane_key": "claude/s/opus", "answer": ans}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.send_json(200, {"id": "a" * 32, "state": "done", "family": "anthropic", "lane_key": "claude/s/opus", "answer": ans})
 
-        ag_srv, ag_url = _serve(AgileHandler)
-        self.addCleanup(ag_srv.server_close)
-        self.addCleanup(ag_srv.shutdown)
-        an_srv, an_url = _serve(AgentHandler)
-        self.addCleanup(an_srv.server_close)
-        self.addCleanup(an_srv.shutdown)
+        _, ag_url = serve_http(AgileHandler, self)
+        _, an_url = serve_http(AgentHandler, self)
 
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
         agile = AgileClient("t", base_url=ag_url)
@@ -159,65 +132,46 @@ class TestE2ERegressions(unittest.TestCase):
         merge_sha = "2" * 40
         mq = {"enqueued": 0, "dequeued": 0, "polls": 0, "close_unmerged": False, "mutate_head": False, "never_merge": False}
 
-        class GhHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
+        class GhHandler(JsonHandler):
             def do_GET(self):
                 if self.path.endswith("/pulls/7"):
                     mq["polls"] += 1
                     merged = (not mq["close_unmerged"]) and (not mq["never_merge"]) and mq["polls"] >= 2
                     state = "closed" if (merged or mq["close_unmerged"]) else "open"
                     cur_head = ("3" * 40) if (mq["mutate_head"] and mq["polls"] >= 2) else head_sha
-                    body = json.dumps({
+                    payload = {
                         "number": 7, "node_id": "PR_kwDO123", "state": state,
                         "merged": merged, "merge_commit_sha": merge_sha if merged else None,
                         "head": {"sha": cur_head}, "body": "",
-                    }).encode()
+                    }
                 elif self.path.endswith("/pulls/7/files?per_page=100&page=1"):
-                    body = json.dumps([{"filename": "sov_canary/server.py"}]).encode()
+                    payload = [{"filename": "sov_canary/server.py"}]
                 elif "/check-runs" in self.path:
-                    body = json.dumps({"check_runs": [
+                    payload = {"check_runs": [
                         {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "app": {"id": GITHUB_ACTIONS_APP_ID}},
                         {"id": 2, "name": "sov-qa/review", "status": "completed", "conclusion": "success", "app": {"id": 6105695}},
-                    ]}).encode()
+                    ]}
                 else:
-                    body = b"{}"
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                    payload = {}
+                self.send_json(200, payload)
 
             def do_PUT(self):
-                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0)
-                body = json.dumps({"message": "Changes must be made through a merge queue."}).encode()
-                self.send_response(405)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                _ = self.read_json()
+                self.send_json(405, {"message": "Changes must be made through a merge queue."})
 
             def do_POST(self):
-                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or b"{}")
-                q = req.get("query", "")
+                q = self.read_json().get("query", "")
                 if self.path == "/graphql" and "enqueuePullRequest" in q:
                     mq["enqueued"] += 1
-                    body = json.dumps({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1", "state": "QUEUED"}}}}).encode()
+                    payload = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1", "state": "QUEUED"}}}}
                 elif self.path == "/graphql" and "dequeuePullRequest" in q:
                     mq["dequeued"] += 1
-                    body = json.dumps({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}}).encode()
+                    payload = {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}}
                 else:
-                    body = b"{}"
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                    payload = {}
+                self.send_json(200, payload)
 
-        gh_srv, gh_url = _serve(GhHandler)
-        self.addCleanup(gh_srv.server_close)
-        self.addCleanup(gh_srv.shutdown)
+        _, gh_url = serve_http(GhHandler, self)
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
         gh = GitHubClient("t", api_base=gh_url)
         dep = {"environment": "uat", "deploy_cmd": ["true"], "smoke_cmd": ["true"], "deploy_timeout_s": 5.0, "smoke_timeout_s": 5.0}
@@ -270,50 +224,33 @@ class TestE2ERegressions(unittest.TestCase):
 
     def test_oracle_replay_cookie_persistence_and_uat_auth_file_permissions(self):
         import os
-        from http.server import BaseHTTPRequestHandler
-        from pathlib import Path
 
         from sov_qa.oracle import load_uat_auth, replay_qa_plan
 
         sessions: set[str] = set()
 
-        class AuthApp(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                return
-
-            def _send(self, code: int, payload: dict, cookie: str | None = None):
-                raw = json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                if cookie:
-                    self.send_header("Set-Cookie", cookie)
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
+        class AuthApp(JsonHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0")) or 0) or b"{}")
+                body = self.read_json()
                 if self.path == "/api/auth/login" and body.get("username") == "oracle" and body.get("password") == "uat-secret":
                     sessions.add("tok123")
-                    self._send(200, {"username": "oracle"}, cookie="codex_session=tok123; Path=/; HttpOnly")
+                    self.send_json(200, {"username": "oracle"}, headers={"Set-Cookie": "codex_session=tok123; Path=/; HttpOnly"})
                 elif self.path == "/api/auth/logout":
                     sessions.discard("tok123")
-                    self._send(204, {}, cookie="codex_session=; Path=/; Max-Age=0")
+                    self.send_json(204, {}, headers={"Set-Cookie": "codex_session=; Path=/; Max-Age=0"})
                 else:
-                    self._send(401, {"detail": "invalid"})
+                    self.send_json(401, {"detail": "invalid"})
 
             def do_GET(self):
                 if self.path == "/api/auth/me":
                     if "codex_session=tok123" in (self.headers.get("Cookie") or "") and "tok123" in sessions:
-                        self._send(200, {"username": "oracle"})
+                        self.send_json(200, {"username": "oracle"})
                     else:
-                        self._send(401, {"detail": "auth required"})
+                        self.send_json(401, {"detail": "auth required"})
                 else:
-                    self._send(404, {"detail": "not found"})
+                    self.send_json(404, {"detail": "not found"})
 
-        srv, url = _serve(AuthApp)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
+        _, url = serve_http(AuthApp, self)
         with tempfile.TemporaryDirectory() as td:
             auth_file = Path(td) / "uat_auth.json"
             auth_file.write_text(json.dumps({"login_path": "/api/auth/login", "username": "oracle", "password": "uat-secret"}))
@@ -355,21 +292,16 @@ class TestE2ERegressions(unittest.TestCase):
         escaped_pw = 'p"a\\ss-é'
         escaped_auth = {"login_path": "/api/auth/login", "username": "oracle", "password": escaped_pw}
 
-        class LeakingAgent:
-            def call_and_wait(self, _payload, **_kw):
-                return {"id": "c1", "state": "done", "family": "anthropic", "answer": json.dumps({"passed": True, "summary": "ok", "qa_plan": {"checks": [{"name": "bad", "method": "POST", "path": "/api/auth/login", "json": {"username": "oracle", "password": escaped_pw}, "expect_status": 200}]}, "defects": []})}
-
         leaked = run_oracle(
             repo_slug="sov-canary", uat_url=url,
             enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
-            agent=LeakingAgent(), uat_auth=escaped_auth,  # type: ignore[arg-type]
+            agent=StaticAgent({"passed": True, "summary": "ok", "qa_plan": {"checks": [{"name": "bad", "method": "POST", "path": "/api/auth/login", "json": {"username": "oracle", "password": escaped_pw}, "expect_status": 200}]}, "defects": []}, call_id="c1"),  # type: ignore[arg-type]
+            uat_auth=escaped_auth,
         )
         self.assertFalse(leaked["ok"])
         self.assertEqual(leaked["reason"], "oracle_plan_leaked_uat_password")
 
     def test_wait_for_ci_fetches_failed_job_logs_and_redirect_strips_auth(self):
-        from http.server import BaseHTTPRequestHandler
-
         from sov_qa.http_util import GitHubClient
         from sov_qa.loop import _wait_for_ci
         from sov_qa.ship import GITHUB_ACTIONS_APP_ID
@@ -377,35 +309,17 @@ class TestE2ERegressions(unittest.TestCase):
         sha = "b" * 40
         seen_auth: list[str | None] = []
 
-        class BlobServer(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                return
-
+        class BlobServer(JsonHandler):
             def do_GET(self):
                 seen_auth.append(self.headers.get("Authorization"))
-                body = b"prefix\nFAILED tests/test_stories.py::test_nul_422 - AssertionError: 500 != 422\n"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self.send_bytes(200, b"prefix\nFAILED tests/test_stories.py::test_nul_422 - AssertionError: 500 != 422\n")
 
-        blob_srv, blob_url = _serve(BlobServer)
-        self.addCleanup(blob_srv.server_close)
-        self.addCleanup(blob_srv.shutdown)
+        _, blob_url = serve_http(BlobServer, self)
 
-        class CiLogGh(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                return
-
+        class CiLogGh(JsonHandler):
             def do_GET(self):
                 if self.path.endswith("/check-runs?per_page=100"):
-                    body = json.dumps({"check_runs": [{"id": 999, "name": "test", "status": "completed", "conclusion": "failure", "app": {"id": GITHUB_ACTIONS_APP_ID}, "output": {"summary": ""}}]}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self.send_json(200, {"check_runs": [{"id": 999, "name": "test", "status": "completed", "conclusion": "failure", "app": {"id": GITHUB_ACTIONS_APP_ID}, "output": {"summary": ""}}]})
                 elif self.path.endswith("/actions/jobs/999/logs"):
                     self.send_response(302)
                     self.send_header("Location", f"{blob_url}/job999.log")
@@ -418,9 +332,7 @@ class TestE2ERegressions(unittest.TestCase):
                     self.send_response(404)
                     self.end_headers()
 
-        srv, gh_url = _serve(CiLogGh)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
+        _, gh_url = serve_http(CiLogGh, self)
         gh = GitHubClient("secret-gh-token", api_base=gh_url)
         ok, detail = _wait_for_ci(gh, "sovereignworks", "the-infinite-codex", sha, "test", timeout_s=2.0, poll_s=0.01)
         self.assertFalse(ok)
@@ -440,17 +352,12 @@ class TestE2ERegressions(unittest.TestCase):
             {"number": 42, "head": {"ref": f"story/{sid[:12]}", "sha": sha, "repo": {"full_name": "sovereignworks/sov-canary"}}},
         ]
 
-        class StubAgile:
-            def rpc(self, op, **_kw):
-                if op == "list_sprints":
-                    return [{"id": "sp1", "status": "active"}]
-                if op == "list_sprint_stories":
-                    return [{"id": sid, "title": "t", "status": "in_review"}]
-                if op == "lint_story":
-                    return {"ok": True}
-                if op == "story_history":
-                    return {"story": {"id": sid}, "deliveries": [], "reviews": [{"id": "rev-open", "status": "open", "target_sha": sha}]}
-                return {"ok": True}
+        stub_agile = StubAgile({
+            "list_sprints": [{"id": "sp1", "status": "active"}],
+            "list_sprint_stories": [{"id": sid, "title": "t", "status": "in_review"}],
+            "lint_story": {"ok": True},
+            "story_history": {"story": {"id": sid}, "deliveries": [], "reviews": [{"id": "rev-open", "status": "open", "target_sha": sha}]},
+        })
 
         class StubGh:
             def list_open_prs(self, *_a, **_kw):
@@ -467,7 +374,7 @@ class TestE2ERegressions(unittest.TestCase):
                 program_code="CANARY", repo_slug="sov-canary", mirror_dir="/tmp",
                 push_url="https://github.com/sovereignworks/sov-canary.git",
                 enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-canary"]},
-                agent=object(), agile=StubAgile(), gh_builder=StubGh(), gh_reviewer=StubGh(), review_app_id=6105695,  # type: ignore[arg-type]
+                agent=object(), agile=stub_agile, gh_builder=StubGh(), gh_reviewer=StubGh(), review_app_id=6105695,  # type: ignore[arg-type]
                 uat_url="http://127.0.0.1:9999",
             )
         self.assertTrue(res["ok"], res)

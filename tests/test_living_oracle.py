@@ -3,66 +3,36 @@ from __future__ import annotations
 
 import json
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from sov_qa.loop import run_active_sprint
 from sov_qa.oracle import replay_qa_plan, run_oracle
 from sov_qa.plan import run_plan_stage
 from sov_qa.policy import apply_contract_amendments
+from tests._fixtures import JsonHandler, StaticAgent, StubAgile, serve_http
+
+_StaticAgent = StaticAgent
 
 
-def _serve(handler_cls):
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+def _NoopAgile() -> StubAgile:
+    return StubAgile(default=[])
 
 
-class _MixedApp(BaseHTTPRequestHandler):
-    def log_message(self, *_args):
-        return
-
+class _MixedApp(JsonHandler):
     def do_GET(self):
         if self.path == "/healthz":
-            body = json.dumps({"ok": True}).encode()
-            self.send_response(200)
+            self.send_json(200, {"ok": True})
         elif self.path == "/etag-check":
             im = self.headers.get("If-Match")
-            code = 409 if im == '"stale"' else 422
-            body = json.dumps({"if_match": im}).encode()
-            self.send_response(code)
+            self.send_json(409 if im == '"stale"' else 422, {"if_match": im})
         else:
-            body = json.dumps({"error": "boom" * 5000}).encode()
-            self.send_response(500)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
-class _StaticAgent:
-    def __init__(self, answer_payload: dict | str):
-        self.answer_payload = answer_payload
-        self.prompts: list[str] = []
-
-    def call_and_wait(self, payload, **_kw):
-        self.prompts.append(str(payload.get("prompt") or ""))
-        ans = self.answer_payload if isinstance(self.answer_payload, str) else json.dumps(self.answer_payload)
-        return {"id": "call-1", "state": "done", "family": "anthropic", "lane_key": "claude", "answer": ans}
-
-
-class _NoopAgile:
-    def rpc(self, _op, **_kw):
-        return []
+            self.send_json(500, {"error": "boom" * 5000})
 
 
 class TestLivingOracleIntegration(unittest.TestCase):
     def setUp(self):
-        self.srv, self.uat_url = _serve(_MixedApp)
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self.srv.shutdown)
+        self.srv, self.uat_url = serve_http(_MixedApp, self)
         self.enrolled = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"]}
 
     def _write_contract(self, td: str, name: str, oracles: list[dict]) -> Path:

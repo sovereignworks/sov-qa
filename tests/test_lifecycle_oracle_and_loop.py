@@ -1,11 +1,9 @@
 """Real-boundary tests for plan orchestrator, live Oracle Explore-Freeze-Replay, and sprint loop."""
 from __future__ import annotations
 
-import http.server
 import json
 import random
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,47 +20,28 @@ from sov_qa.review import (
     review_pr,
 )
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr
-
-
-def _serve(handler_cls):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+from tests._fixtures import JsonHandler, serve_http
 
 
 class TestLifecycleOracleAndLoop(unittest.TestCase):
     def test_oracle_replay_flake_gate_and_lunduke_feedback(self):
         hits = {"flaky": 0}
 
-        class UatApp(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
+        class UatApp(JsonHandler):
             def do_GET(self):
                 if self.path == "/status":
-                    raw = json.dumps({"service": "demo", "ok": True}).encode()
-                    self.send_response(200)
+                    self.send_json(200, {"service": "demo", "ok": True})
                 elif self.path == "/flaky":
                     hits["flaky"] += 1
-                    raw = b'{"ok":true}' if hits["flaky"] == 1 else b'{"ok":false}'
-                    self.send_response(200 if hits["flaky"] == 1 else 500)
+                    self.send_json(200 if hits["flaky"] == 1 else 500, {"ok": hits["flaky"] == 1})
                 elif self.path == "/list":
-                    raw = b'[]'
-                    self.send_response(200)
+                    self.send_json(200, [])
                 elif self.path == "/null":
-                    raw = b'null'
-                    self.send_response(200)
+                    self.send_json(200, None)
                 else:
-                    raw = b'{"error":"not_found"}'
-                    self.send_response(404)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                    self.send_json(404, {"error": "not_found"})
 
-        uat_srv, uat_url = _serve(UatApp)
-        self.addCleanup(uat_srv.server_close)
-        self.addCleanup(uat_srv.shutdown)
+        _, uat_url = serve_http(UatApp, self)
 
         with tempfile.TemporaryDirectory() as td:
             good_plan = {"checks": [{"name": "status", "method": "GET", "path": "/status", "expect_status": 200, "expect_json_subset": {"service": "demo", "ok": True}}]}
@@ -97,28 +76,17 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                 "defects": [{"title": "GET /missing returns 404 instead of 200", "severity": "high", "repro": "GET /missing", "expected": "200", "actual": "404"}],
             })]
 
-            class FakeControl(http.server.BaseHTTPRequestHandler):
-                def log_message(self, *a):
-                    pass
-
+            class FakeControl(JsonHandler):
                 def do_POST(self):
-                    n = int(self.headers.get("Content-Length", "0"))
-                    body = json.loads(self.rfile.read(n).decode())
+                    body = self.read_json()
                     if self.path == "/v1/calls":
                         res = {"id": "ora-1", "state": "done", "family": "anthropic", "answer": next_answer[0]}
                     else:
                         ops.append((body["op"], body["args"]))
                         res = {"ok": True, "result": {"id": f"{body['op']}-{len(ops)}"}}
-                    raw = json.dumps(res).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    self.send_json(200, res)
 
-            ctl_srv, ctl_url = _serve(FakeControl)
-            self.addCleanup(ctl_srv.server_close)
-            self.addCleanup(ctl_srv.shutdown)
+            _, ctl_url = serve_http(FakeControl, self)
             res = run_oracle(
                 repo_slug="sov-canary",
                 uat_url=uat_url,
@@ -147,13 +115,9 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             "ops": [],
         }
 
-        class FakeCtl(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
+        class FakeCtl(JsonHandler):
             def do_POST(self):
-                n = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(n).decode())
+                body = self.read_json()
                 if self.path == "/v1/calls":
                     res = {"id": "plan-1", "state": "done", "family": "anthropic", "lane_key": "claude/s/opus", "answer": '{"kosher": false}'}
                 else:
@@ -167,16 +131,9 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
                         res = {"ok": True, "result": {"ok": state["lint_ok"], "findings": [] if state["lint_ok"] else ["missing_section:goal"]}}
                     else:
                         res = {"ok": True, "result": {"id": "sp-1", "status": "paused"}}
-                raw = json.dumps(res).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                self.send_json(200, res)
 
-        srv, url = _serve(FakeCtl)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
+        _, url = serve_http(FakeCtl, self)
         enrolled = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}
         agent, agile = AgentClient("t", base_url=url), AgileClient("t", base_url=url)
         gh = GitHubClient("t", api_base=url)

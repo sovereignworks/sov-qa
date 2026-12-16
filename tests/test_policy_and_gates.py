@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,19 +24,7 @@ from sov_qa.policy import (
 )
 from sov_qa.red_green import check_red_green
 from sov_qa.test_gate import check_test_file
-
-
-def _git(cwd: Path, *args: str) -> str:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "LANG": "C.UTF-8",
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@local",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@local",
-    }
-    proc = subprocess.run(["git", *args], cwd=str(cwd), env=env, check=True, text=True, capture_output=True)
-    return proc.stdout.strip()
+from tests._fixtures import run_git as _git
 
 
 class TestPolicyAndGates(unittest.TestCase):

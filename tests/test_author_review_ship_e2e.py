@@ -1,14 +1,9 @@
 """Real-boundary E2E tests (real git repos + real HTTP servers) for author, review, and ship."""
 from __future__ import annotations
 
-import http.server
-import json
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,51 +18,28 @@ from sov_qa.ship import (
     ship_pr,
     verify_required_checks,
 )
-
-
-def _git(cwd: Path, *args: str) -> str:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "LANG": "C.UTF-8",
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@local",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@local",
-    }
-    proc = subprocess.run(["git", *args], cwd=str(cwd), env=env, check=True, text=True, capture_output=True)
-    return proc.stdout.strip()
-
-
-def _start_http(handler_cls):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+from tests._fixtures import JsonHandler, init_product_repo, serve_http
+from tests._fixtures import run_git as _git
 
 
 def _init_product_repo(base: Path) -> tuple[Path, str]:
-    remote = base / "remote-canary.git"
-    _git(base, "init", "--bare", str(remote))
-    work = base / "seed"
-    _git(base, "clone", str(remote), str(work))
-    _git(work, "checkout", "-b", "main")
-    (work / "sov-program.toml").write_text(
-        '[program]\nname = "sov-canary"\n[commands]\ntest = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests"]\n',
-        encoding="utf-8",
+    remote, _, sha = init_product_repo(
+        base,
+        {
+            "sov-program.toml": (
+                '[program]\nname = "sov-canary"\n[commands]\n'
+                'test = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests"]\n'
+            ),
+            "app.py": "def greet():\n    return 'hello'\n",
+            "tests/test_app.py": (
+                "import unittest\nfrom app import greet\n"
+                "class A(unittest.TestCase):\n"
+                "    def test_greet(self):\n"
+                "        self.assertEqual(greet(), 'hello')\n"
+            ),
+        },
+        bare_name="remote-canary.git",
     )
-    (work / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
-    (work / "tests").mkdir()
-    (work / "tests" / "test_app.py").write_text(
-        "import unittest\nfrom app import greet\n"
-        "class A(unittest.TestCase):\n"
-        "    def test_greet(self):\n"
-        "        self.assertEqual(greet(), 'hello')\n",
-        encoding="utf-8",
-    )
-    _git(work, "add", "-A")
-    _git(work, "commit", "-m", "initial")
-    _git(work, "push", "-u", "origin", "main")
-    _git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
-    sha = _git(work, "rev-parse", "HEAD")
     return remote, sha
 
 
@@ -93,26 +65,11 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         }
         st = self.state
 
-        class FakeServers(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def _read_json(self):
-                n = int(self.headers.get("Content-Length", "0"))
-                return json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
-
-            def _send(self, code, payload):
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
+        class FakeServers(JsonHandler):
             def do_GET(self):
                 if self.path.startswith("/v1/calls/") and self.path.endswith("/attestation"):
                     cid = self.path.split("/")[3]
-                    self._send(200, st["attestations"][cid])
+                    self.send_json(200, st["attestations"][cid])
                     return
                 if "/pulls/" in self.path and "/files?" in self.path:
                     num = int(self.path.split("/pulls/")[1].split("/")[0])
@@ -120,25 +77,25 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                     all_entries = st["pr_files"].get(num, [])
                     chunk = all_entries[(page - 1) * 100 : page * 100]
                     formatted = [e if isinstance(e, dict) else {"filename": e} for e in chunk]
-                    self._send(200, formatted)
+                    self.send_json(200, formatted)
                     return
                 if "/pulls/" in self.path:
                     num = int(self.path.split("/pulls/")[1].split("?")[0])
-                    self._send(200, st["prs"][num])
+                    self.send_json(200, st["prs"][num])
                     return
                 if "/check-runs" in self.path:
                     sha = self.path.split("/commits/")[1].split("/")[0]
-                    self._send(200, {"check_runs": st["check_runs"].get(sha, [])})
+                    self.send_json(200, {"check_runs": st["check_runs"].get(sha, [])})
                     return
                 if "/commits/" in self.path:
                     sha = self.path.split("/commits/")[1].split("?")[0]
                     msg = st["commits"].get(sha, "")
-                    self._send(200, {"sha": sha, "commit": {"message": msg}})
+                    self.send_json(200, {"sha": sha, "commit": {"message": msg}})
                     return
-                self._send(404, {"error": "not_found"})
+                self.send_json(404, {"error": "not_found"})
 
             def do_POST(self):
-                body = self._read_json()
+                body = self.read_json()
                 if self.path == "/v1/calls":
                     st["agent_calls"].append(body)
                     resp = dict(st["next_agent_responses"].pop(0))
@@ -151,12 +108,12 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                         "target_repo": body.get("target_repo"),
                         "target_branch": body.get("target_branch"),
                     }
-                    self._send(200, resp)
+                    self.send_json(200, resp)
                     return
                 if self.path == "/v1/rpc":
                     op, args = body["op"], body["args"]
                     st["agile_ops"].append((op, args))
-                    self._send(200, {"ok": True, "result": {"id": f"{op}-{len(st['agile_ops'])}"}})
+                    self.send_json(200, {"ok": True, "result": {"id": f"{op}-{len(st['agile_ops'])}"}})
                     return
                 if self.path.endswith("/pulls"):
                     num = len(st["prs"]) + 1
@@ -169,7 +126,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                         "base": {"ref": body["base"]},
                     }
                     st["prs"][num] = pr
-                    self._send(201, pr)
+                    self.send_json(201, pr)
                     return
                 if self.path.endswith("/check-runs"):
                     sha = body["head_sha"]
@@ -180,24 +137,22 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
                         "app": {"id": 99999},
                         "output": body.get("output", {}),
                     })
-                    self._send(201, {"id": 1})
+                    self.send_json(201, {"id": 1})
                     return
                 if self.path.endswith("/labels"):
                     st["labels"].extend(body.get("labels", []))
-                    self._send(200, st["labels"])
+                    self.send_json(200, st["labels"])
                     return
-                self._send(404, {"error": "not_found"})
+                self.send_json(404, {"error": "not_found"})
 
             def do_PUT(self):
-                body = self._read_json()
+                body = self.read_json()
                 if self.path.endswith("/merge"):
-                    self._send(200, {"merged": True, "sha": st["merge_sha"], "expected": body["sha"]})
+                    self.send_json(200, {"merged": True, "sha": st["merge_sha"], "expected": body["sha"]})
                     return
-                self._send(404, {"error": "not_found"})
+                self.send_json(404, {"error": "not_found"})
 
-        self.srv, self.url = _start_http(FakeServers)
-        self.addCleanup(self.srv.server_close)
-        self.addCleanup(self.srv.shutdown)
+        self.srv, self.url = serve_http(FakeServers, self)
         self.gh = GitHubClient("tok-gh", api_base=self.url)
         self.agent = AgentClient("tok-agent", base_url=self.url)
         self.agile = AgileClient("tok-agile", base_url=self.url)
@@ -422,18 +377,13 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertEqual(ops, ["record_evidence", "record_delivery", "record_review_merge", "record_observation"])
 
     def test_http_no_redirect_blocks_token_leak(self):
-        class Redirector(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
+        class Redirector(JsonHandler):
             def do_GET(self):
                 self.send_response(302)
                 self.send_header("Location", "http://127.0.0.1:1/steal")
                 self.end_headers()
 
-        srv, url = _start_http(Redirector)
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
+        _, url = serve_http(Redirector, self)
         gh = GitHubClient("secret-tok-999", api_base=url)
         with self.assertRaises(HttpClientError) as ctx:
             gh.get_pr("sovereignworks", "sov-canary", 1)
