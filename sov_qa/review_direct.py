@@ -45,10 +45,12 @@ from .review import (
     _max_rounds_for_profile,
     _norm_ref_path,
     _persist_escalation,
+    _prior_reviewed_sha,
+    _record_retryable_state,
+    _reserve_round_dispatch,
     _resolve_task_key,
     _retryable_result,
     _review_file_lock,
-    _save_ledger,
     _scope_r2_seats,
     parse_verdict_json,
 )
@@ -332,15 +334,17 @@ def _run_review_seats(
 
 
 def _prepare_rereview_scope(
-    gh: GitHubClient, owner: str, short: str, head_sha: str, prev: dict
-) -> tuple[str | None, list[str], dict[str, set[int]] | None, set[str], str]:
-    prior_sha = str(prev.get("rejected_sha") or "") or None
+    gh: GitHubClient, owner: str, short: str, head_sha: str, prev: dict, round_number: int,
+) -> tuple[str | None, list[str], dict[str, set[int]] | None, set[str], str, str]:
+    prior_sha = _prior_reviewed_sha(prev)
     prior_findings = [str(f) for f in (prev.get("findings") or [])]
     prior_files = {_norm_ref_path(p) for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
+    if round_number < 2 and not prior_sha:
+        return None, prior_findings, None, prior_files, "", ""
     if not prior_sha:
-        return None, prior_findings, None, prior_files, ""
-    changed, delta_diff = _load_strict_r2_delta(gh, owner, short, prior_sha, head_sha)
-    return prior_sha, prior_findings, changed, prior_files, delta_diff
+        return None, prior_findings, None, prior_files, "", "r2_delta_unavailable"
+    changed, delta_diff, delta_err = _load_strict_r2_delta(gh, owner, short, prior_sha, head_sha)
+    return prior_sha, prior_findings, changed, prior_files, delta_diff, delta_err
 
 
 def _collect_policy_paths(patches: list[dict]) -> tuple[list[str], list[str]]:
@@ -350,18 +354,10 @@ def _collect_policy_paths(patches: list[dict]) -> tuple[list[str], list[str]]:
 
 
 def _record_retryable(
-    ledger_file: Path | None, task_key: str, pr_key: str, head_sha: str, reason: str,
+    ledger_file: Path | None, task_key: str, pr_key: str, prev: dict, head_sha: str, reason: str,
     full_repo: str, pr_number: int, clean_author: str, seats: list[dict],
 ) -> dict:
-    with _ledger_lock(ledger_file):
-        ledger = _load_ledger(ledger_file)
-        entry = _load_task_entry(ledger, task_key, pr_key)
-        retries = {**dict(entry.get("retryable_by_sha") or {}), head_sha: int((entry.get("retryable_by_sha") or {}).get(head_sha, 0)) + 1}
-        updated = {**entry, "retryable_by_sha": retries}
-        ledger[task_key] = updated
-        if pr_key != task_key:
-            ledger[pr_key] = updated
-        _save_ledger(ledger_file, ledger)
+    _record_retryable_state(ledger_file, task_key, pr_key, prev, head_sha)
     return _retryable_result(reason, full_repo, pr_number, head_sha, clean_author, seats)
 
 
@@ -374,6 +370,7 @@ def _record_check_and_ledger(
     pr_key: str,
     prev: dict,
     head_sha: str,
+    base_sha: str,
     prior_sha: str | None,
     round_number: int,
     max_rounds: int,
@@ -385,6 +382,7 @@ def _record_check_and_ledger(
     reviewer_families: list[str],
     ledger_file: Path | None,
     out_of_scope_critical: list[str],
+    conflicting_findings: list[str],
     advisory_budget_lines: list[str] | None = None,
 ) -> dict:
     summary_lines = [
@@ -396,7 +394,7 @@ def _record_check_and_ledger(
             for idx, seat in enumerate(seats, 1)
         ),
     ]
-    all_findings = [f for seat in seats for f in (seat.get("grounded_findings") or seat["findings"])]
+    all_findings = [f for seat in seats for f in (seat.get("grounded_findings") or seat.get("conflicting_findings") or seat["findings"])]
     gh.create_check_run(
         owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
         conclusion="success" if approved else "action_required",
@@ -405,8 +403,9 @@ def _record_check_and_ledger(
     )
     return _finalize_round_outcome(
         ledger_file=ledger_file, task_key=task_key, pr_key=pr_key, prev=prev,
-        head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
-        approved=approved, seats=seats, all_findings=all_findings, out_of_scope_critical=out_of_scope_critical,
+        head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, round_number=round_number,
+        max_rounds=max_rounds, approved=approved, seats=seats, all_findings=all_findings,
+        out_of_scope_critical=out_of_scope_critical, conflicting_findings=conflicting_findings,
     )
 
 
@@ -417,17 +416,20 @@ def _resolve_alias(alias: str | None, needed: int) -> str | None:
 
 def _retryable_reason(
     seats: list[dict], *, infra_error: bool, changed_lines: dict[str, set[int]] | None, prior_files: set[str]
-) -> tuple[str | None, list[str]]:
+) -> tuple[str | None, list[str], list[str]]:
     if infra_error:
-        return "reviewer_infra_failure", []
+        return "reviewer_infra_failure", [], []
     if any(s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True) for s in seats):
-        return "ungrounded_review_findings", []
+        return "ungrounded_review_findings", [], []
+    conflicts = [f for s in seats for f in (s.get("conflicting_findings") or [])]
+    if conflicts:
+        return None, [], conflicts
     if changed_lines is not None:
         ok, oos_crit = _scope_r2_seats(seats, changed_lines=changed_lines, prior_files=prior_files)
         if not ok:
-            return "out_of_scope_rereview_findings", oos_crit
-        return None, oos_crit
-    return None, []
+            return "out_of_scope_rereview_findings", oos_crit, []
+        return None, oos_crit, []
+    return None, [], []
 
 
 def _has_human_gate_approval(
@@ -554,33 +556,41 @@ def _select_direct_diff(has_workspace: bool, prior_sha: str | None, delta_diff: 
 
 def _r2_missing_delta_response(
     ledger_file: Path | None, task_key: str, pr_key: str, prev: dict,
-    *, head_sha: str, prior_sha: str, round_number: int, max_rounds: int, prior_findings: list[str],
+    *, reason: str, head_sha: str, prior_sha: str | None, round_number: int, max_rounds: int, prior_findings: list[str],
 ) -> dict:
+    clean_reason = reason or "r2_delta_unavailable"
     dec = _build_architect_decision(
-        reason="r2_delta_unavailable", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        reason=clean_reason, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
         prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
         findings=prior_findings, dissent=list(prev.get("dissent_history") or []),
     )
     _persist_escalation(ledger_file, task_key, pr_key, prev, dec)
     return {
-        "ok": False, "approved": False, "reason": "r2_delta_unavailable", "head_sha": head_sha,
+        "ok": False, "approved": False, "reason": clean_reason, "head_sha": head_sha,
         "prior_sha": prior_sha, "round_number": round_number, "max_rounds": max_rounds,
         "stop_automatic_calls": True, "escalate_to_architect": True, "next_owner": "architect",
         "architect_decision": dec, "seats": [],
     }
 
 
+def _direct_verdict_approved(seats: list[dict], clean_author: str, needed: int, conflicts: list[str]) -> tuple[list[str], bool]:
+    reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != clean_author]
+    criticals = [f for s in seats for f in (s.get("critical_findings") or [])]
+    approved = len(set(reviewer_families)) >= needed and all(s["verdict"] == "APPROVE" for s in seats) and not conflicts and not criticals
+    return reviewer_families, approved
+
+
 def _check_direct_round_gate(
     ledger_file: Path | None, task_key: str, pr_key: str,
-    *, head_sha: str, max_rounds: int, expected_head_sha: str | None,
+    *, head_sha: str, base_sha: str, max_rounds: int, expected_head_sha: str | None,
 ) -> tuple[dict, dict | None, int]:
     with _ledger_lock(ledger_file):
         prev = _load_task_entry(_load_ledger(ledger_file), task_key, pr_key)
     pre_err, round_number = _check_round_preconditions(
-        prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, base_sha=base_sha,
         max_rounds=max_rounds, expected_head_sha=expected_head_sha, max_retryable=MAX_RETRYABLE_PER_SHA,
     )
-    if pre_err is not None and pre_err.get("reason") == "review_round_cap_reached" and isinstance(pre_err.get("architect_decision"), dict):
+    if pre_err is not None and pre_err.get("escalate_to_architect") and isinstance(pre_err.get("architect_decision"), dict):
         _persist_escalation(ledger_file, task_key, pr_key, prev, pre_err["architect_decision"])
     return prev, pre_err, round_number
 
@@ -625,20 +635,26 @@ def review_direct_pr(
         if not acquired:
             return {"ok": False, "approved": False, "reason": "duplicate_concurrent_review", "task_key": resolved_task_key, "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}
         prev, pre_err, round_number = _check_direct_round_gate(
-            ledger_file, resolved_task_key, pr_key, head_sha=head_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+            ledger_file, resolved_task_key, pr_key, head_sha=head_sha, base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
         )
         if pre_err is not None:
             return pre_err
 
         needed = max(1, required_reviewer_families(policy_paths))
-        prior_sha, prior_findings, changed_lines, prior_files, delta_diff = _prepare_rereview_scope(gh, owner, short, head_sha, prev)
-        if prior_sha and changed_lines is None:
-            return _r2_missing_delta_response(ledger_file, resolved_task_key, pr_key, prev, head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prior_findings=prior_findings)
+        prior_sha, prior_findings, changed_lines, prior_files, delta_diff, delta_err = _prepare_rereview_scope(gh, owner, short, head_sha, prev, round_number)
+        if delta_err or ((round_number >= 2 or prior_sha) and changed_lines is None):
+            return _r2_missing_delta_response(ledger_file, resolved_task_key, pr_key, prev, reason=delta_err, head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prior_findings=prior_findings)
         has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
         diff_text, unseen = _select_direct_diff(has_workspace, prior_sha, delta_diff, patches)
         if unseen:
             return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
 
+        # Durable pre-invocation reservation BEFORE first model call so crash/restart holds for reconciliation.
+        _reserve_round_dispatch(
+            ledger_file, resolved_task_key, pr_key, prev,
+            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha,
+            round_number=round_number, max_rounds=max_rounds,
+        )
         seats, infra_error = _run_review_seats(
             agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
             prompt=_direct_prompt(
@@ -650,18 +666,17 @@ def review_direct_pr(
             author_family=clean_author, needed=needed, has_workspace=has_workspace,
             primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
         )
-        retry_reason, oos_crit = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_files=prior_files)
+        retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_files=prior_files)
         if retry_reason is not None:
-            return _record_retryable(ledger_file, resolved_task_key, pr_key, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
+            return _record_retryable(ledger_file, resolved_task_key, pr_key, prev, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
 
-        reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != clean_author]
-        approved = len(set(reviewer_families)) >= needed and all(s["verdict"] == "APPROVE" for s in seats)
+        reviewer_families, approved = _direct_verdict_approved(seats, clean_author, needed, conflicts)
         conv = _record_check_and_ledger(
             gh=gh, owner=owner, short=short, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
-            head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
-            clean_author=clean_author, needed=needed, has_workspace=has_workspace, seats=seats,
-            approved=approved, reviewer_families=reviewer_families, ledger_file=ledger_file,
-            out_of_scope_critical=oos_crit, advisory_budget_lines=advisory_budget_lines,
+            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, round_number=round_number,
+            max_rounds=max_rounds, clean_author=clean_author, needed=needed, has_workspace=has_workspace,
+            seats=seats, approved=approved, reviewer_families=reviewer_families, ledger_file=ledger_file,
+            out_of_scope_critical=oos_crit, conflicting_findings=conflicts, advisory_budget_lines=advisory_budget_lines,
         )
         telemetry = budget_telemetry or {}
         return {

@@ -6,8 +6,10 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import os
 import re
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .http_util import (
@@ -59,20 +61,33 @@ def _norm_ref_path(path: str) -> str:
     return path.removeprefix("./")
 
 
+def _patch_added_lines(patch: str) -> set[int]:
+    """Return actual added new-file line numbers (never context lines); fallback to deletion anchor if deletion-only."""
+    added: set[int] = set()
+    deleted_anchors: set[int] = set()
+    cur: int | None = None
+    for raw in patch.splitlines():
+        if m := _HUNK_NEW_RE.match(raw):
+            cur = int(m.group(1))
+        elif cur is None or raw.startswith(("+++", "---", "\\")):
+            continue
+        elif raw.startswith("+"):
+            added.add(cur)
+            cur += 1
+        elif raw.startswith("-"):
+            deleted_anchors.add(max(1, cur))
+        else:
+            cur += 1
+    return added or deleted_anchors
+
+
 def _changed_lines_by_file(compare_files: list[dict]) -> dict[str, set[int]]:
-    """Parse modified new-file line numbers from GitHub compare file patches."""
+    """Parse actual added (or deletion-anchor) new-file line numbers from GitHub compare file patches."""
     by_file: dict[str, set[int]] = {}
     for item in compare_files:
         fname = _norm_ref_path(str(item.get("filename") or "").strip())
-        if not fname:
-            continue
-        lines: set[int] = set()
-        for m in _HUNK_NEW_RE.finditer(str(item.get("patch") or "")):
-            start = int(m.group(1))
-            count = int(m.group(2)) if m.group(2) is not None else 1
-            for ln in range(start, start + max(1, count)):
-                lines.add(ln)
-        by_file[fname] = lines
+        if fname:
+            by_file[fname] = _patch_added_lines(str(item.get("patch") or ""))
     return by_file
 
 
@@ -90,10 +105,9 @@ def _finding_in_rereview_scope(
         ln = int(raw_ln)
         if norm in prior_files:
             return True
-        if norm in changed_lines:
-            touched = changed_lines[norm]
-            if not touched or any(abs(ln - t) <= 3 for t in touched):
-                return True
+        touched = changed_lines.get(norm)
+        if touched and any(abs(ln - t) <= 3 for t in touched):
+            return True
     return False
 
 
@@ -111,6 +125,9 @@ _DEFECT_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 MAX_REVIEW_ROUNDS = 2
+MAX_R2_DELTA_CHARS = 120_000
+MAX_R2_COMPARE_FILES = 300
+MAX_RETRYABLE_PER_SHA_PR = 3
 REVIEW_PROFILES = frozenset({"standard", "synthetic_prototype"})
 
 
@@ -122,28 +139,35 @@ _SEVERITY_MAP: dict[str, tuple[str, bool]] = {
 }
 
 
-def _classify_dict_severity(item: dict) -> tuple[str, bool] | None:
+def _classify_dict_severity(item: dict) -> tuple[str, bool, bool] | None:
+    """Return (canonical_severity, is_non_blocking, has_conflict); preserves explicit severity, never downgrades Critical."""
     sev = str(item.get("severity") or "").strip().lower()
-    if isinstance(item.get("blocking"), bool):
-        if item["blocking"]:
-            return ("critical" if sev in _CRITICAL_SEVERITIES else "high"), False
-        return ("medium" if sev in _MEDIUM_SEVERITIES else "low"), True
-    return _SEVERITY_MAP.get(sev)
+    mapped = _SEVERITY_MAP.get(sev)
+    blk = item.get("blocking") if isinstance(item.get("blocking"), bool) else None
+    if mapped is not None:
+        canon, default_non_blocking = mapped
+        if blk is None or blk == (not default_non_blocking):
+            return canon, default_non_blocking, False
+        # Conflicting severity vs blocking flag: preserve explicit severity, hold for adjudication, never downgrade Critical.
+        return canon, False, True
+    if blk is not None:
+        return ("high", False, False) if blk else ("low", True, False)
+    return None
 
 
-def _classify_severity(item: object, issue: str) -> tuple[str, bool]:
-    """Return (canonical_severity, is_non_blocking) preserving blocker/major/nit compatibility."""
+def _classify_severity(item: object, issue: str) -> tuple[str, bool, bool]:
+    """Return (canonical_severity, is_non_blocking, has_conflict) preserving blocker/major/nit compatibility."""
     if isinstance(item, dict) and (hit := _classify_dict_severity(item)) is not None:
         return hit
     if _RUNTIME_FAIL_RE.search(issue):
-        return "high", False
+        return "high", False, False
     if _EXPLICIT_NIT_RE.search(issue) or (_NIT_TEXT_RE.search(issue) and not _DEFECT_TEXT_RE.search(issue)):
-        return "low", True
-    return "high", False
+        return "low", True, False
+    return "high", False, False
 
 
 def _is_non_blocking_nit(item: object, issue: str) -> bool:
-    _, non_blocking = _classify_severity(item, issue)
+    _, non_blocking, _ = _classify_severity(item, issue)
     return non_blocking
 
 
@@ -170,55 +194,60 @@ def _extract_verdict_dict(text: str) -> dict | None:
     return next((o for o in reversed(objs) if "verdict" in o), objs[-1] if objs else None)
 
 
-def _normalize_finding_detail(item: object) -> tuple[str, bool, str]:
-    """Return (formatted_finding, is_grounded_blocking, canonical_severity)."""
+def _normalize_finding_detail(item: object) -> tuple[str, bool, str, bool]:
+    """Return (formatted_finding, is_grounded_blocking, canonical_severity, has_conflict)."""
     if isinstance(item, dict):
         issue = str(item.get("issue") or item.get("detail") or item.get("summary") or "").strip() or json.dumps(item, sort_keys=True)
         evidence = str(item.get("evidence") or item.get("repro") or "").strip()
         text = (f"{issue} [evidence: {evidence}]" if evidence else issue)[:500]
-        sev, non_blocking = _classify_severity(item, issue)
+        sev, non_blocking, conflict = _classify_severity(item, issue)
         if non_blocking:
-            return text, False, sev
-        return text, bool(len(issue) >= 4 and evidence and _EVIDENCE_RE.search(f"{evidence} {issue}")), sev
+            return text, False, sev, conflict
+        grounded = bool(len(issue) >= 4 and evidence and _EVIDENCE_RE.search(f"{evidence} {issue}"))
+        return text, grounded, sev, conflict
     text = str(item or "").strip()[:500]
-    sev, non_blocking = _classify_severity(item, text)
+    sev, non_blocking, conflict = _classify_severity(item, text)
     if non_blocking:
-        return text, False, sev
-    return text, bool(text and _EVIDENCE_RE.search(text)), sev
+        return text, False, sev, conflict
+    return text, bool(text and _EVIDENCE_RE.search(text)), sev, conflict
 
 
 def _normalize_finding(item: object) -> tuple[str, bool]:
     """Return (formatted_finding, is_grounded_blocking)."""
-    text, ok_ev, _ = _normalize_finding_detail(item)
+    text, ok_ev, _, _ = _normalize_finding_detail(item)
     return text, ok_ev
 
 
 def _invalid_verdict(summary: str, finding: str) -> dict:
     return {
         "verdict": "CHANGES_REQUESTED", "summary": summary, "findings": [finding],
-        "grounded_findings": [], "critical_findings": [], "medium_followups": [], "nits": [],
+        "grounded_findings": [], "critical_findings": [], "conflicting_findings": [],
+        "finding_severities": [], "medium_followups": [], "nits": [],
         "evidence_valid": False,
     }
 
 
-def _collect_verdict_findings(raw_items: object) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
-    findings, grounded, criticals, mediums, nits = [], [], [], [], []
+def _collect_verdict_findings(raw_items: object) -> tuple[list[str], list[str], list[str], list[str], list[dict], list[str], list[str]]:
+    findings, grounded, criticals, conflicts, severities, mediums, nits = [], [], [], [], [], [], []
     if not isinstance(raw_items, list):
-        return findings, grounded, criticals, mediums, nits
+        return findings, grounded, criticals, conflicts, severities, mediums, nits
     for item in raw_items[:25]:
-        fmt, ok_ev, sev = _normalize_finding_detail(item)
+        fmt, ok_ev, sev, conflict = _normalize_finding_detail(item)
         if not fmt:
             continue
         findings.append(fmt)
+        severities.append({"severity": sev, "blocking": ok_ev, "conflict": conflict, "finding": fmt})
+        if sev == "critical":
+            criticals.append(fmt)
+        if conflict:
+            conflicts.append(fmt)
         if ok_ev:
             grounded.append(fmt)
-            if sev == "critical":
-                criticals.append(fmt)
-        elif sev == "medium":
+        elif not conflict and sev == "medium":
             mediums.append(fmt)
-        elif sev == "low":
+        elif not conflict and sev == "low":
             nits.append(fmt)
-    return findings, grounded, criticals, mediums, nits
+    return findings, grounded, criticals, conflicts, severities, mediums, nits
 
 
 def parse_verdict_json(raw_answer: str) -> dict:
@@ -232,12 +261,13 @@ def parse_verdict_json(raw_answer: str) -> dict:
     verdict = str(parsed.get("verdict") or "").strip().upper()
     if verdict not in ("APPROVE", "CHANGES_REQUESTED"):
         return _invalid_verdict("invalid_verdict_value", f"Unexpected verdict: {verdict!r}")
-    findings, grounded, criticals, mediums, nits = _collect_verdict_findings(parsed.get("findings"))
+    findings, grounded, criticals, conflicts, severities, mediums, nits = _collect_verdict_findings(parsed.get("findings"))
     return {
         "verdict": verdict, "summary": str(parsed.get("summary") or "").strip()[:1000],
         "findings": findings, "grounded_findings": grounded, "critical_findings": criticals,
+        "conflicting_findings": conflicts, "finding_severities": severities,
         "medium_followups": mediums, "nits": nits,
-        "evidence_valid": (verdict == "APPROVE") or bool(grounded),
+        "evidence_valid": (verdict == "APPROVE") or bool(grounded) or bool(conflicts) or bool(criticals),
     }
 
 
@@ -262,7 +292,10 @@ def _save_ledger(path: Path | None, data: dict) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
     tmp.replace(path)
 
 
@@ -370,6 +403,71 @@ def _escalation_block(
     }
 
 
+def _prior_reviewed_sha(prev: dict) -> str | None:
+    return str(prev.get("last_reviewed_sha") or prev.get("rejected_sha") or prev.get("approved_sha") or "") or None
+
+
+def _check_r2_binding(
+    prev: dict,
+    *,
+    task_key: str,
+    pr_key: str,
+    head_sha: str,
+    base_sha: str | None,
+    prior_sha: str | None,
+    rounds_done: int,
+    next_round: int,
+    max_rounds: int,
+) -> dict | None:
+    if rounds_done < 1:
+        return None
+    prev_base, cur_base = str(prev.get("base_sha") or "").strip(), str(base_sha or "").strip()
+    if prev_base and cur_base and cur_base != prev_base:
+        return _escalation_block(
+            "base_sha_drift", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=prior_sha, round_number=next_round, max_rounds=max_rounds, prev=prev,
+            extra={"prior_base_sha": prev_base, "base_sha": cur_base},
+        )
+    if not prior_sha:
+        return _escalation_block(
+            "r2_delta_unavailable", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=None, round_number=next_round, max_rounds=max_rounds, prev=prev,
+        )
+    return None
+
+
+def _check_status_holds(
+    prev: dict,
+    *,
+    task_key: str,
+    pr_key: str,
+    head_sha: str,
+    prior_sha: str | None,
+    rounds_done: int,
+    next_round: int,
+    max_rounds: int,
+) -> dict | None:
+    status = prev.get("status")
+    if status == "in_progress":
+        return _escalation_block(
+            "interrupted_review_requires_reconciliation", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=prior_sha, round_number=int(prev.get("in_progress_round") or next_round), max_rounds=max_rounds,
+            prev=prev, extra={"in_progress_head_sha": prev.get("in_progress_head_sha"), "reserved_at": prev.get("reserved_at")},
+        )
+    if status == "awaiting_architect_decision":
+        return _escalation_block(
+            "awaiting_architect_decision", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=prior_sha, round_number=rounds_done, max_rounds=max_rounds, prev=prev,
+            existing_dec=prev.get("architect_decision") if isinstance(prev.get("architect_decision"), dict) else None,
+        )
+    if status == "approved" and prev.get("approved_sha") == head_sha:
+        return {
+            "ok": False, "approved": False, "reason": "already_approved_sha", "head_sha": head_sha,
+            "round_number": rounds_done, "max_rounds": max_rounds, "stop_automatic_calls": True, "seats": [],
+        }
+    return None
+
+
 def _check_round_preconditions(
     prev: dict,
     *,
@@ -377,26 +475,22 @@ def _check_round_preconditions(
     pr_key: str,
     head_sha: str,
     max_rounds: int,
+    base_sha: str | None = None,
     expected_head_sha: str | None = None,
     max_retryable: int | None = None,
 ) -> tuple[dict | None, int]:
-    """Enforce bounded two-round cap, exact-head evidence, and Architect stop BEFORE model invocation."""
+    """Enforce bounded two-round cap, exact-head evidence, durable in-progress hold, and base binding BEFORE model call."""
     rounds_done = int(prev.get("rounds_completed") or prev.get("attempts") or 0)
-    next_round = rounds_done + 1
-    prior_sha = str(prev.get("rejected_sha") or "") or None
+    next_round, prior_sha = rounds_done + 1, _prior_reviewed_sha(prev)
     if expected_head_sha and validate_sha(expected_head_sha) != head_sha:
         return _escalation_block(
             "stale_head_evidence", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
             prior_sha=prior_sha, round_number=next_round, max_rounds=max_rounds, prev=prev,
             extra={"expected_head_sha": expected_head_sha},
         ), next_round
-    if prev.get("status") == "awaiting_architect_decision":
-        return _escalation_block(
-            "awaiting_architect_decision", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
-            prior_sha=prior_sha, round_number=rounds_done, max_rounds=max_rounds, prev=prev,
-            existing_dec=prev.get("architect_decision") if isinstance(prev.get("architect_decision"), dict) else None,
-        ), next_round
-    rejected_shas = set(prev.get("rejected_shas") or []) | ({prior_sha} if prior_sha else set())
+    if (hold := _check_status_holds(prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, prior_sha=prior_sha, rounds_done=rounds_done, next_round=next_round, max_rounds=max_rounds)) is not None:
+        return hold, next_round
+    rejected_shas = set(prev.get("rejected_shas") or []) | ({str(prev["rejected_sha"])} if prev.get("rejected_sha") else set())
     if head_sha in rejected_shas:
         return {"ok": False, "approved": False, "reason": "rework_shopping_blocked", "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}, next_round
     if rounds_done >= max_rounds:
@@ -404,26 +498,51 @@ def _check_round_preconditions(
             "review_round_cap_reached", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
             prior_sha=prior_sha, round_number=next_round, max_rounds=max_rounds, prev=prev,
         ), next_round
+    if (bind_err := _check_r2_binding(prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, rounds_done=rounds_done, next_round=next_round, max_rounds=max_rounds)) is not None:
+        return bind_err, next_round
     if max_retryable is not None and int((prev.get("retryable_by_sha") or {}).get(head_sha, 0)) >= max_retryable:
         return {"ok": False, "approved": False, "reason": "retryable_cap_exceeded", "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}, next_round
     return None, next_round
 
 
+def _is_pure_empty_rename(item: dict) -> bool:
+    return str(item.get("status") or "").lower() == "renamed" and int(item.get("changes") or 0) == 0
+
+
+def _collect_r2_patch_chunks(comp: list[dict]) -> list[str] | None:
+    chunks: list[str] = []
+    for item in comp:
+        fname = str(item.get("filename") or "").strip()
+        patch = str(item.get("patch") or "")
+        if not fname or (not patch.strip() and not _is_pure_empty_rename(item)):
+            return None
+        if patch.strip():
+            chunks.append(f"### {fname}\n{patch}")
+    return chunks
+
+
 def _load_strict_r2_delta(
     gh: GitHubClient, owner: str, short: str, prior_sha: str, head_sha: str,
-) -> tuple[dict[str, set[int]] | None, str]:
-    """Fetch exact prior_sha..head_sha delta for R2; returns (None, '') on failure so caller stops instead of cumulative fallback."""
+) -> tuple[dict[str, set[int]] | None, str, str]:
+    """Fetch complete exact prior_sha..head_sha delta for R2; fail closed on API failure, missing patch, or truncation."""
     try:
         comp = gh.compare_commits(owner, short, prior_sha, head_sha)
     except Exception:  # noqa: BLE001
-        return None, ""
+        return None, "", "r2_delta_unavailable"
     if not isinstance(comp, list) or not comp:
-        return None, ""
+        return None, "", "r2_delta_unavailable"
+    if len(comp) >= MAX_R2_COMPARE_FILES:
+        return None, "", "r2_delta_truncated"
+    chunks = _collect_r2_patch_chunks(comp)
+    if chunks is None:
+        return None, "", "r2_delta_incomplete"
     changed = _changed_lines_by_file(comp)
-    if not changed:
-        return None, ""
-    chunks = [f"### {item.get('filename') or ''!s}\n{item.get('patch') or ''!s}" for item in comp if item.get("filename")]
-    return changed, "\n\n".join(chunks)[:120_000]
+    if not changed or any(not changed.get(_norm_ref_path(str(it["filename"]))) for it in comp if not _is_pure_empty_rename(it)):
+        return None, "", "r2_delta_incomplete"
+    delta_text = "\n\n".join(chunks)
+    if len(delta_text) > MAX_R2_DELTA_CHARS:
+        return None, "", "r2_delta_truncated"
+    return changed, delta_text, ""
 
 
 def _scope_one_r2_seat(
@@ -460,6 +579,52 @@ def _scope_r2_seats(
     return True, out_of_scope_criticals
 
 
+def _reserve_round_dispatch(
+    ledger_file: Path | None,
+    task_key: str,
+    pr_key: str,
+    prev: dict,
+    *,
+    head_sha: str,
+    base_sha: str | None,
+    prior_sha: str | None,
+    round_number: int,
+    max_rounds: int,
+) -> None:
+    """Persist durable in-progress reservation BEFORE first seat invocation so crashes hold for reconciliation."""
+    entry = {
+        **prev,
+        "task_key": task_key,
+        "pr_key": pr_key,
+        "status": "in_progress",
+        "in_progress_round": round_number,
+        "in_progress_head_sha": head_sha,
+        "in_progress_base_sha": str(base_sha or prev.get("base_sha") or ""),
+        "in_progress_prior_sha": prior_sha,
+        "max_rounds": max_rounds,
+        "reserved_at": datetime.now(UTC).isoformat(),
+    }
+    _write_round_ledger(ledger_file, task_key, pr_key, entry)
+
+
+def _record_retryable_state(
+    ledger_file: Path | None, task_key: str, pr_key: str, prev: dict, head_sha: str,
+) -> None:
+    """Clear in-progress reservation on clean retryable seat completion and increment retryable counter."""
+    if ledger_file is None:
+        return
+    with _review_file_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        cur = _load_task_entry(ledger, task_key, pr_key)
+        retries = {**dict(cur.get("retryable_by_sha") or {}), head_sha: int((cur.get("retryable_by_sha") or {}).get(head_sha, 0)) + 1}
+        restored = {k: v for k, v in prev.items() if not k.startswith("in_progress_") and k != "reserved_at"}
+        restored["retryable_by_sha"] = retries
+        ledger[task_key] = restored
+        if pr_key != task_key:
+            ledger[pr_key] = restored
+        _save_ledger(ledger_file, ledger)
+
+
 def _persist_escalation(
     ledger_file: Path | None, task_key: str, pr_key: str, prev: dict, decision: dict,
 ) -> None:
@@ -480,8 +645,16 @@ def _persist_escalation(
 
 
 def _determine_stop_reason(
-    *, approved: bool, repeated_dispute: bool, out_of_scope_critical: list[str], round_number: int, max_rounds: int,
+    *,
+    approved: bool,
+    conflicting_findings: list[str],
+    repeated_dispute: bool,
+    out_of_scope_critical: list[str],
+    round_number: int,
+    max_rounds: int,
 ) -> tuple[bool, str]:
+    if conflicting_findings:
+        return True, "conflicting_severity_adjudication"
     if approved:
         return False, ""
     if repeated_dispute:
@@ -512,6 +685,7 @@ def _build_round_ledger_entry(
     pr_key: str,
     prev: dict,
     head_sha: str,
+    base_sha: str | None,
     prior_sha: str | None,
     round_number: int,
     max_rounds: int,
@@ -522,7 +696,12 @@ def _build_round_ledger_entry(
     all_findings: list[str],
     all_fps: set[str],
 ) -> dict:
-    base = {"task_key": task_key, "pr_key": pr_key, "attempts": round_number, "rounds_completed": round_number, "max_rounds": max_rounds, "dissent_history": dissent_history, "architect_decision": decision}
+    base = {
+        "task_key": task_key, "pr_key": pr_key, "attempts": round_number, "rounds_completed": round_number,
+        "max_rounds": max_rounds, "last_reviewed_sha": head_sha,
+        "base_sha": str(base_sha or prev.get("base_sha") or ""),
+        "dissent_history": dissent_history, "architect_decision": decision,
+    }
     if approved:
         return {**base, "approved_sha": head_sha, "status": "approved"}
     prior_list = [*list(prev.get("rejected_shas") or []), *([prior_sha] if prior_sha else []), head_sha]
@@ -540,6 +719,7 @@ def _finalize_round_outcome(
     pr_key: str,
     prev: dict,
     head_sha: str,
+    base_sha: str | None = None,
     prior_sha: str | None,
     round_number: int,
     max_rounds: int,
@@ -547,20 +727,23 @@ def _finalize_round_outcome(
     seats: list[dict],
     all_findings: list[str],
     out_of_scope_critical: list[str],
+    conflicting_findings: list[str] | None = None,
 ) -> dict:
-    """Persist durable round state, detect repeated disputes / R2 cap, and preserve dissent."""
+    """Persist durable round state, detect conflicts / repeated disputes / R2 cap, and preserve dissent."""
+    conflicts = list(conflicting_findings or [])
     dissent_entry = {
         "round": round_number, "head_sha": head_sha, "approved": approved,
         "seats": [{"family": s.get("family"), "call_id": s.get("call_id"), "verdict": s.get("verdict"), "summary": str(s.get("summary") or "")[:300]} for s in seats],
         "findings": list(all_findings[:25]), "out_of_scope_critical_findings": list(out_of_scope_critical[:15]),
+        "conflicting_findings": conflicts[:15],
     }
     dissent_history = [*list(prev.get("dissent_history") or []), dissent_entry][-10:]
     prior_fps = set(prev.get("finding_fingerprints") or []) or {fp for f in (prev.get("findings") or []) if (fp := _finding_fingerprint(str(f)))}
     cur_fps = {fp for f in all_findings if (fp := _finding_fingerprint(f))}
     repeated_dispute = bool(not approved and round_number >= 2 and (cur_fps & prior_fps))
     must_stop, stop_reason = _determine_stop_reason(
-        approved=approved, repeated_dispute=repeated_dispute, out_of_scope_critical=out_of_scope_critical,
-        round_number=round_number, max_rounds=max_rounds,
+        approved=approved, conflicting_findings=conflicts, repeated_dispute=repeated_dispute,
+        out_of_scope_critical=out_of_scope_critical, round_number=round_number, max_rounds=max_rounds,
     )
     decision = (
         _build_architect_decision(
@@ -570,8 +753,10 @@ def _finalize_round_outcome(
         )
         if must_stop else None
     )
+    if decision is not None and conflicts:
+        decision["conflicting_findings"] = conflicts[:15]
     entry = _build_round_ledger_entry(
-        task_key=task_key, pr_key=pr_key, prev=prev, head_sha=head_sha, prior_sha=prior_sha,
+        task_key=task_key, pr_key=pr_key, prev=prev, head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha,
         round_number=round_number, max_rounds=max_rounds, approved=approved, must_stop=must_stop,
         decision=decision, dissent_history=dissent_history, all_findings=all_findings, all_fps=prior_fps | cur_fps,
     )
@@ -581,6 +766,7 @@ def _finalize_round_outcome(
         "repeated_dispute": repeated_dispute, "stop_automatic_calls": must_stop,
         "escalate_to_architect": must_stop, "next_owner": "architect" if must_stop else None,
         "architect_decision": decision, "out_of_scope_critical_findings": out_of_scope_critical,
+        "conflicting_findings": conflicts,
         **({"reason": stop_reason} if stop_reason else {}),
     }
 
@@ -730,6 +916,7 @@ def review_pr(
     full_repo = f"{owner}/{short}"
     pr = gh.get_pr(owner, short, pr_number)
     head_sha = validate_sha(str(pr["head"]["sha"]))
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     pr_files = gh.list_pr_files(owner, short, pr_number)
 
     try:
@@ -743,15 +930,16 @@ def review_pr(
 
     ledger_file = Path(ledger_path) if ledger_path else None
     pr_key = f"{full_repo}#{pr_number}"
-    # Fast fail-closed check before attestation/model calls when PR key already locked/exhausted.
+    # Fast fail-closed check before attestation/model calls when PR key already locked/exhausted/interrupted.
     pre_ledger = _load_ledger(ledger_file)
     fast_prev = _load_task_entry(pre_ledger, task_key or pr_key, pr_key)
     fast_err, _ = _check_round_preconditions(
         fast_prev, task_key=task_key or pr_key, pr_key=pr_key, head_sha=head_sha,
-        max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+        base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+        max_retryable=MAX_RETRYABLE_PER_SHA_PR,
     )
     if fast_err is not None:
-        if fast_err.get("reason") == "review_round_cap_reached" and isinstance(fast_err.get("architect_decision"), dict):
+        if fast_err.get("escalate_to_architect") and isinstance(fast_err.get("architect_decision"), dict):
             _persist_escalation(ledger_file, task_key or pr_key, pr_key, fast_prev, fast_err["architect_decision"])
         return fast_err
 
@@ -768,30 +956,31 @@ def review_pr(
             prev = _load_task_entry(_load_ledger(ledger_file), resolved_task_key, pr_key)
         pre_err, round_number = _check_round_preconditions(
             prev, task_key=resolved_task_key, pr_key=pr_key, head_sha=head_sha,
-            max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+            base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+            max_retryable=MAX_RETRYABLE_PER_SHA_PR,
         )
         if pre_err is not None:
-            if pre_err.get("reason") == "review_round_cap_reached" and isinstance(pre_err.get("architect_decision"), dict):
+            if pre_err.get("escalate_to_architect") and isinstance(pre_err.get("architect_decision"), dict):
                 _persist_escalation(ledger_file, resolved_task_key, pr_key, prev, pre_err["architect_decision"])
             return pre_err
 
         needed = required_reviewer_families(safe_files)
         skill_text = load_required_skill(SKILLS_DIR / "review.md")
-        prior_sha = str(prev.get("rejected_sha") or "") or None
+        prior_sha = _prior_reviewed_sha(prev)
         prior_findings = [str(f) for f in (prev.get("findings") or [])]
         changed_lines: dict[str, set[int]] | None = None
         prior_files = {_norm_ref_path(p) for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
-        if prior_sha:
-            changed_lines, _ = _load_strict_r2_delta(gh, owner, short, prior_sha, head_sha)
+        if round_number >= 2 or prior_sha:
+            changed_lines, _, delta_err = _load_strict_r2_delta(gh, owner, short, prior_sha or "", head_sha)
             if changed_lines is None:
                 dec = _build_architect_decision(
-                    reason="r2_delta_unavailable", task_key=resolved_task_key, pr_key=pr_key,
+                    reason=delta_err or "r2_delta_unavailable", task_key=resolved_task_key, pr_key=pr_key,
                     head_sha=head_sha, prior_sha=prior_sha, round_number=round_number,
                     max_rounds=max_rounds, findings=prior_findings, dissent=list(prev.get("dissent_history") or []),
                 )
                 _persist_escalation(ledger_file, resolved_task_key, pr_key, prev, dec)
                 return {
-                    "ok": False, "approved": False, "reason": "r2_delta_unavailable", "head_sha": head_sha,
+                    "ok": False, "approved": False, "reason": delta_err or "r2_delta_unavailable", "head_sha": head_sha,
                     "prior_sha": prior_sha, "round_number": round_number, "max_rounds": max_rounds,
                     "stop_automatic_calls": True, "escalate_to_architect": True, "next_owner": "architect",
                     "architect_decision": dec, "seats": [],
@@ -809,28 +998,44 @@ def review_pr(
             prior_sha=prior_sha, prior_findings=prior_findings,
             incremental_files=sorted(changed_lines) if changed_lines is not None else None,
         )
+        # Durable pre-invocation reservation BEFORE first model call so crash/restart holds for reconciliation.
+        _reserve_round_dispatch(
+            ledger_file, resolved_task_key, pr_key, prev,
+            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha,
+            round_number=round_number, max_rounds=max_rounds,
+        )
         seats, infra_error = _run_pr_review_seats(
             agent=agent, att=att, prompt=prompt, short=short, full_repo=full_repo,
             head_sha=head_sha, author_family=author_family, needed=needed, candidate_families=candidate_families,
         )
         if infra_error:
+            _record_retryable_state(ledger_file, resolved_task_key, pr_key, prev, head_sha)
             return _retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, author_family, seats)
         if any(s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True) for s in seats):
+            _record_retryable_state(ledger_file, resolved_task_key, pr_key, prev, head_sha)
             return _retryable_result("ungrounded_review_findings", full_repo, pr_number, head_sha, author_family, seats)
         out_of_scope_critical: list[str] = []
-        if changed_lines is not None:
+        conflicting_findings = [f for s in seats for f in (s.get("conflicting_findings") or [])]
+        critical_findings = [f for s in seats for f in (s.get("critical_findings") or [])]
+        if changed_lines is not None and not conflicting_findings:
             scope_ok, out_of_scope_critical = _scope_r2_seats(seats, changed_lines=changed_lines, prior_files=prior_files)
             if not scope_ok:
+                _record_retryable_state(ledger_file, resolved_task_key, pr_key, prev, head_sha)
                 return _retryable_result("out_of_scope_rereview_findings", full_repo, pr_number, head_sha, author_family, seats)
 
         reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != author_family]
-        approved = len(set(reviewer_families)) >= needed and all(s["verdict"] == "APPROVE" for s in seats)
+        approved = (
+            len(set(reviewer_families)) >= needed
+            and all(s["verdict"] == "APPROVE" for s in seats)
+            and not conflicting_findings
+            and not critical_findings
+        )
         summary_lines = [
             f"Author family (broker-attested): `{author_family}` (call `{author_call_id}`) | Round `{round_number}/{max_rounds}`",
             f"Required non-author families: `{needed}` | Reviewer families: `{', '.join(reviewer_families)}`",
             *(f"- Seat {idx} (`{seat['family']}`, call `{seat.get('call_id')}`): **{seat['verdict']}** — {seat['summary']}" for idx, seat in enumerate(seats, 1)),
         ]
-        all_findings = [f for seat in seats for f in (seat.get("grounded_findings") or seat["findings"])]
+        all_findings = [f for seat in seats for f in (seat.get("grounded_findings") or seat.get("conflicting_findings") or seat["findings"])]
         summary = "\n".join(summary_lines)
         gh.create_check_run(
             owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
@@ -840,8 +1045,9 @@ def review_pr(
         )
         conv = _finalize_round_outcome(
             ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
-            head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
-            approved=approved, seats=seats, all_findings=all_findings, out_of_scope_critical=out_of_scope_critical,
+            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, round_number=round_number,
+            max_rounds=max_rounds, approved=approved, seats=seats, all_findings=all_findings,
+            out_of_scope_critical=out_of_scope_critical, conflicting_findings=conflicting_findings,
         )
         if agile is not None and review_id and reviewer_id:
             agile.rpc("claim_review", review_id=review_id, reviewer_id=reviewer_id)

@@ -420,7 +420,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertFalse(res1["ok"])
         self.assertTrue(res1["retryable"])
         self.assertEqual(res1["reason"], "reviewer_infra_failure")
-        self.assertFalse(ledger.exists())
+        self.assertNotIn("rejected_sha", ledger.read_text(encoding="utf-8"))
 
         # 2. Retry on the SAME SHA succeeds once reviewer recovers.
         self.state["next_agent_responses"] = [
@@ -437,13 +437,13 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
             review_pr(
                 repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
-                agent=self.agent, ledger_path=ledger,
+                agent=self.agent, ledger_path=self.base / "att.json",
             )
         self.state["prs"][5]["body"] = f"Sov-Author-Call-Id: call-auth5\nSov-Base-Sha: {self.base_sha}\n"
         with self.assertRaisesRegex(PermissionError, "author_attestation_patch_sha_mismatch"):
             review_pr(
                 repo_slug="sov-canary", pr_number=5, enrolled=self.enrolled, gh=self.gh,
-                agent=self.agent, ledger_path=ledger,
+                agent=self.agent, ledger_path=self.base / "att.json",
             )
 
 
