@@ -19,7 +19,6 @@ from .http_util import GitHubClient, HttpClientError, load_token_file, validate_
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     find_gate_tamper_paths,
-    latest_human_gate_approver,
     normalize_rel_path,
 )
 from .review import REVIEW_CHECK_NAME
@@ -27,6 +26,7 @@ from .review_direct import (
     CANONICAL_FAMILIES,
     assert_direct_review_repo,
     load_direct_review_repos,
+    resolve_pr_human_gate_approver,
 )
 from .ship import (
     GITHUB_ACTIONS_APP_ID,
@@ -245,14 +245,14 @@ def _check_pr_eligibility(pr: dict[str, Any], target: RoutinePRTarget, full_repo
 
 
 def _check_protected_gate(
-    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str, head_sha: str, revision_changed: bool,
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any], full_repo: str, head_sha: str, revision_changed: bool,
 ) -> tuple[list[str], str, dict[str, Any] | None]:
     patches = gh_read.list_pr_file_patches(owner, short, target.pr_number)
     if not patches:
         return [], "", _res(ok=False, action="held", reason="no_changed_files", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if not (protected := _protected_paths(patches)):
         return [], "", None
-    if (approver := latest_human_gate_approver(gh_read.list_pr_reviews(owner, short, target.pr_number), head_sha)):
+    if (approver := resolve_pr_human_gate_approver(gh_read, owner, short, pr, head_sha)):
         return protected, approver, None
     return protected, "", _res(ok=False, action="held", reason="protected_path_requires_exact_head_human_approval", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, revision_changed=revision_changed)
 
@@ -328,7 +328,7 @@ def _pre_merge_refresh_checks(
         return live_pr, {}, _res(ok=True, action="waiting", reason="head_sha_changed_before_merge", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if (m_blk := _check_mergeability(live_pr, target, full_repo, head_sha, state, failure_router)) is not None:
         return live_pr, {}, m_blk
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, full_repo, head_sha, False)
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, live_pr, full_repo, head_sha, False)
     if prot_hold is not None:
         return live_pr, {}, {**prot_hold, "human_approved_by": ""}
     return live_pr, {"protected_files": protected, "human_approved_by": approver}, None
@@ -365,7 +365,7 @@ def _reconcile_locked(
     head_sha = validate_sha(str((pr.get("head") or {}).get("sha") or ""))
     rev_changed = bool(state.get("last_head_sha")) and state["last_head_sha"] != head_sha
     state["last_head_sha"] = head_sha
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, full_repo, head_sha, rev_changed)
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed)
     if prot_hold is not None:
         return prot_hold
     if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router, dry_run=dry_run)) is not None:

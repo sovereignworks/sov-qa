@@ -15,10 +15,12 @@ from .quality_gate import (
     check_gate_tamper,
     check_quality_gate,
     find_gate_tamper_paths,  # noqa: F401
+    git_unchanged_protected_approval,  # noqa: F401
     github_pr_human_approver,
     is_advisory_budget_only_toml_diff,  # noqa: F401
     is_workflow_only_gate_edit,  # noqa: F401
     latest_human_gate_approver,  # noqa: F401
+    latest_unrevoked_human_approval,  # noqa: F401
     owner_workflow_push_approver,  # noqa: F401
     read_git_regular_file,  # noqa: F401
     resolve_merge_base,  # noqa: F401
