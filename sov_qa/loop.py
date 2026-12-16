@@ -125,9 +125,10 @@ def _run_mirror_sync(cmd: list[str] | None) -> tuple[bool, str]:
 def _review_feedback(rev: dict) -> str:
     lines: list[str] = []
     for seat in rev.get("seats") or []:
-        if seat.get("verdict") != "APPROVE":
+        blocked = [str(f) for f in (seat.get("grounded_findings") or seat.get("critical_findings") or []) if f]
+        if seat.get("verdict") != "APPROVE" or blocked:
             lines.append(str(seat.get("summary") or ""))
-            lines.extend(str(f) for f in (seat.get("grounded_findings") or seat.get("findings") or []))
+            lines.extend(blocked or [str(f) for f in (seat.get("findings") or []) if f])
     return "\n".join(line for line in lines if line)[:1500] or str(rev.get("reason") or "changes_requested")
 
 
@@ -193,6 +194,7 @@ already_delivered = _already_delivered
 def _timed_review_pr(
     tel: dict, *, repo_slug: str, pr_number: int, enrolled: dict, gh: GitHubClient,
     agent: AgentClient, agile: AgileClient, review_id: str | None, reviewer_id: str, ledger_path: str | Path | None,
+    task_key: str | None = None, expected_head_sha: str | None = None, review_profile: str = "standard",
 ) -> dict:
     rev: dict | None = None
     t0 = time.monotonic()
@@ -200,6 +202,7 @@ def _timed_review_pr(
         rev = review_pr(
             repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh,
             agent=agent, agile=agile, review_id=review_id, reviewer_id=reviewer_id, ledger_path=ledger_path,
+            task_key=task_key, expected_head_sha=expected_head_sha, review_profile=review_profile,
         )
         tel["model_calls"]["review"] += len(rev.get("seats") or [])
         if rev.get("approved") or not rev.get("retryable"):
@@ -237,6 +240,7 @@ def run_active_sprint(
     max_story_attempts: int = 2,
     require_bwrap: bool = True,
     bound_sprint_id: str | None = None,
+    review_profile: str = "standard",
 ) -> dict:
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -322,11 +326,14 @@ def run_active_sprint(
                             tel, repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
                             agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"),
                             reviewer_id=reviewer_id, ledger_path=ledger_path,
+                            task_key=f"{owner}/{short}:story:{sid}",
+                            expected_head_sha=str(auth["commit_sha"]),
+                            review_profile=review_profile,
                         )
                         if rev.get("approved"):
                             break
                         last_fail_reason = str(rev.get("reason") or "changes_requested")
-                        if rev.get("retryable") or attempt >= max(1, max_story_attempts):
+                        if rev.get("retryable") or rev.get("stop_automatic_calls") or attempt >= max(1, max_story_attempts):
                             break
                         feedback = _review_feedback(rev)
                 if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
@@ -395,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--ledger-file", {"default": "/var/lib/sovworks/qa/review_ledger.json"}),
         ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
         ("--max-story-attempts", {"type": int, "default": 2}), ("--select-model", {}), ("--ci-check", {"default": "test"}),
+        ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
     )
     for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
@@ -413,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         oracle_contract_path=args.oracle_contract, plan_out=args.plan_out,
         ledger_path=args.ledger_file, provenance_dir=args.provenance_dir, max_story_attempts=args.max_story_attempts,
         select={"model": args.select_model} if args.select_model else None, ci_check=args.ci_check,
+        review_profile=args.review_profile,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

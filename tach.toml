@@ -42,6 +42,10 @@ path = "sov_qa.ship"
 depends_on = ["sov_qa.http_util", "sov_qa.policy", "sov_qa.review"]
 
 [[modules]]
+path = "sov_qa.routine_pr"
+depends_on = ["sov_qa.http_util", "sov_qa.policy", "sov_qa.review", "sov_qa.review_direct", "sov_qa.ship"]
+
+[[modules]]
 path = "sov_qa.oracle"
 depends_on = ["sov_qa.http_util", "sov_qa.policy"]
 

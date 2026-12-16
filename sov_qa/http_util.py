@@ -227,13 +227,31 @@ class GitHubClient:
     def add_labels(self, owner: str, repo: str, number: int, labels: list[str]) -> None:
         self._req("POST", f"/repos/{owner}/{repo}/issues/{int(number)}/labels", {"labels": labels})
 
-    def compare_commits(self, owner: str, repo: str, base: str, head: str) -> list[dict]:
+    def compare_commits_meta(self, owner: str, repo: str, base: str, head: str) -> dict:
         data = self._req("GET", f"/repos/{owner}/{repo}/compare/{validate_sha(base)}...{validate_sha(head)}")[1]
-        return [
-            {"filename": str(f.get("filename") or ""), "patch": str(f.get("patch") or "")}
-            for f in ((data if isinstance(data, dict) else {}).get("files") or [])
+        raw = data if isinstance(data, dict) else {}
+        files = [
+            {
+                "filename": str(f.get("filename") or ""),
+                "previous_filename": str(f.get("previous_filename") or ""),
+                "patch": str(f.get("patch") or ""),
+                "status": str(f.get("status") or ""),
+                "changes": int(f.get("changes") or 0),
+                **({"additions": int(f["additions"])} if f.get("additions") is not None else {}),
+                **({"deletions": int(f["deletions"])} if f.get("deletions") is not None else {}),
+            }
+            for f in (raw.get("files") or [])
             if isinstance(f, dict) and f.get("filename")
         ]
+        mb = str((raw.get("merge_base_commit") or {}).get("sha") or "").strip()
+        return {
+            "status": str(raw.get("status") or "").strip().lower(),
+            "merge_base_sha": mb if _SHA_RE.fullmatch(mb) else "",
+            "files": files,
+        }
+
+    def compare_commits(self, owner: str, repo: str, base: str, head: str) -> list[dict]:
+        return list(self.compare_commits_meta(owner, repo, base, head)["files"])
 
     def get_merge_base_sha(self, owner: str, repo: str, base: str, head: str) -> str | None:
         try:

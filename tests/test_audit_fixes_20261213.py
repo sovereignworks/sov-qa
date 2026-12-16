@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,11 +14,8 @@ from sov_qa import author as author_mod
 from sov_qa import loop as loop_mod
 from sov_qa.review import parse_verdict_json, review_pr
 from sov_qa.review_direct import review_direct_pr
-
-
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), check=True, text=True, capture_output=True)
-    return proc.stdout.strip()
+from tests._fixtures import StubAgile, StubGitHub, init_product_repo
+from tests._fixtures import run_git as _git
 
 
 class _FakeAuthorAgent:
@@ -125,22 +121,14 @@ class _BlockingDirectAgent:
 class TestAuditFixes20261213(unittest.TestCase):
     def test_author_story_preserves_prior_patch_across_failed_test_round(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sov-audit-h2-") as td:
-            root = Path(td)
-            bare, seed = root / "demo.git", root / "seed"
-            _git(root, "init", "--bare", str(bare))
-            _git(root, "clone", str(bare), str(seed))
-            _git(seed, "config", "user.name", "test")
-            _git(seed, "config", "user.email", "test@local")
-            (seed / "sov-program.toml").write_text(
-                '[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n', encoding="utf-8",
+            bare, seed, base_sha = init_product_repo(
+                Path(td),
+                {
+                    "sov-program.toml": '[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n',
+                    "tests/__init__.py": "",
+                },
+                bare_name="demo.git",
             )
-            (seed / "tests").mkdir()
-            (seed / "tests" / "__init__.py").write_text("", encoding="utf-8")
-            _git(seed, "add", "-A")
-            _git(seed, "commit", "-m", "init")
-            _git(seed, "push", "origin", "HEAD:main")
-            _git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
-            base_sha = _git(seed, "rev-parse", "HEAD")
 
             agent = _FakeAuthorAgent(seed)
             enrolled = {"owner": "sovereignworks", "external_product_repos": ["demo"]}
@@ -175,18 +163,13 @@ class TestAuditFixes20261213(unittest.TestCase):
                 "     unittest.main()\n"
             )
 
-            class _ReviewGH:
-                def get_pr(self, *_a: object) -> dict:
-                    return {"number": 5, "title": "Add helper", "body": "", "head": {"ref": res["branch"], "sha": res["commit_sha"]}}
-
-                def list_pr_files(self, *_a: object) -> list[str]:
-                    return list(res["changed_files"])
-
-                def get_commit(self, *_a: object) -> dict:
-                    return {"commit": {"message": commit_msg}}
-
-                def create_check_run(self, *_a: object, **_kw: object) -> dict:
-                    return {"id": 1}
+            rev_gh = StubGitHub(
+                title="Add helper",
+                head_ref=res["branch"],
+                head_sha=res["commit_sha"],
+                patches=[{"filename": f} for f in res["changed_files"]],
+                commit_message=commit_msg,
+            )
 
             class _ReviewAgent:
                 def get_attestation(self, call_id: str) -> dict:
@@ -203,28 +186,19 @@ class TestAuditFixes20261213(unittest.TestCase):
             _ReviewAgent.assertEqual = self.assertEqual  # type: ignore[attr-defined]
             rev_res = review_pr(
                 repo_slug="sovereignworks/demo", pr_number=5, enrolled=enrolled,
-                gh=_ReviewGH(), agent=_ReviewAgent(),  # type: ignore[arg-type]
+                gh=rev_gh, agent=_ReviewAgent(), ledger_path=Path(td) / "ledger.json",  # type: ignore[arg-type]
             )
             self.assertTrue(rev_res["ok"] and rev_res["approved"], rev_res)
 
     def test_ci_timeout_pauses_without_rewriting_code_and_emits_telemetry(self) -> None:
-        class _MiniAgile:
-            def __init__(self) -> None:
-                self.paused: list[str] = []
-
-            def rpc(self, method: str, **kwargs: object) -> object:
-                if method == "list_sprints":
-                    return [{"id": "sp-1", "status": "active"}]
-                if method == "list_sprint_stories":
-                    return [{"id": "st-1", "title": "DEMO-01: Feature", "body": "AC", "status": "ready"}]
-                if method == "lint_story":
-                    return {"ok": True}
-                if method == "pause_sprint":
-                    self.paused.append(str(kwargs.get("reason") or ""))
-                return {"ok": True}
-
+        paused: list[str] = []
+        agile = StubAgile({
+            "list_sprints": [{"id": "sp-1", "status": "active"}],
+            "list_sprint_stories": [{"id": "st-1", "title": "DEMO-01: Feature", "body": "AC", "status": "ready"}],
+            "lint_story": {"ok": True},
+            "pause_sprint": lambda kw: paused.append(str(kw.get("reason") or "")) or {"ok": True},
+        })
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["demo"]}
-        agile = _MiniAgile()
         author_calls = 0
 
         def _fake_author(*_a: object, **_kw: object) -> dict:
@@ -317,26 +291,19 @@ class TestAuditFixes20261213(unittest.TestCase):
         self.assertTrue(bug_res["evidence_valid"])
 
     def test_run_active_sprint_emits_autonomous_and_recovered_telemetry(self) -> None:
-        class _TwoStoryAgile:
-            def __init__(self) -> None:
-                self.verified: list[str] = []
-
-            def rpc(self, method: str, **kwargs: object) -> object:
-                if method == "list_sprints":
-                    return [{"id": "sp-2", "status": "active"}]
-                if method == "list_sprint_stories":
-                    return [
-                        {"id": "st-1", "title": "DEMO-01: First pass", "body": "AC", "status": "ready"},
-                        {"id": "st-2", "title": "DEMO-02: Self heal", "body": "AC", "status": "ready"},
-                    ]
-                if method == "lint_story":
-                    return {"ok": True}
-                if method == "transition_story" and kwargs.get("new_status") == "verified":
-                    self.verified.append(str(kwargs.get("story_id")))
-                return {"ok": True}
-
+        verified: list[str] = []
+        agile = StubAgile({
+            "list_sprints": [{"id": "sp-2", "status": "active"}],
+            "list_sprint_stories": [
+                {"id": "st-1", "title": "DEMO-01: First pass", "body": "AC", "status": "ready"},
+                {"id": "st-2", "title": "DEMO-02: Self heal", "body": "AC", "status": "ready"},
+            ],
+            "lint_story": {"ok": True},
+            "transition_story": lambda kw: (
+                verified.append(str(kw.get("story_id"))) if kw.get("new_status") == "verified" else None
+            ) or {"ok": True},
+        })
         enrolled = {"owner": "sovereignworks", "external_product_repos": ["demo"]}
-        agile = _TwoStoryAgile()
         rounds_map = {"st-1": 1, "st-2": 2}
 
         with (
