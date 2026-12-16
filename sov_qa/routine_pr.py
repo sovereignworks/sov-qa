@@ -267,6 +267,17 @@ def _check_mergeability(
     return None
 
 
+def _extract_runner_payload(run_out: object) -> dict[str, Any]:
+    if not isinstance(run_out, dict):
+        return {}
+    raw_res = run_out.get("result")
+    if isinstance(raw_res, dict):
+        return raw_res
+    if isinstance(run_out.get("stdout"), str) and (parsed := _parse_runner_json(run_out["stdout"])) is not None:
+        return parsed
+    return run_out
+
+
 def _trigger_missing_review(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str, head_sha: str, task_key: str,
     checks: list[dict[str, Any]], *, review_runner: Callable[..., dict[str, Any]], failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
@@ -280,12 +291,11 @@ def _trigger_missing_review(
         )
     except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
         return checks, None, _res(ok=False, action="held", reason=f"review_runner_error:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-    raw_res = run_out.get("result") if isinstance(run_out, dict) else None
-    if not isinstance(raw_res, dict) and isinstance(run_out, dict) and isinstance(run_out.get("stdout"), str):
-        raw_res = _parse_runner_json(run_out["stdout"])
-    parsed: dict[str, Any] = raw_res if isinstance(raw_res, dict) else (run_out if isinstance(run_out, dict) else {})
+    parsed = _extract_runner_payload(run_out)
     if parsed.get("stop_automatic_calls") or parsed.get("escalate_to_architect"):
         return checks, None, _route_architect_stop(state, failure_router, target, full_repo, head_sha, task_key, parsed, dry_run=dry_run)
+    if str(parsed.get("reason") or "") == "seat_pending_reconciliation":
+        return checks, None, _res(ok=True, action="waiting", reason="seat_pending_reconciliation", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, pending_call_ids=list(parsed.get("pending_call_ids") or []))
     if validate_sha(str((gh_read.get_pr(owner, short, target.pr_number).get("head") or {}).get("sha") or "")) != head_sha:
         return checks, None, _res(ok=True, action="waiting", reason="head_sha_changed_during_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     checks = gh_read.list_check_runs(owner, short, head_sha)
@@ -424,7 +434,10 @@ def _maybe_rerun_stale_approval_ci(
     client = ci_rerun_client or gh_read
     if not hasattr(client, "rerun_failed_jobs"):
         return None
-    client.rerun_failed_jobs(owner, short, run_id)
+    try:
+        client.rerun_failed_jobs(owner, short, run_id)
+    except HttpClientError as exc:
+        return _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
     reruns[head_sha] = {"run_id": run_id, "approved_by": approver, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
     state["ci_reruns"] = dict(list(reruns.items())[-20:])
     return _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
@@ -496,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--required-ci", {"action": "append", "required": True}), ("--base-ref", {"default": "main"}),
         ("--author-family", {"default": "google", "choices": CANONICAL_FAMILIES}), ("--engineering-owner", {"default": "neon"}),
         ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}), ("--github-api", {"default": "https://api.github.com"}),
-        ("--github-token-file", {"required": True}), ("--merge-token-file", {"default": ""}),
+        ("--github-token-file", {"required": True}), ("--merge-token-file", {"default": ""}), ("--ci-rerun-token-file", {"default": ""}),
         ("--review-bin", {"default": "/usr/local/sbin/sov-qa-review-pr"}), ("--review-github-token-file", {"default": "/etc/sovworks/github_token_review"}),
         ("--review-agent-token-file", {"default": "/etc/sovworks/agent_token_review"}), ("--state-dir", {"default": "/var/lib/sovworks/qa/routine_prs"}),
         ("--use-merge-queue", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
@@ -512,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
         review_runner=default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file),
         state_dir=Path(args.state_dir) if args.state_dir else None,
         dry_run=bool(args.dry_run),
+        ci_rerun_client=GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
