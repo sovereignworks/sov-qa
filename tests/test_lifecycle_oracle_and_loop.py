@@ -191,10 +191,10 @@ class TestLifecycleOracleAndLoop(unittest.TestCase):
             ledger = Path(td) / "ledger.json"
             sha1, sha2 = "1" * 40, "2" * 40
             ledger.write_text(json.dumps({
-                "sovereignworks/sov-canary#3": {"rejected_sha": sha1, "attempts": 1, "findings": ["app.py:12 missing return"]},
+                "sovereignworks/sov-canary#3": {"rejected_sha": sha1, "base_sha": "0" * 40, "attempts": 1, "findings": ["app.py:12 missing return"]},
             }), encoding="utf-8")
             gh = mock.Mock()
-            gh.get_pr.return_value = {"number": 3, "title": "Fix", "body": "", "head": {"sha": sha2, "ref": "story/st-3"}}
+            gh.get_pr.return_value = {"number": 3, "title": "Fix", "body": "", "head": {"sha": sha2, "ref": "story/st-3"}, "base": {"ref": "main", "sha": "0" * 40}}
             gh.list_pr_files.return_value = ["app.py", "other.py"]
             gh.get_commit.return_value = {"commit": {"message": "fix\n\nSov-Author-Call-Id: call-r2\n"}}
             gh.compare_commits.return_value = [{"filename": "app.py", "patch": "@@ -10,2 +10,4 @@\n+    return 1\n"}]

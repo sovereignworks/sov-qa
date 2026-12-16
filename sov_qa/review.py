@@ -422,7 +422,13 @@ def _check_r2_binding(
     if rounds_done < 1:
         return None
     prev_base, cur_base = str(prev.get("base_sha") or "").strip(), str(base_sha or "").strip()
-    if prev_base and cur_base and cur_base != prev_base:
+    if not prev_base or not cur_base:
+        return _escalation_block(
+            "base_sha_missing_requires_reconciliation", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=prior_sha, round_number=next_round, max_rounds=max_rounds, prev=prev,
+            extra={"prior_base_sha": prev_base or None, "base_sha": cur_base or None},
+        )
+    if cur_base != prev_base:
         return _escalation_block(
             "base_sha_drift", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
             prior_sha=prior_sha, round_number=next_round, max_rounds=max_rounds, prev=prev,

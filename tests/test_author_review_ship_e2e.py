@@ -250,7 +250,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.state["commits"][pr_sha] = "feat: round 1\n\nSov-Author-Call-Id: call-auth1\n"
         self.state["prs"][1] = {
             "number": 1, "title": "Auth update", "body": "Sov-Author-Call-Id: call-auth1\nSov-Story-Id: st-1",
-            "head": {"sha": pr_sha, "ref": "story/st-1"}, "base": {"ref": "main"},
+            "head": {"sha": pr_sha, "ref": "story/st-1"}, "base": {"ref": "main", "sha": self.base_sha},
         }
         self.state["pr_files"][1] = ["app/auth_guard.py", "tests/test_auth.py"]
         ledger = self.base / "review_ledger.json"

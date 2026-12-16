@@ -11,17 +11,10 @@ from unittest import mock
 from sov_qa import loop as loop_mod
 from sov_qa import review as review_mod
 from sov_qa import review_direct as direct_mod
-from sov_qa.review import (
-    _changed_lines_by_file,
-    _classify_dict_severity,
-    _load_strict_r2_delta,
-    parse_verdict_json,
-    review_pr,
-)
-from sov_qa.review_direct import review_direct_pr
 
 SHA1, SHA2, SHA3, BASE0, BASE1 = "1" * 40, "2" * 40, "3" * 40, "0" * 40, "f" * 40
 ENROLLED = {"owner": "sovereignworks", "external_product_repos": ["sov-canary"], "direct_review_repos": ["sov-canary"]}
+review_pr, parse_verdict_json, review_direct_pr = review_mod.review_pr, review_mod.parse_verdict_json, direct_mod.review_direct_pr
 
 
 class _StubGH:
@@ -114,14 +107,23 @@ class TestTwoRoundReviewConvergence(unittest.TestCase):
             ag_dr = _StubAgent([_ok()])
             a_dr = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=21, enrolled=ENROLLED, gh=_StubGH(SHA2, pr_files, compare_files=delta, base_sha=BASE1), agent=ag_dr, author_family="google", ledger_path=dl, mirror_root=no_mir, task_key="t-drift")
             self.assertEqual((a_dr["reason"], a_dr["escalate_to_architect"], len(ag_dr.calls)), ("base_sha_drift", True, 0))
+            # Legacy ledger missing base_sha AND missing current base_sha hold on BOTH direct and author routes (0 calls).
+            for route, key, fname in (("direct", "t-leg", "leg_d.json"), ("pr", "sovereignworks/sov-canary:story:story-77", "leg_p.json")):
+                ll, ml = Path(td) / fname, Path(td) / f"m_{fname}"
+                ll.write_text(json.dumps({key: {"status": "approved", "rounds_completed": 1, "approved_sha": SHA1, "base_sha": None}}), encoding="utf-8")
+                ml.write_text(json.dumps({key: {"status": "approved", "rounds_completed": 1, "approved_sha": SHA1, "base_sha": BASE0}}), encoding="utf-8")
+                ag_l, ag_m = _StubAgent([_ok()]), _StubAgent([_ok()])
+                fn = (lambda gh, ag, lp, k=key: review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=22, enrolled=ENROLLED, gh=gh, agent=ag, author_family="google", ledger_path=lp, mirror_root=no_mir, task_key=k)) if route == "direct" else (lambda gh, ag, lp: review_pr(repo_slug="sovereignworks/sov-canary", pr_number=22, enrolled=ENROLLED, gh=gh, agent=ag, ledger_path=lp))
+                rl, rm = fn(_StubGH(SHA2, pr_files, compare_files=delta, base_sha=BASE0), ag_l, ll), fn(_StubGH(SHA2, pr_files, compare_files=delta, base_sha=""), ag_m, ml)
+                self.assertEqual((rl["reason"], rl["escalate_to_architect"], len(ag_l.calls), rm["reason"], rm["escalate_to_architect"], len(ag_m.calls)), ("base_sha_missing_requires_reconciliation", True, 0, "base_sha_missing_requires_reconciliation", True, 0))
 
     def test_r2_delta_completeness_truncation_and_actual_additions_scope(self) -> None:
         hunk = "@@ -10,6 +10,7 @@\n ctx10\n ctx11\n ctx12\n+add13\n ctx14\n ctx15\n"
-        self.assertEqual(_changed_lines_by_file([{"filename": "x.py", "patch": hunk}])["x.py"], {13})
+        self.assertEqual(review_mod._changed_lines_by_file([{"filename": "x.py", "patch": hunk}])["x.py"], {13})
         inc_gh = _StubGH(SHA2, [], compare_files=[{"filename": "x.py", "patch": hunk}, {"filename": "y.py", "changes": 10}])
-        self.assertEqual(_load_strict_r2_delta(inc_gh, "sovereignworks", "sov-canary", SHA1, SHA2), (None, "", "r2_delta_incomplete"))
+        self.assertEqual(review_mod._load_strict_r2_delta(inc_gh, "sovereignworks", "sov-canary", SHA1, SHA2), (None, "", "r2_delta_incomplete"))
         big_gh = _StubGH(SHA2, [], compare_files=[{"filename": "x.py", "patch": "@@ -1,1 +1,2 @@\n+" + ("a" * 120_500)}])
-        self.assertEqual(_load_strict_r2_delta(big_gh, "sovereignworks", "sov-canary", SHA1, SHA2), (None, "", "r2_delta_truncated"))
+        self.assertEqual(review_mod._load_strict_r2_delta(big_gh, "sovereignworks", "sov-canary", SHA1, SHA2), (None, "", "r2_delta_truncated"))
         pr_files = [{"filename": "app.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1\n"}]
         with tempfile.TemporaryDirectory() as td:
             d_l, p_l, no_mir = Path(td) / "d.json", Path(td) / "p.json", Path(td) / "no-m"
@@ -135,8 +137,8 @@ class TestTwoRoundReviewConvergence(unittest.TestCase):
             self.assertEqual((rp2["reason"], rp2["escalate_to_architect"], len(ag_p2.calls)), ("r2_delta_unavailable", True, 0))
 
     def test_severity_preservation_conflicts_oos_critical_and_repeated_dispute(self) -> None:
-        self.assertEqual(_classify_dict_severity({"severity": "critical", "blocking": False}), ("critical", False, True))
-        self.assertEqual(_classify_dict_severity({"severity": "medium", "blocking": True}), ("medium", False, True))
+        self.assertEqual(review_mod._classify_dict_severity({"severity": "critical", "blocking": False}), ("critical", False, True))
+        self.assertEqual(review_mod._classify_dict_severity({"severity": "medium", "blocking": True}), ("medium", False, True))
         p_nb = parse_verdict_json(json.dumps({"verdict": "CHANGES_REQUESTED", "summary": "Minor", "findings": [{"severity": "medium", "issue": "Refactor helper", "evidence": "app.py:4"}, {"severity": "nit", "issue": "Spacing", "evidence": "app.py:6"}]}))
         self.assertEqual((p_nb["grounded_findings"], p_nb["evidence_valid"], len(p_nb["medium_followups"]), len(p_nb["nits"])), ([], False, 1, 1))
         pr_files = [{"filename": "app.py", "status": "modified", "patch": "@@ -10,2 +10,3 @@\n+x = 1\n"}]
@@ -188,9 +190,6 @@ class TestTwoRoundReviewConvergence(unittest.TestCase):
             tok.chmod(0o600)
             enr.write_text(json.dumps(ENROLLED), encoding="utf-8")
             with mock.patch.object(direct_mod, "review_direct_pr", return_value={"approved": True}) as m_dir, mock.patch.object(review_mod, "review_pr", return_value={"approved": True}) as m_rev, mock.patch.object(loop_mod, "review_pr", return_value={"approved": True, "seats": []}) as m_lp:
-                self.assertEqual(direct_mod.main(["--repo", "sovereignworks/sov-canary", "--pr", "1", "--author-family", "google", "--enrolled-repos", str(enr), "--github-token-file", str(tok), "--agent-token-file", str(tok), "--ledger-file", str(conc_l), "--task-key", "tk-1", "--expected-head-sha", SHA1, "--review-profile", "synthetic_prototype"]), 0)
-                self.assertEqual(review_mod.main(["--repo", "sovereignworks/sov-canary", "--pr", "1", "--enrolled-repos", str(enr), "--github-token-file", str(tok), "--agent-token-file", str(tok), "--ledger-file", str(conc_l), "--task-key", "tk-2", "--expected-head-sha", SHA2]), 0)
+                self.assertEqual((direct_mod.main(["--repo", "sovereignworks/sov-canary", "--pr", "1", "--author-family", "google", "--enrolled-repos", str(enr), "--github-token-file", str(tok), "--agent-token-file", str(tok), "--ledger-file", str(conc_l), "--task-key", "tk-1", "--expected-head-sha", SHA1, "--review-profile", "synthetic_prototype"]), review_mod.main(["--repo", "sovereignworks/sov-canary", "--pr", "1", "--enrolled-repos", str(enr), "--github-token-file", str(tok), "--agent-token-file", str(tok), "--ledger-file", str(conc_l), "--task-key", "tk-2", "--expected-head-sha", SHA2])), (0, 0))
                 loop_mod._timed_review_pr({"phase_timings_s": {"review": 0.0}, "model_calls": {"review": 0}}, repo_slug="sovereignworks/sov-canary", pr_number=1, enrolled=ENROLLED, gh=_StubGH(SHA1, pr_files), agent=_StubAgent([]), agile=None, review_id=None, reviewer_id="r", ledger_path=conc_l, task_key="tk-3", expected_head_sha=SHA3, review_profile="standard")
-                self.assertEqual((m_dir.call_args.kwargs["task_key"], m_dir.call_args.kwargs["expected_head_sha"], m_dir.call_args.kwargs["ledger_path"]), ("tk-1", SHA1, str(conc_l)))
-                self.assertEqual((m_rev.call_args.kwargs["task_key"], m_rev.call_args.kwargs["expected_head_sha"], m_rev.call_args.kwargs["ledger_path"]), ("tk-2", SHA2, str(conc_l)))
-                self.assertEqual((m_lp.call_args.kwargs["task_key"], m_lp.call_args.kwargs["expected_head_sha"], m_lp.call_args.kwargs["ledger_path"]), ("tk-3", SHA3, conc_l))
+                self.assertEqual(((m_dir.call_args.kwargs["task_key"], m_dir.call_args.kwargs["expected_head_sha"], m_dir.call_args.kwargs["ledger_path"]), (m_rev.call_args.kwargs["task_key"], m_rev.call_args.kwargs["expected_head_sha"], m_rev.call_args.kwargs["ledger_path"]), (m_lp.call_args.kwargs["task_key"], m_lp.call_args.kwargs["expected_head_sha"], m_lp.call_args.kwargs["ledger_path"])), (("tk-1", SHA1, str(conc_l)), ("tk-2", SHA2, str(conc_l)), ("tk-3", SHA3, conc_l)))
