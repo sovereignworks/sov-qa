@@ -328,7 +328,7 @@ def _review_file_lock(ledger_file: Path | None, *, scope_name: str | None = None
         return
     ledger_file.parent.mkdir(parents=True, exist_ok=True)
     if scope_name:
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", scope_name)[:96]
+        safe = hashlib.sha256(scope_name.encode("utf-8")).hexdigest()
         lock_path = ledger_file.parent / f".{ledger_file.name}.{safe}.lock"
     else:
         lock_path = ledger_file.with_suffix(ledger_file.suffix + ".lock")
