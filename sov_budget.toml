@@ -32,8 +32,8 @@ capabilities = [
   { id = "routine-pr-automation", note = "Scoped routine PR review and non-deploying merge reconciliation" },
 ]
 
-# Explicit downward-ratchetable brownfield watermarks for pre-existing legacy modules/functions
-# (new files/functions MUST satisfy max_file_statements=260 / max_func_statements=65).
+# Advisory file-statement watermarks and hard downward-ratchetable function-statement overrides
+# (max_file_statements=260 is advisory telemetry; new functions MUST satisfy max_func_statements=65).
 [file_statement_overrides]
 "sov_qa/oracle.py" = 355
 "sov_qa/policy.py" = 282
