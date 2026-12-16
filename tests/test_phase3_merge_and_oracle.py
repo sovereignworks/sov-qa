@@ -2,12 +2,9 @@
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -21,33 +18,23 @@ from sov_qa.ship import (
     ship_pr,
     try_clean_rebase,
 )
-
-
-def _git(cwd: Path, *args: str) -> str:
-    res = subprocess.run(
-        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
-        cwd=str(cwd), check=True, capture_output=True, text=True,
-    )
-    return res.stdout.strip()
+from tests._fixtures import StaticAgent, init_product_repo, json_server
+from tests._fixtures import run_git as _git
 
 
 def _init_repo_with_origin(tmp: Path) -> tuple[Path, Path, str]:
-    origin = tmp / "origin.git"
-    origin.mkdir()
-    _git(origin, "init", "--bare", "-b", "main")
-    work = tmp / "work"
-    _git(tmp, "clone", str(origin), str(work))
-    (work / "sov-program.toml").write_text('[program]\nname = "demo"\n[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n', encoding="utf-8")
-    (work / "app.py").write_text('def greet():\n    return "hi"\n', encoding="utf-8")
-    (work / "tests").mkdir()
-    (work / "tests" / "test_app.py").write_text(
-        'import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_greet(self):\n        self.assertEqual(app.greet(), "hi")\n',
-        encoding="utf-8",
+    origin, work, main_sha = init_product_repo(
+        tmp,
+        {
+            "sov-program.toml": '[program]\nname = "demo"\n[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n',
+            "app.py": 'def greet():\n    return "hi"\n',
+            "tests/test_app.py": (
+                'import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_greet(self):\n        self.assertEqual(app.greet(), "hi")\n'
+            ),
+        },
+        bare_name="origin.git",
+        work_name="work",
     )
-    _git(work, "add", ".")
-    _git(work, "commit", "-m", "init")
-    _git(work, "push", "-u", "origin", "main")
-    main_sha = _git(work, "rev-parse", "HEAD")
     return origin, work, main_sha
 
 
@@ -383,32 +370,16 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
     def test_run_oracle_emits_pinned_failed_checks_on_live_failure(self) -> None:
         hits = [0]
 
-        class _H(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
-                hits[0] += 1
-                code = 200 if (self.path == "/flaky" and hits[0] == 1) else 500
-                body = b'{"ok": true}' if code == 200 else b'{"ok": false}'
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+        def _handle(path: str, _auth: str) -> tuple[int, dict[str, bool]]:
+            hits[0] += 1
+            ok = path == "/flaky" and hits[0] == 1
+            return (200 if ok else 500), {"ok": ok}
 
-            def log_message(self, format: str, *args: object) -> None:
-                return None
-
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-        try:
-            url = f"http://127.0.0.1:{srv.server_port}"
+        with json_server(_handle) as url:
             enrolled = {"owner": "sovereignworks", "external_product_repos": ("demo",)}
 
             def _agent(payload_obj: dict[str, Any]) -> Any:
-                class _A:
-                    def call_and_wait(self, _p: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-                        return {"id": "orc-1", "state": "done", "family": "anthropic", "answer": json.dumps(payload_obj)}
-                return _A()
+                return StaticAgent(payload_obj, call_id="orc-1")
 
             # 1) Live 500 -> pinned in failed_checks.
             res = run_oracle(repo_slug="sovereignworks/demo", uat_url=url, enrolled=enrolled, agent=_agent({
@@ -463,10 +434,6 @@ class TestPhase3MergeAndOracle(unittest.TestCase):
                 }))
                 self.assertIn("invalid_headers", hdr_res["contract_update"]["eval_errors"])
                 self.assertEqual(classify_oracle_failure(hdr_res)[:2], ("env_or_bad_test", False))
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            th.join()
 
 
 if __name__ == "__main__":

@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from sov_qa.http_util import AgentClient, GitHubClient
@@ -14,6 +12,7 @@ from sov_qa.review_direct import (
     load_direct_review_repos,
     review_direct_pr,
 )
+from tests._fixtures import JsonHandler, serve_http
 
 SHA_A = "a" * 40
 SHA_BASE = "0" * 40
@@ -38,18 +37,7 @@ class _FakeServers:
 
         parent = self
 
-        class GhHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                return
-
-            def _send(self, code: int, body: object) -> None:
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
+        class GhHandler(JsonHandler):
             def do_GET(self) -> None:
                 if self.path.endswith("/pulls/42"):
                     pr_doc = {
@@ -63,65 +51,45 @@ class _FakeServers:
                         "head": {"sha": parent.head_sha},
                     }
                     pr_doc.update(parent.pr_extra)
-                    self._send(200, pr_doc)
+                    self.send_json(200, pr_doc)
                 elif "/pulls/42/files" in self.path:
-                    self._send(200, parent.pr_files)
+                    self.send_json(200, parent.pr_files)
                 elif "/compare/" in self.path:
-                    self._send(200, {"files": parent.pr_files})
+                    self.send_json(200, {"files": parent.pr_files})
                 else:
-                    self._send(404, {"error": self.path})
+                    self.send_json(404, {"error": self.path})
 
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                body = self.read_json()
                 if self.path.endswith("/check-runs"):
                     parent.check_runs.append(body)
-                    self._send(201, {"id": 1, **body})
+                    self.send_json(201, {"id": 1, **body})
                 else:
-                    self._send(404, {"error": self.path})
+                    self.send_json(404, {"error": self.path})
 
-        class AgentHandler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                return
-
-            def _send(self, code: int, body: object) -> None:
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
+        class AgentHandler(JsonHandler):
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-                parent.agent_requests.append(body)
+                parent.agent_requests.append(self.read_json())
                 ans = parent.agent_answers[min(parent._idx, len(parent.agent_answers) - 1)]
                 parent._idx += 1
-                self._send(200, {"id": f"call_{parent._idx}", "state": "done", **ans})
+                self.send_json(200, {"id": f"call_{parent._idx}", "state": "done", **ans})
 
-        self.gh_srv = ThreadingHTTPServer(("127.0.0.1", 0), GhHandler)
-        self.ag_srv = ThreadingHTTPServer(("127.0.0.1", 0), AgentHandler)
-        self.t1 = threading.Thread(target=self.gh_srv.serve_forever, daemon=True)
-        self.t2 = threading.Thread(target=self.ag_srv.serve_forever, daemon=True)
-        self.t1.start()
-        self.t2.start()
+        self.gh_srv, self._gh_url = serve_http(GhHandler)
+        self.ag_srv, self._ag_url = serve_http(AgentHandler)
 
     @property
     def gh_client(self) -> GitHubClient:
-        return GitHubClient("gh-test-tok", api_base=f"http://127.0.0.1:{self.gh_srv.server_address[1]}")
+        return GitHubClient("gh-test-tok", api_base=self._gh_url)
 
     @property
     def agent_client(self) -> AgentClient:
-        return AgentClient("ag-test-tok", base_url=f"http://127.0.0.1:{self.ag_srv.server_address[1]}")
+        return AgentClient("ag-test-tok", base_url=self._ag_url)
 
     def close(self) -> None:
         self.gh_srv.shutdown()
         self.gh_srv.server_close()
         self.ag_srv.shutdown()
         self.ag_srv.server_close()
-        self.t1.join(timeout=3)
-        self.t2.join(timeout=3)
 
 
 class TestDirectReview(unittest.TestCase):

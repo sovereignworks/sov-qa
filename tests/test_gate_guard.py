@@ -6,11 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import unittest
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -18,19 +14,10 @@ from unittest import mock
 from sov_qa import policy
 from sov_qa.quality_gate import check_gate_tamper, find_gate_tamper_paths
 from sov_qa.review_direct import review_direct_pr
-
-
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@local", *args], cwd=str(cwd), capture_output=True, text=True, check=True).stdout.strip()
-
-
-def _commit(repo: Path, rel: str, content: str, msg: str) -> str:
-    p = repo / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
-    _git(repo, "add", rel)
-    _git(repo, "commit", "--no-gpg-sign", "-m", msg)
-    return _git(repo, "rev-parse", "HEAD")
+from tests._fixtures import StubGitHub as _ReviewStubGH
+from tests._fixtures import commit_file as _commit
+from tests._fixtures import json_server as _json_server
+from tests._fixtures import run_git as _git
 
 
 def _init_repo(td: Path) -> tuple[Path, str]:
@@ -43,53 +30,6 @@ def _init_repo(td: Path) -> tuple[Path, str]:
     _git(repo, "add", "-A")
     _git(repo, "commit", "--no-gpg-sign", "-m", "base")
     return repo, _git(repo, "rev-parse", "HEAD")
-
-
-@contextmanager
-def _json_server(handler_fn: Callable[[str, str], tuple[int, Any]]) -> Iterator[str]:
-    class _H(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            status, payload = handler_fn(self.path, str(self.headers.get("Authorization") or ""))
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        def log_message(self, format: str, *args: object) -> None:
-            del format, args
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{srv.server_address[1]}"
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-class _ReviewStubGH:
-    def __init__(self, *, head_sha: str, base_sha: str, patches: list[dict], reviews: list[dict] | None = None, activities: list[dict] | Exception | None = None, pr_user: str = "sovworks-builder[bot]", head_ref: str = "feat/loosen-budget", head_repo: str = "sovereignworks/sov-workflow", base_repo: str = "sovereignworks/sov-workflow") -> None:
-        self._head_sha, self._base_sha, self._patches, self._reviews, self._activities = head_sha, base_sha, patches, reviews or [], activities
-        self._pr_user, self._head_ref, self._head_repo, self._base_repo = pr_user, head_ref, head_repo, base_repo
-        self.checks: list[dict] = []
-
-    def get_pr(self, owner: str, repo: str, number: int) -> dict:
-        return {"number": number, "state": "open", "draft": False, "title": "PR", "body": "", "user": {"login": self._pr_user}, "head": {"sha": self._head_sha, "ref": self._head_ref, "repo": {"full_name": self._head_repo}}, "base": {"sha": self._base_sha, "ref": "main", "repo": {"full_name": self._base_repo}}}
-
-    def list_pr_file_patches(self, owner: str, repo: str, number: int) -> list[dict]:
-        return self._patches
-
-    def list_pr_reviews(self, owner: str, repo: str, number: int) -> list[dict]:
-        return self._reviews
-
-    def list_repo_activities(self, owner: str, repo: str, *, ref: str = "", per_page: int = 30) -> list[dict]:
-        if isinstance(self._activities, Exception):
-            raise self._activities
-        return list(self._activities or [])
-
-    def create_check_run(self, owner: str, repo: str, **kw: object) -> dict:
-        self.checks.append(kw)
-        return {"id": 1}
 
 
 class _ReviewStubAgent:

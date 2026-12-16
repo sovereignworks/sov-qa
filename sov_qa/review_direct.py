@@ -36,12 +36,20 @@ from .review import (
     _FILE_LINE_RE,
     REVIEW_CHECK_NAME,
     SKILLS_DIR,
-    _changed_lines_by_file,
-    _finding_in_rereview_scope,
+    _build_architect_decision,
+    _check_round_preconditions,
+    _finalize_round_outcome,
     _load_ledger,
+    _load_strict_r2_delta,
+    _load_task_entry,
+    _max_rounds_for_profile,
     _norm_ref_path,
+    _persist_escalation,
+    _resolve_task_key,
     _retryable_result,
+    _review_file_lock,
     _save_ledger,
+    _scope_r2_seats,
     parse_verdict_json,
 )
 
@@ -184,10 +192,11 @@ def _direct_prompt(
     if prior_sha and incremental_files is not None:
         prior_txt = "\n".join(f"- {f}" for f in (prior_findings or [])) or "- (none recorded)"
         parts.append(
-            f"\nSCOPED RE-REVIEW MODE (prior rejected SHA: {prior_sha}):\n"
-            f"Inspect ONLY the incremental changes covering: {', '.join(incremental_files) or '(none)'}.\n"
+            f"\nROUND 2 DELTA-ONLY REVIEW — SCOPED RE-REVIEW MODE (NO CUMULATIVE RE-AUDIT; prior reviewed SHA: {prior_sha}):\n"
+            f"Inspect ONLY the exact prior-tree to current-tree delta (`git diff {prior_sha}..{pr['head']['sha']}`) "
+            f"covering: {', '.join(incremental_files) or '(none)'}, plus prior findings and directly affected behavior.\n"
             f"Verify prior findings are resolved:\n{prior_txt}\n"
-            "Do NOT raise new findings on lines untouched since the prior SHA unless a test fails."
+            "Do NOT re-audit untouched lines unless a test fails or a critical failure is observed."
         )
     parts.extend([
         begin_tag,
@@ -201,7 +210,7 @@ def _direct_prompt(
         parts.append(f"PR Diff:\n{diff_text}")
     parts.append(
         f'{end_tag}\nReply ONLY with JSON: {{"verdict": "APPROVE" | "CHANGES_REQUESTED", "summary": "...", '
-        '"findings": [{"issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
+        '"findings": [{"severity": "critical|high|medium|low", "issue": "...", "evidence": "file:line or failing test output / repro"}]}.'
     )
     return "\n".join(parts)
 
@@ -322,36 +331,16 @@ def _run_review_seats(
     return seats, infra_error
 
 
-def _filter_rereview_seats(
-    seats: list[dict], *, changed_lines: dict[str, set[int]], prior_files: set[str]
-) -> bool:
-    for seat in seats:
-        if seat["verdict"] != "CHANGES_REQUESTED":
-            continue
-        in_scope = [
-            f for f in (seat.get("grounded_findings") or [])
-            if _finding_in_rereview_scope(f, changed_lines=changed_lines, prior_files=prior_files)
-        ]
-        if not in_scope:
-            return False
-        seat["grounded_findings"] = in_scope
-        seat["findings"] = in_scope
-    return True
-
-
 def _prepare_rereview_scope(
     gh: GitHubClient, owner: str, short: str, head_sha: str, prev: dict
-) -> tuple[str | None, list[str], dict[str, set[int]] | None, set[str]]:
+) -> tuple[str | None, list[str], dict[str, set[int]] | None, set[str], str]:
     prior_sha = str(prev.get("rejected_sha") or "") or None
     prior_findings = [str(f) for f in (prev.get("findings") or [])]
     prior_files = {_norm_ref_path(p) for f in prior_findings for p, _ in _FILE_LINE_RE.findall(f)}
     if not prior_sha:
-        return None, prior_findings, None, prior_files
-    try:
-        comp = gh.compare_commits(owner, short, prior_sha, head_sha)
-    except Exception:  # noqa: BLE001
-        return None, prior_findings, None, prior_files
-    return prior_sha, prior_findings, (_changed_lines_by_file(comp) if comp else None), prior_files
+        return None, prior_findings, None, prior_files, ""
+    changed, delta_diff = _load_strict_r2_delta(gh, owner, short, prior_sha, head_sha)
+    return prior_sha, prior_findings, changed, prior_files, delta_diff
 
 
 def _collect_policy_paths(patches: list[dict]) -> tuple[list[str], list[str]]:
@@ -361,14 +350,17 @@ def _collect_policy_paths(patches: list[dict]) -> tuple[list[str], list[str]]:
 
 
 def _record_retryable(
-    ledger_file: Path | None, pr_key: str, head_sha: str, reason: str,
+    ledger_file: Path | None, task_key: str, pr_key: str, head_sha: str, reason: str,
     full_repo: str, pr_number: int, clean_author: str, seats: list[dict],
 ) -> dict:
     with _ledger_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
-        entry = dict(ledger.get(pr_key) or {})
+        entry = _load_task_entry(ledger, task_key, pr_key)
         retries = {**dict(entry.get("retryable_by_sha") or {}), head_sha: int((entry.get("retryable_by_sha") or {}).get(head_sha, 0)) + 1}
-        ledger[pr_key] = {**entry, "retryable_by_sha": retries}
+        updated = {**entry, "retryable_by_sha": retries}
+        ledger[task_key] = updated
+        if pr_key != task_key:
+            ledger[pr_key] = updated
         _save_ledger(ledger_file, ledger)
     return _retryable_result(reason, full_repo, pr_number, head_sha, clean_author, seats)
 
@@ -378,8 +370,13 @@ def _record_check_and_ledger(
     gh: GitHubClient,
     owner: str,
     short: str,
+    task_key: str,
     pr_key: str,
+    prev: dict,
     head_sha: str,
+    prior_sha: str | None,
+    round_number: int,
+    max_rounds: int,
     clean_author: str,
     needed: int,
     has_workspace: bool,
@@ -387,10 +384,11 @@ def _record_check_and_ledger(
     approved: bool,
     reviewer_families: list[str],
     ledger_file: Path | None,
+    out_of_scope_critical: list[str],
     advisory_budget_lines: list[str] | None = None,
-) -> None:
+) -> dict:
     summary_lines = [
-        f"Direct PR review (author family: `{clean_author}`, workspace: `{'bwrap-mirror' if has_workspace else 'pr-diff'}`)",
+        f"Direct PR review (author family: `{clean_author}`, round `{round_number}/{max_rounds}`, workspace: `{'bwrap-mirror' if has_workspace else 'pr-diff'}`)",
         f"Required non-author families: `{needed}` | Reviewer families: `{', '.join(reviewer_families)}`",
         *(advisory_budget_lines or []),
         *(
@@ -405,13 +403,11 @@ def _record_check_and_ledger(
         title="Cross-family direct review approved" if approved else "Changes requested",
         summary="\n".join(summary_lines)[:MAX_CHECK_SUMMARY_CHARS],
     )
-    with _ledger_lock(ledger_file):
-        ledger = _load_ledger(ledger_file)
-        if not approved:
-            ledger[pr_key] = {"rejected_sha": head_sha, "attempts": int((ledger.get(pr_key) or {}).get("attempts", 0)) + 1, "findings": all_findings[:25]}
-        else:
-            ledger.pop(pr_key, None)
-        _save_ledger(ledger_file, ledger)
+    return _finalize_round_outcome(
+        ledger_file=ledger_file, task_key=task_key, pr_key=pr_key, prev=prev,
+        head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+        approved=approved, seats=seats, all_findings=all_findings, out_of_scope_critical=out_of_scope_critical,
+    )
 
 
 def _resolve_alias(alias: str | None, needed: int) -> str | None:
@@ -421,14 +417,17 @@ def _resolve_alias(alias: str | None, needed: int) -> str | None:
 
 def _retryable_reason(
     seats: list[dict], *, infra_error: bool, changed_lines: dict[str, set[int]] | None, prior_files: set[str]
-) -> str | None:
+) -> tuple[str | None, list[str]]:
     if infra_error:
-        return "reviewer_infra_failure"
+        return "reviewer_infra_failure", []
     if any(s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True) for s in seats):
-        return "ungrounded_review_findings"
-    if changed_lines is not None and not _filter_rereview_seats(seats, changed_lines=changed_lines, prior_files=prior_files):
-        return "out_of_scope_rereview_findings"
-    return None
+        return "ungrounded_review_findings", []
+    if changed_lines is not None:
+        ok, oos_crit = _scope_r2_seats(seats, changed_lines=changed_lines, prior_files=prior_files)
+        if not ok:
+            return "out_of_scope_rereview_findings", oos_crit
+        return None, oos_crit
+    return None, []
 
 
 def _has_human_gate_approval(
@@ -545,12 +544,45 @@ def _check_direct_tamper_gate(
     return None, advisory_budget_edit
 
 
-def _check_ledger_preconditions(prev: dict, head_sha: str) -> dict | None:
-    if prev.get("rejected_sha") == head_sha:
-        return {"ok": False, "approved": False, "reason": "rework_shopping_blocked", "head_sha": head_sha}
-    if int((prev.get("retryable_by_sha") or {}).get(head_sha, 0)) >= MAX_RETRYABLE_PER_SHA:
-        return {"ok": False, "approved": False, "reason": "retryable_cap_exceeded", "head_sha": head_sha}
-    return None
+def _select_direct_diff(has_workspace: bool, prior_sha: str | None, delta_diff: str, patches: list[dict]) -> tuple[str, list[str]]:
+    if has_workspace:
+        return "", []
+    if prior_sha:
+        return delta_diff, []
+    return _build_complete_diff(patches)
+
+
+def _r2_missing_delta_response(
+    ledger_file: Path | None, task_key: str, pr_key: str, prev: dict,
+    *, head_sha: str, prior_sha: str, round_number: int, max_rounds: int, prior_findings: list[str],
+) -> dict:
+    dec = _build_architect_decision(
+        reason="r2_delta_unavailable", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+        findings=prior_findings, dissent=list(prev.get("dissent_history") or []),
+    )
+    _persist_escalation(ledger_file, task_key, pr_key, prev, dec)
+    return {
+        "ok": False, "approved": False, "reason": "r2_delta_unavailable", "head_sha": head_sha,
+        "prior_sha": prior_sha, "round_number": round_number, "max_rounds": max_rounds,
+        "stop_automatic_calls": True, "escalate_to_architect": True, "next_owner": "architect",
+        "architect_decision": dec, "seats": [],
+    }
+
+
+def _check_direct_round_gate(
+    ledger_file: Path | None, task_key: str, pr_key: str,
+    *, head_sha: str, max_rounds: int, expected_head_sha: str | None,
+) -> tuple[dict, dict | None, int]:
+    with _ledger_lock(ledger_file):
+        prev = _load_task_entry(_load_ledger(ledger_file), task_key, pr_key)
+    pre_err, round_number = _check_round_preconditions(
+        prev, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        max_rounds=max_rounds, expected_head_sha=expected_head_sha, max_retryable=MAX_RETRYABLE_PER_SHA,
+    )
+    if pre_err is not None and pre_err.get("reason") == "review_round_cap_reached" and isinstance(pre_err.get("architect_decision"), dict):
+        _persist_escalation(ledger_file, task_key, pr_key, prev, pre_err["architect_decision"])
+    return prev, pre_err, round_number
 
 
 def review_direct_pr(
@@ -565,11 +597,15 @@ def review_direct_pr(
     ledger_path: str | Path | None = None,
     mirror_root: Path | None = DEFAULT_MIRROR_ROOT,
     candidate_families: tuple[str, ...] = ("anthropic", "openai", "xai", "google", "meta"),
+    task_key: str | None = None,
+    review_profile: str = "standard",
+    expected_head_sha: str | None = None,
 ) -> dict:
-    """Run a read-only cross-family review of a direct PR and stamp sov-qa/review."""
+    """Run a read-only bounded two-round cross-family review of a direct PR and stamp sov-qa/review."""
     clean_author = author_family.strip().lower()
     if clean_author not in CANONICAL_FAMILIES:
         raise ValueError(f"invalid_author_family:{author_family!r}")
+    max_rounds = _max_rounds_for_profile(review_profile)
     owner, short = assert_direct_review_repo(repo_slug, enrolled)
     full_repo = f"{owner}/{short}"
     pr = gh.get_pr(owner, short, pr_number)
@@ -583,47 +619,49 @@ def review_direct_pr(
         return blocked
 
     advisory_budget_lines, budget_telemetry = _format_advisory_budget_lines(mirror_root, short, base_sha, head_sha)
-
     ledger_file = Path(ledger_path) if ledger_path else None
-    pr_key = f"{full_repo}#{pr_number}"
-    with _ledger_lock(ledger_file, scope_name=f"{owner}__{short}__{pr_number}"):
-        with _ledger_lock(ledger_file):
-            prev = dict((_load_ledger(ledger_file)).get(pr_key) or {})
-        if (pre_err := _check_ledger_preconditions(prev, head_sha)) is not None:
+    resolved_task_key, pr_key = _resolve_task_key(full_repo, pr_number, task_key=task_key)
+    with _review_file_lock(ledger_file, scope_name=resolved_task_key, non_blocking=True) as acquired:
+        if not acquired:
+            return {"ok": False, "approved": False, "reason": "duplicate_concurrent_review", "task_key": resolved_task_key, "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}
+        prev, pre_err, round_number = _check_direct_round_gate(
+            ledger_file, resolved_task_key, pr_key, head_sha=head_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+        )
+        if pre_err is not None:
             return pre_err
 
         needed = max(1, required_reviewer_families(policy_paths))
-        prior_sha, prior_findings, changed_lines, prior_files = _prepare_rereview_scope(gh, owner, short, head_sha, prev)
+        prior_sha, prior_findings, changed_lines, prior_files, delta_diff = _prepare_rereview_scope(gh, owner, short, head_sha, prev)
+        if prior_sha and changed_lines is None:
+            return _r2_missing_delta_response(ledger_file, resolved_task_key, pr_key, prev, head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prior_findings=prior_findings)
         has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
-        diff_text, unseen = ("", []) if has_workspace else _build_complete_diff(patches)
+        diff_text, unseen = _select_direct_diff(has_workspace, prior_sha, delta_diff, patches)
         if unseen:
             return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
 
-        inc_files = sorted(changed_lines) if changed_lines is not None else None
         seats, infra_error = _run_review_seats(
             agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
             prompt=_direct_prompt(
                 full_repo, pr, files, load_required_skill(SKILLS_DIR / "review.md"),
-                has_workspace=has_workspace, diff_text=diff_text,
-                prior_sha=prior_sha if inc_files is not None else None,
-                prior_findings=prior_findings,
-                incremental_files=inc_files,
+                has_workspace=has_workspace, diff_text=diff_text, prior_sha=prior_sha, prior_findings=prior_findings,
+                incremental_files=sorted(changed_lines) if changed_lines is not None else None,
                 advisory_budget_lines=advisory_budget_lines,
             ),
             author_family=clean_author, needed=needed, has_workspace=has_workspace,
             primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
         )
-        retry_reason = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_files=prior_files)
+        retry_reason, oos_crit = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_files=prior_files)
         if retry_reason is not None:
-            return _record_retryable(ledger_file, pr_key, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
+            return _record_retryable(ledger_file, resolved_task_key, pr_key, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
 
         reviewer_families = [s["family"] for s in seats if s["family"] and s["family"] != clean_author]
         approved = len(set(reviewer_families)) >= needed and all(s["verdict"] == "APPROVE" for s in seats)
-        _record_check_and_ledger(
-            gh=gh, owner=owner, short=short, pr_key=pr_key, head_sha=head_sha, clean_author=clean_author,
-            needed=needed, has_workspace=has_workspace, seats=seats, approved=approved,
-            reviewer_families=reviewer_families, ledger_file=ledger_file,
-            advisory_budget_lines=advisory_budget_lines,
+        conv = _record_check_and_ledger(
+            gh=gh, owner=owner, short=short, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
+            head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+            clean_author=clean_author, needed=needed, has_workspace=has_workspace, seats=seats,
+            approved=approved, reviewer_families=reviewer_families, ledger_file=ledger_file,
+            out_of_scope_critical=oos_crit, advisory_budget_lines=advisory_budget_lines,
         )
         telemetry = budget_telemetry or {}
         return {
@@ -633,6 +671,7 @@ def review_direct_pr(
             "advisory_budget_edit": advisory_budget_edit,
             "advisory_warnings": telemetry.get("advisory_warnings", []),
             "statement_growth": telemetry.get("statement_growth"),
+            **conv,
         }
 
 
@@ -650,6 +689,9 @@ def main(argv: list[str] | None = None) -> int:
         ("--agent-token-file", {"required": True}),
         ("--ledger-file", {"default": "/var/lib/sovworks/qa/direct_review_ledger.json"}),
         ("--mirror-root", {"default": str(DEFAULT_MIRROR_ROOT)}),
+        ("--task-key", {"default": None}),
+        ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
+        ("--expected-head-sha", {"default": None}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
@@ -664,6 +706,9 @@ def main(argv: list[str] | None = None) -> int:
         alias=args.alias or None,
         ledger_path=args.ledger_file,
         mirror_root=Path(args.mirror_root) if args.mirror_root else None,
+        task_key=args.task_key,
+        review_profile=args.review_profile,
+        expected_head_sha=args.expected_head_sha,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("approved") else (2 if result.get("retryable") else 1)

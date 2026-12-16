@@ -326,7 +326,7 @@ def run_active_sprint(
                         if rev.get("approved"):
                             break
                         last_fail_reason = str(rev.get("reason") or "changes_requested")
-                        if rev.get("retryable") or attempt >= max(1, max_story_attempts):
+                        if rev.get("retryable") or rev.get("stop_automatic_calls") or attempt >= max(1, max_story_attempts):
                             break
                         feedback = _review_feedback(rev)
                 if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:

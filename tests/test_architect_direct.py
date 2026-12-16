@@ -17,48 +17,33 @@ from sov_qa.quality_gate import (
     extract_run_usage,
     split_gate_violations,
 )
-
-
-def _git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
-    return proc.stdout.strip()
+from tests._fixtures import StubAgile, init_product_repo
+from tests._fixtures import run_git as _git
 
 
 def _make_product_repos(root: Path) -> tuple[Path, Path, str]:
-    remote = root / "remote.git"
-    _git(root, "init", "--bare", str(remote))
-    work = root / "seed"
-    work.mkdir()
-    _git(work, "init", "-b", "main")
-    _git(work, "config", "user.name", "Test")
-    _git(work, "config", "user.email", "test@example.com")
-    (work / "sov-program.toml").write_text(
-        'schema_version = 1\n[program]\nname = "demo"\nkind = "service"\nruntime = "python"\n'
-        '[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n',
-        encoding="utf-8",
+    remote, _, base_sha = init_product_repo(
+        root,
+        {
+            "sov-program.toml": (
+                'schema_version = 1\n[program]\nname = "demo"\nkind = "service"\nruntime = "python"\n'
+                '[commands]\ntest = ["python3", "-m", "unittest", "discover", "-s", "tests"]\n'
+            ),
+            "sov_budget.toml": (
+                'schema_version = 1\nmode = "capability_budget"\nbase_statements = 2\n'
+                'per_capability_statements = 0\nmax_file_statements = 2\nmax_func_statements = 2\n'
+                'max_cognitive_complexity = 15\nmax_test_file_lines = 500\nmax_test_lines = 5000\n'
+                'max_inline_blob_lines = 35\nmin_clone_statements = 12\nforbid_multi_stmt_lines = true\n'
+                'capabilities = []\n'
+            ),
+            "app/__init__.py": "",
+            "app/core.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+            "tests/test_core.py": (
+                "import unittest\nfrom app.core import add\n\n\n"
+                "class TestCore(unittest.TestCase):\n    def test_add(self) -> None:\n        self.assertEqual(add(1, 2), 3)\n"
+            ),
+        },
     )
-    (work / "sov_budget.toml").write_text(
-        'schema_version = 1\nmode = "capability_budget"\nbase_statements = 2\n'
-        'per_capability_statements = 0\nmax_file_statements = 2\nmax_func_statements = 2\n'
-        'max_cognitive_complexity = 15\nmax_test_file_lines = 500\nmax_test_lines = 5000\n'
-        'max_inline_blob_lines = 35\nmin_clone_statements = 12\nforbid_multi_stmt_lines = true\n'
-        'capabilities = []\n',
-        encoding="utf-8",
-    )
-    (work / "app").mkdir()
-    (work / "app" / "__init__.py").write_text("", encoding="utf-8")
-    (work / "app" / "core.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
-    (work / "tests").mkdir()
-    (work / "tests" / "test_core.py").write_text(
-        "import unittest\nfrom app.core import add\n\n\n"
-        "class TestCore(unittest.TestCase):\n    def test_add(self) -> None:\n        self.assertEqual(add(1, 2), 3)\n",
-        encoding="utf-8",
-    )
-    _git(work, "add", ".")
-    _git(work, "commit", "-m", "init")
-    _git(work, "remote", "add", "origin", str(remote))
-    _git(work, "push", "-u", "origin", "main")
-    base_sha = _git(work, "rev-parse", "HEAD")
     mirror = root / "mirror.git"
     _git(root, "clone", "--mirror", str(remote), str(mirror))
     return mirror, remote, base_sha
@@ -74,15 +59,8 @@ class _FakeAgent:
         return self._responses.pop(0)
 
 
-class _FakeAgile:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict]] = []
-
-    def rpc(self, op: str, **kwargs: object) -> dict:
-        self.calls.append((op, dict(kwargs)))
-        if op == "request_review":
-            return {"id": "rev-1"}
-        return {"id": f"{op}-1"}
+def _FakeAgile() -> StubAgile:
+    return StubAgile({"request_review": {"id": "rev-1"}}, default={"id": "op-1"})
 
 
 class _FakeGH:
