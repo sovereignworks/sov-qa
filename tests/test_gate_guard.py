@@ -118,7 +118,8 @@ class TestGateTamperGuard(unittest.TestCase):
         self.assertEqual(r2["reason"], "gate_config_self_edit_requires_human_approval")
 
         gh_ok = _ReviewStubGH(head_sha=head_sha, base_sha=stale_sha, patches=patch, reviews=[{"state": "APPROVED", "commit_id": head_sha, "user": {"login": "markcromwell"}}])
-        r3 = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=99, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent(), author_family="google", mirror_root=None)  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as td:
+            r3 = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=99, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent(), author_family="google", ledger_path=Path(td) / "l.json", mirror_root=None)  # type: ignore[arg-type]
         self.assertTrue(r3["approved"])
         self.assertEqual(gh_ok.checks[0]["conclusion"], "success")
 

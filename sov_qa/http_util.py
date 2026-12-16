@@ -233,9 +233,12 @@ class GitHubClient:
         files = [
             {
                 "filename": str(f.get("filename") or ""),
+                "previous_filename": str(f.get("previous_filename") or ""),
                 "patch": str(f.get("patch") or ""),
                 "status": str(f.get("status") or ""),
                 "changes": int(f.get("changes") or 0),
+                **({"additions": int(f["additions"])} if f.get("additions") is not None else {}),
+                **({"deletions": int(f["deletions"])} if f.get("deletions") is not None else {}),
             }
             for f in (raw.get("files") or [])
             if isinstance(f, dict) and f.get("filename")

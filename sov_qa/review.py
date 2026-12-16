@@ -9,7 +9,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -291,8 +290,8 @@ def _retryable_result(
     }
 
 
-def _resolve_ledger_path(ledger_path: str | Path | None) -> Path:
-    """Always resolve a durable review ledger path; never silently disable round-cap enforcement."""
+def _resolve_ledger_path(ledger_path: str | Path | None) -> Path | None:
+    """Resolve a durable review ledger path; return None (fail-closed hold) when no durable path is writable."""
     if ledger_path:
         return Path(ledger_path)
     if (env := os.environ.get("SOV_QA_REVIEW_LEDGER", "").strip()):
@@ -300,7 +299,7 @@ def _resolve_ledger_path(ledger_path: str | Path | None) -> Path:
     prod = Path(DEFAULT_REVIEW_LEDGER_PATH)
     if prod.parent.is_dir() and os.access(prod.parent, os.W_OK):
         return prod
-    return Path(tempfile.gettempdir()) / f"sov_qa_review_ledger_{os.getpid()}.json"
+    return None
 
 
 def _load_ledger(path: Path | None) -> dict:
@@ -391,12 +390,40 @@ def _build_architect_decision(
     }
 
 
+_LEDGER_STATUS_RANK = {"awaiting_architect_decision": 4, "in_progress": 3, "rejected": 2, "approved": 1}
+
+
+def _all_alias_keys(ledger: dict, task_key: str, pr_key: str) -> set[str]:
+    keys = {k for k in (task_key, pr_key) if k}
+    queue = list(keys)
+    while queue:
+        cur = ledger.get(queue.pop())
+        if not isinstance(cur, dict):
+            continue
+        for raw in (cur.get("task_key"), cur.get("pr_key"), *(cur.get("alias_keys") or [])):
+            if isinstance(raw, str) and (clean := raw.strip()) and clean not in keys:
+                keys.add(clean)
+                queue.append(clean)
+    return keys
+
+
+def _entry_rank(entry: dict) -> tuple[int, int, int]:
+    st = str(entry.get("status") or "")
+    stopped = 1 if (st == "awaiting_architect_decision" or isinstance(entry.get("architect_decision"), dict)) else 0
+    rounds = int(entry.get("rounds_completed") or entry.get("attempts") or 0)
+    return (stopped, rounds, _LEDGER_STATUS_RANK.get(st, 0))
+
+
+def _store_aliased_entry(ledger: dict, task_key: str, pr_key: str, entry: dict) -> None:
+    aliases = sorted(_all_alias_keys(ledger, task_key, pr_key))
+    tagged = {**entry, "alias_keys": aliases}
+    for key in aliases:
+        ledger[key] = tagged
+
+
 def _load_task_entry(ledger: dict, task_key: str, pr_key: str) -> dict:
-    entry = ledger.get(task_key)
-    if isinstance(entry, dict):
-        return dict(entry)
-    fallback = ledger.get(pr_key)
-    return dict(fallback) if isinstance(fallback, dict) else {}
+    cands = [e for k in _all_alias_keys(ledger, task_key, pr_key) if isinstance((e := ledger.get(k)), dict)]
+    return dict(max(cands, key=_entry_rank)) if cands else {}
 
 
 def _escalation_block(
@@ -537,15 +564,48 @@ def _is_pure_empty_rename(item: dict) -> bool:
     return str(item.get("status") or "").lower() == "renamed" and int(item.get("changes") or 0) == 0
 
 
+def _patch_counts_match_metadata(patch: str, item: dict) -> bool:
+    added = deleted = 0
+    hunk_seen = False
+    for line in patch.splitlines():
+        if line.startswith("@@ "):
+            hunk_seen = True
+        elif hunk_seen and line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif hunk_seen and line.startswith("-") and not line.startswith("---"):
+            deleted += 1
+    if not hunk_seen:
+        return False
+    reported = int(item.get("changes") or 0)
+    if reported > 0 and (added + deleted) != reported:
+        return False
+    if item.get("additions") is not None and added != int(item["additions"]):
+        return False
+    return not (item.get("deletions") is not None and deleted != int(item["deletions"]))
+
+
+def _format_r2_item_chunk(item: dict) -> str | None:
+    fname = str(item.get("filename") or "").strip()
+    prev = str(item.get("previous_filename") or "").strip()
+    status = str(item.get("status") or "").lower()
+    patch = str(item.get("patch") or "")
+    if not fname or (status == "renamed" and not prev):
+        return None
+    if _is_pure_empty_rename(item):
+        return f"### {fname}\n(renamed from {prev}; 0 line changes)"
+    if not patch.strip() or not _patch_counts_match_metadata(patch, item):
+        return None
+    hdr = f"### {fname} (renamed from {prev})" if status == "renamed" else f"### {fname}"
+    return f"{hdr}\n{patch}"
+
+
 def _collect_r2_patch_chunks(comp: list[dict]) -> list[str] | None:
     chunks: list[str] = []
     for item in comp:
-        fname = str(item.get("filename") or "").strip()
-        patch = str(item.get("patch") or "")
-        if not fname or (not patch.strip() and not _is_pure_empty_rename(item)):
+        chunk = _format_r2_item_chunk(item)
+        if chunk is None:
             return None
-        if patch.strip():
-            chunks.append(f"### {fname}\n{patch}")
+        chunks.append(chunk)
     return chunks
 
 
@@ -671,9 +731,7 @@ def _record_retryable_state(
         retries = {**dict(cur.get("retryable_by_sha") or {}), head_sha: int((cur.get("retryable_by_sha") or {}).get(head_sha, 0)) + 1}
         restored = {k: v for k, v in prev.items() if not k.startswith("in_progress_") and k != "reserved_at"}
         restored["retryable_by_sha"] = retries
-        ledger[task_key] = restored
-        if pr_key != task_key:
-            ledger[pr_key] = restored
+        _store_aliased_entry(ledger, task_key, pr_key, restored)
         _save_ledger(ledger_file, ledger)
 
 
@@ -690,9 +748,7 @@ def _persist_escalation(
             "status": "awaiting_architect_decision",
             "architect_decision": decision,
         }
-        ledger[task_key] = entry
-        if pr_key != task_key:
-            ledger[pr_key] = entry
+        _store_aliased_entry(ledger, task_key, pr_key, entry)
         _save_ledger(ledger_file, ledger)
 
 
@@ -725,9 +781,7 @@ def _write_round_ledger(
         return
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
-        ledger[task_key] = entry
-        if pr_key != task_key:
-            ledger[pr_key] = entry
+        _store_aliased_entry(ledger, task_key, pr_key, entry)
         _save_ledger(ledger_file, ledger)
 
 
@@ -982,6 +1036,11 @@ def review_pr(
 
     ledger_file = _resolve_ledger_path(ledger_path)
     pr_key = f"{full_repo}#{pr_number}"
+    if ledger_file is None:
+        return _escalation_block(
+            "review_ledger_unavailable", task_key=task_key or pr_key, pr_key=pr_key,
+            head_sha=head_sha, prior_sha=None, round_number=0, max_rounds=max_rounds, prev={},
+        )
     # Fast fail-closed check before attestation/model calls when PR key already locked/exhausted/interrupted.
     pre_ledger = _load_ledger(ledger_file)
     fast_prev = _load_task_entry(pre_ledger, task_key or pr_key, pr_key)

@@ -214,6 +214,19 @@ class TestRoutinePRReconciler(unittest.TestCase):
             self.assertEqual(r_race["reason"], "head_sha_changed_during_review")
             self.assertEqual(gh_race.merge_calls, [])
 
+            # Branch turns behind/dirty during review -> refreshed mergeability check blocks merge/queue write!
+            for late_state, want_action in (("behind", "behind_routed"), ("dirty", "conflict_routed")):
+                gh_late = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]})
+                late_routed: list[dict[str, Any]] = []
+
+                def _late_runner(_r: str, _p: int, _f: str, *, _gh: _FakeGH = gh_late, _st: str = late_state) -> dict[str, Any]:
+                    _gh.mergeable_state = _st
+                    _gh.checks_by_sha[SHA1].append(_rev_check("success"))
+                    return {"returncode": 0}
+
+                r_late = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_late, gh_merge=gh_late, review_runner=_late_runner, failure_router=late_routed.append, state_dir=None)
+                self.assertEqual((r_late["ok"], r_late["action"], r_late["merged"], gh_late.merge_calls, len(late_routed)), (False, want_action, False, [], 1), late_state)
+
     def test_dry_run_no_router_dedupe_terminal_ci_and_runner_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)

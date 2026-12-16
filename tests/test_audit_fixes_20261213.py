@@ -186,7 +186,7 @@ class TestAuditFixes20261213(unittest.TestCase):
             _ReviewAgent.assertEqual = self.assertEqual  # type: ignore[attr-defined]
             rev_res = review_pr(
                 repo_slug="sovereignworks/demo", pr_number=5, enrolled=enrolled,
-                gh=rev_gh, agent=_ReviewAgent(),  # type: ignore[arg-type]
+                gh=rev_gh, agent=_ReviewAgent(), ledger_path=Path(td) / "ledger.json",  # type: ignore[arg-type]
             )
             self.assertTrue(rev_res["ok"] and rev_res["approved"], rev_res)
 

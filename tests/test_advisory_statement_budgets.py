@@ -142,7 +142,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             res = review_direct_pr(
                 repo_slug="sovereignworks/sov-canary", pr_number=12,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
-                gh=gh, agent=stub_agent, author_family="google", mirror_root=mirror_root,  # type: ignore[arg-type]
+                gh=gh, agent=stub_agent, author_family="google", ledger_path=root / "ledger.json", mirror_root=mirror_root,  # type: ignore[arg-type]
             )
             self.assertTrue(res["ok"] and res["approved"])
             self.assertTrue(res["advisory_budget_edit"])
@@ -305,7 +305,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
                 repo_slug="sovereignworks/sov-canary", pr_number=3,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
                 gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch),
-                agent=div_agent, author_family="google", mirror_root=mirror_root,  # type: ignore[arg-type]
+                agent=div_agent, author_family="google", ledger_path=root / "l_div.json", mirror_root=mirror_root,  # type: ignore[arg-type]
             )
             self.assertTrue(res_div["ok"] and res_div["approved"])
             self.assertTrue(res_div["advisory_budget_edit"])
@@ -321,7 +321,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
                 repo_slug="sovereignworks/sov-canary", pr_number=4,
                 enrolled={"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)},
                 gh=_StubReviewGH(base_sha=main_tip, head_sha=pr_head, patches=div_patch, by_ref=by_ref, merge_base=base),
-                agent=div_agent, author_family="google", mirror_root=None,  # type: ignore[arg-type]
+                agent=div_agent, author_family="google", ledger_path=root / "l_api.json", mirror_root=None,  # type: ignore[arg-type]
             )
             self.assertTrue(res_api["ok"] and res_api["approved"] and res_api["advisory_budget_edit"])
             by_ref_nomb = {

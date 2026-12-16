@@ -38,6 +38,7 @@ from .review import (
     SKILLS_DIR,
     _build_architect_decision,
     _check_round_preconditions,
+    _escalation_block,
     _extract_prior_scope_lines,
     _finalize_round_outcome,
     _load_ledger,
@@ -639,6 +640,11 @@ def review_direct_pr(
     advisory_budget_lines, budget_telemetry = _format_advisory_budget_lines(mirror_root, short, base_sha, head_sha)
     ledger_file = _resolve_ledger_path(ledger_path)
     resolved_task_key, pr_key = _resolve_task_key(full_repo, pr_number, task_key=task_key)
+    if ledger_file is None:
+        return _escalation_block(
+            "review_ledger_unavailable", task_key=resolved_task_key, pr_key=pr_key,
+            head_sha=head_sha, prior_sha=None, round_number=0, max_rounds=max_rounds, prev={},
+        )
     with _review_file_lock(ledger_file, scope_name=resolved_task_key, non_blocking=True) as acquired:
         if not acquired:
             return {"ok": False, "approved": False, "reason": "duplicate_concurrent_review", "task_key": resolved_task_key, "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -123,12 +124,34 @@ class TestTwoRoundReviewConvergence(unittest.TestCase):
             rc = rdir(7, _StubGH(SHA1, pf), _StubAgent([_ok("Bad", findings=[{"severity": "critical", "blocking": False, "issue": "Auth bypass bug", "evidence": "app.py:10"}])]), Path(td) / "c.json", "t-conf")
             s1 = rdir(9, _StubGH(SHA1, pf), _StubAgent([_rej("R1", [{"severity": "high", "issue": "Prototype defect", "evidence": "app.py:10"}])]), Path(td) / "syn.json", "t-syn", review_profile="synthetic_prototype")
             self.assertEqual((rc["approved"], rc["reason"], len(rc["conflicting_findings"]), s1["max_rounds"], s1["reason"]), (False, "conflicting_severity_adjudication", 1, 1, "synthetic_prototype_round_cap_reached"))
-            # 1. ledger_path=None enforces durable 2-round cap (0 model calls on R3).
-            ag_n = _StubAgent([_rej("R1", [{"severity": "high", "issue": "Missing null guard", "evidence": "app.py:10"}]), _rej("R2", [{"severity": "high", "issue": "Unhandled edge case", "evidence": "app.py:10"}]), _ok()])
-            rdir(41, _StubGH(SHA1, pf), ag_n, None, "t-none-cap")
-            rdir(41, _StubGH(SHA2, pf, compare_files=pf), ag_n, None, "t-none-cap")
-            r3_n = rdir(41, _StubGH(SHA3, pf, compare_files=pf), ag_n, None, "t-none-cap")
-            self.assertEqual((r3_n["reason"], r3_n["stop_automatic_calls"], len(ag_n.calls)), ("awaiting_architect_decision", True, 2))
+            # 1. No PID fallback: ledger_path=None without durable path holds fail-closed (0 calls); SOV_QA_REVIEW_LEDGER persists across calls.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SOV_QA_REVIEW_LEDGER", None)
+                with mock.patch("sov_qa.review.DEFAULT_REVIEW_LEDGER_PATH", str(Path(td) / "missing_dir" / "ledger.json")):
+                    ag_hold = _StubAgent([_ok()])
+                    r_hold = rdir(41, _StubGH(SHA1, pf), ag_hold, None, "t-none-hold")
+                    self.assertEqual((r_hold["reason"], r_hold["stop_automatic_calls"], len(ag_hold.calls), review_mod._resolve_ledger_path(None)), ("review_ledger_unavailable", True, 0, None))
+            env_ledger = str(Path(td) / "durable_env.json")
+            with mock.patch.dict(os.environ, {"SOV_QA_REVIEW_LEDGER": env_ledger}, clear=False):
+                ag_n = _StubAgent([_rej("R1", [{"severity": "high", "issue": "Missing null guard", "evidence": "app.py:10"}]), _rej("R2", [{"severity": "high", "issue": "Unhandled edge case", "evidence": "app.py:10"}]), _ok()])
+                rdir(41, _StubGH(SHA1, pf), ag_n, None, "t-none-cap")
+                rdir(41, _StubGH(SHA2, pf, compare_files=pf), ag_n, None, "t-none-cap")
+                r3_n = rdir(41, _StubGH(SHA3, pf, compare_files=pf), ag_n, None, "t-none-cap")
+                self.assertEqual((r3_n["reason"], r3_n["stop_automatic_calls"], len(ag_n.calls)), ("awaiting_architect_decision", True, 2))
+            # 1b. Alternating story/PR/explicit-task aliases across review_pr and review_direct_pr never permit a 3rd review.
+            al_l = Path(td) / "alias.json"
+            ag_al = _StubAgent([_rej("R1", [{"severity": "high", "issue": "Bug 1", "evidence": "app.py:10"}]), _rej("R2", [{"severity": "high", "issue": "Bug 2", "evidence": "app.py:10"}]), _ok()])
+            review_pr(repo_slug="sovereignworks/sov-canary", pr_number=51, enrolled=ENROLLED, gh=_StubGH(SHA1, pf), agent=ag_al, ledger_path=al_l, task_key="story-alias-51")
+            review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=51, enrolled=ENROLLED, gh=_StubGH(SHA2, pf, compare_files=pf), agent=ag_al, author_family="google", ledger_path=al_l, mirror_root=nm)
+            r_al3 = review_pr(repo_slug="sovereignworks/sov-canary", pr_number=51, enrolled=ENROLLED, gh=_StubGH(SHA3, pf, compare_files=pf), agent=ag_al, ledger_path=al_l, task_key="story-alias-51")
+            r_al4 = rdir(51, _StubGH(SHA3, pf, compare_files=pf), ag_al, al_l, "other-explicit-51")
+            self.assertEqual((r_al3["reason"], r_al4["reason"], len(ag_al.calls)), ("awaiting_architect_decision", "awaiting_architect_decision", 2))
+            # 1c. Partial patches rejected via metadata counts; pure/mixed renames preserve old/new names or hold incomplete.
+            _, _, e_part = review_mod._load_strict_r2_delta(_StubGH(SHA2, [], compare_files=[{"filename": "a.py", "status": "modified", "changes": 8, "patch": "@@ -1,4 +1,4 @@\n-old\n+new"}]), "sovereignworks", "sov-canary", SHA1, SHA2)
+            _, d_ren, e_ren = review_mod._load_strict_r2_delta(_StubGH(SHA2, [], compare_files=[{"filename": "new.py", "previous_filename": "old.py", "status": "renamed", "changes": 0, "patch": ""}]), "sovereignworks", "sov-canary", SHA1, SHA2)
+            _, d_mix, e_mix = review_mod._load_strict_r2_delta(_StubGH(SHA2, [], compare_files=[{"filename": "new.py", "previous_filename": "old.py", "status": "renamed", "changes": 1, "additions": 1, "deletions": 0, "patch": "@@ -1 +1,2 @@\n+x = 1\n"}]), "sovereignworks", "sov-canary", SHA1, SHA2)
+            _, _, e_no_prev = review_mod._load_strict_r2_delta(_StubGH(SHA2, [], compare_files=[{"filename": "new.py", "status": "renamed", "changes": 0, "patch": ""}]), "sovereignworks", "sov-canary", SHA1, SHA2)
+            self.assertEqual((e_part, e_ren, "renamed from old.py" in d_ren and "new.py" in d_ren, e_mix, "renamed from old.py" in d_mix, e_no_prev), ("r2_delta_incomplete", "", True, "", True, "r2_delta_incomplete"))
             # 2. Divergent R2 compare (prior_sha not ancestor) fails closed with 0 calls.
             ld, ag_d = Path(td) / "div.json", _StubAgent([_ok()])
             rdir(42, _StubGH(SHA1, pf), _StubAgent([_rej("R1", [{"severity": "high", "issue": "Missing guard bug", "evidence": "app.py:10"}])]), ld, "t-div")
