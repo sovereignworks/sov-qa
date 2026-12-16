@@ -208,6 +208,42 @@ class TestRoutinePRReconciler(unittest.TestCase):
             self.assertEqual(r_race["reason"], "head_sha_changed_during_review")
             self.assertEqual(gh_race.merge_calls, [])
 
+    def test_dry_run_no_router_dedupe_terminal_ci_and_runner_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("tests", "lint"))
+            gh = _FakeGH(checks_by_sha={SHA1: [_ci_check("tests", "failure"), _ci_check("lint", "success")]})
+            routed: list[dict[str, Any]] = []
+            # Dry run and router=None must NOT record routed=True or suppress later live routing.
+            r_dry = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=routed.append, state_dir=sd, dry_run=True)
+            r_none = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=None, state_dir=sd)
+            self.assertFalse(r_dry["routed"])
+            self.assertFalse(r_none["routed"])
+            self.assertEqual(routed, [])
+            # Live run delivers once; changing failing check name on same SHA deduplicates under ci_failed.
+            r_live1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=routed.append, state_dir=sd)
+            gh.checks_by_sha[SHA1] = [_ci_check("tests", "success"), _ci_check("lint", "failure")]
+            r_live2 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=routed.append, state_dir=sd)
+            self.assertTrue(r_live1["routed"])
+            self.assertFalse(r_live2["routed"])
+            self.assertEqual(len(routed), 1)
+
+            # Terminal non-success conclusions (skipped/neutral/stale) fail closed (never stall as waiting).
+            for conc in ("skipped", "neutral", "stale"):
+                gh_t = _FakeGH(head_sha=SHA2, checks_by_sha={SHA2: [_ci_check("tests", conc), _ci_check("lint", "success")]})
+                rt = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_t, gh_merge=gh_t, state_dir=None)
+                self.assertEqual((rt["ok"], rt["action"]), (False, "ci_failed_routed"), conc)
+
+            # Review runner exception returns structured held dict instead of crashing.
+            gh_ok = _FakeGH(head_sha=SHA2, checks_by_sha={SHA2: [_ci_check("tests", "success"), _ci_check("lint", "success")]})
+
+            def _timeout_runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
+                del repo, pr_num, fam
+                raise TimeoutError("review_timed_out")
+
+            r_to = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_timeout_runner, state_dir=None)
+            self.assertEqual((r_to["ok"], r_to["action"], r_to["reason"]), (False, "held", "review_runner_error:TimeoutError"))
+
 
 if __name__ == "__main__":
     unittest.main()

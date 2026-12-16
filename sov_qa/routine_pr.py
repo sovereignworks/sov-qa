@@ -39,7 +39,6 @@ HOLD_LABELS = frozenset({
     "hold", "do-not-merge", "wip", "needs-human-decision",
     "production-rollout", "paid-run", "policy-change", "permissions-change", "irreversible",
 })
-_FAILED_CI = frozenset({"failure", "cancelled", "timed_out", "action_required", "startup_failure"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,7 +120,7 @@ def _evaluate_ci(checks: list[dict[str, Any]], names: tuple[str, ...], app_id: i
         if latest is None or str(latest.get("status") or "").lower() != "completed":
             pending.append(name)
         elif (conc := str(latest.get("conclusion") or "").lower()) != "success":
-            (failed if conc in _FAILED_CI else pending).append(f"{name}:{conc or 'unknown'}")
+            failed.append(f"{name}:{conc or 'unknown'}")
     return ("failed", failed) if failed else (("pending", pending) if pending else ("success", []))
 
 
@@ -132,15 +131,17 @@ def _res(*, ok: bool, action: str, reason: str, repo: str, pr_number: int, head_
 def _route_failure(
     state: dict[str, Any], router: Callable[[dict[str, Any]], None] | None, target: RoutinePRTarget,
     full_repo: str, head_sha: str, action: str, reason: str, detail: Any,
+    *, dedupe_reason: str | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     routed_map = dict(state.get("routed") or {})
-    rkey = f"{head_sha}:{reason}"
-    if (sent := not bool(routed_map.get(rkey))):
+    rkey = f"{head_sha}:{dedupe_reason or reason}"
+    sent = False
+    if not dry_run and router is not None and not routed_map.get(rkey):
         ts = datetime.datetime.now(datetime.UTC).isoformat()
-        if router is not None:
-            router({"repo": full_repo, "pr_number": target.pr_number, "head_sha": head_sha, "engineering_owner": target.engineering_owner, "reason": reason, "detail": detail, "ts": ts})
+        router({"repo": full_repo, "pr_number": target.pr_number, "head_sha": head_sha, "engineering_owner": target.engineering_owner, "reason": reason, "detail": detail, "ts": ts})
         routed_map[rkey] = ts
         state["routed"] = dict(list(routed_map.items())[-20:])
+        sent = True
     return _res(ok=False, action=action, reason=reason, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, routed=sent, engineering_owner=target.engineering_owner)
 
 
@@ -186,12 +187,12 @@ def _check_protected_gate(
 
 
 def _check_mergeability(
-    pr: dict[str, Any], target: RoutinePRTarget, full_repo: str, head_sha: str, state: dict[str, Any], failure_router: Callable[[dict[str, Any]], None] | None,
+    pr: dict[str, Any], target: RoutinePRTarget, full_repo: str, head_sha: str, state: dict[str, Any], failure_router: Callable[[dict[str, Any]], None] | None, *, dry_run: bool = False,
 ) -> dict[str, Any] | None:
     mstate = str(pr.get("mergeable_state") or "").strip().lower()
     if pr.get("mergeable") is False or mstate in ("dirty", "behind"):
         reason = "branch_behind" if mstate == "behind" else "merge_conflict"
-        return _route_failure(state, failure_router, target, full_repo, head_sha, "behind_routed" if reason == "branch_behind" else "conflict_routed", reason, mstate)
+        return _route_failure(state, failure_router, target, full_repo, head_sha, "behind_routed" if reason == "branch_behind" else "conflict_routed", reason, mstate, dry_run=dry_run)
     return None
 
 
@@ -203,7 +204,10 @@ def _evaluate_review_gate(
     if rev is None:
         if dry_run:
             return checks, _res(ok=True, action="needs_review", reason="dry_run_would_trigger_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-        review_runner(full_repo, target.pr_number, target.author_family)
+        try:
+            review_runner(full_repo, target.pr_number, target.author_family)
+        except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
+            return checks, _res(ok=False, action="held", reason=f"review_runner_error:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
         if validate_sha(str((gh_read.get_pr(owner, short, target.pr_number).get("head") or {}).get("sha") or "")) != head_sha:
             return checks, _res(ok=True, action="waiting", reason="head_sha_changed_during_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
         checks = gh_read.list_check_runs(owner, short, head_sha)
@@ -213,7 +217,7 @@ def _evaluate_review_gate(
     if str(rev.get("status") or "").lower() in ("queued", "in_progress"):
         return checks, _res(ok=True, action="waiting", reason="review_in_flight", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if str(rev.get("conclusion") or "").lower() == "action_required":
-        return checks, _route_failure(state, failure_router, target, full_repo, head_sha, "changes_requested_routed", "changes_requested", str(rev.get("output_summary") or "")[:1000])
+        return checks, _route_failure(state, failure_router, target, full_repo, head_sha, "changes_requested_routed", "changes_requested", str(rev.get("output_summary") or "")[:1000], dry_run=dry_run)
     return checks, None
 
 
@@ -253,14 +257,14 @@ def _reconcile_locked(
     protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, full_repo, head_sha, rev_changed)
     if prot_hold is not None:
         return prot_hold
-    if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router)) is not None:
+    if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router, dry_run=dry_run)) is not None:
         return m_blk
     checks = gh_read.list_check_runs(owner, short, head_sha)
     ci_state, ci_items = _evaluate_ci(checks, ci_checks, target.trusted_ci_app_id)
     if ci_state == "pending":
         return _res(ok=True, action="waiting", reason=f"waiting_for_ci:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, revision_changed=rev_changed)
     if ci_state == "failed":
-        return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items)
+        return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items, dedupe_reason="ci_failed", dry_run=dry_run)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)
     meta = {"protected_files": protected, "human_approved_by": approver, "revision_changed": rev_changed}
     if rev_early is not None:
@@ -290,7 +294,8 @@ def reconcile_routine_pr(
         raw = json.loads(p.read_text(encoding="utf-8")) if (p is not None and p.is_file()) else None
         state = raw if isinstance(raw, dict) else {"last_head_sha": "", "routed": {}, "history": []}
         res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run)
-        _save_state(state_dir, key, state, res)
+        if not dry_run:
+            _save_state(state_dir, key, state, res)
         return res
 
 
