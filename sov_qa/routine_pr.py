@@ -5,6 +5,7 @@ import argparse
 import dataclasses
 import datetime
 import fcntl
+import inspect
 import json
 import os
 import subprocess
@@ -54,6 +55,8 @@ class RoutinePRTarget:
     trusted_ci_app_id: int = GITHUB_ACTIONS_APP_ID
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID
     use_merge_queue: bool = False
+    task_key: str = ""
+    review_profile: str = "standard"
 
 
 def _validate_target(target: RoutinePRTarget) -> tuple[str, ...]:
@@ -61,6 +64,8 @@ def _validate_target(target: RoutinePRTarget) -> tuple[str, ...]:
         raise ValueError(f"invalid_pr_number:{target.pr_number!r}")
     if target.author_family.strip().lower() not in CANONICAL_FAMILIES:
         raise ValueError(f"invalid_author_family:{target.author_family!r}")
+    if target.review_profile not in ("standard", "synthetic_prototype"):
+        raise ValueError(f"invalid_review_profile:{target.review_profile!r}")
     if not str(target.base_ref or "").strip() or target.trusted_ci_app_id < 1 or target.review_app_id < 1:
         raise ValueError("invalid_target_base_or_app_ids")
     checks = tuple(dict.fromkeys(str(c or "").strip() for c in target.required_ci_checks if str(c or "").strip()))
@@ -145,17 +150,83 @@ def _route_failure(
     return _res(ok=False, action=action, reason=reason, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, routed=sent, engineering_owner=target.engineering_owner)
 
 
+def _parse_runner_json(stdout: str) -> dict[str, Any] | None:
+    text = (stdout or "").strip()
+    if "{" not in text:
+        return None
+    dec, pos, last = json.JSONDecoder(), 0, None
+    while (idx := text.find("{", pos)) != -1:
+        try:
+            obj, end = dec.raw_decode(text, idx)
+        except ValueError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict):
+            last = obj
+        pos = max(end, idx + 1)
+    return last
+
+
 def default_review_runner(
     *, review_bin: str = "/usr/local/sbin/sov-qa-review-pr", github_token_file: str = "/etc/sovworks/github_token_review",
     agent_token_file: str = "/etc/sovworks/agent_token_review", timeout_s: float = 600.0,
-) -> Callable[[str, int, str], dict[str, Any]]:
+) -> Callable[..., dict[str, Any]]:
     """Invoke the existing sanctioned read-only sov-qa-review-pr runner (zero new credentials)."""
 
-    def _run(repo: str, pr_number: int, author_family: str) -> dict[str, Any]:
-        proc = subprocess.run([review_bin, "--repo", repo, "--pr", str(pr_number), "--author-family", author_family, "--github-token-file", github_token_file, "--agent-token-file", agent_token_file], capture_output=True, text=True, check=False, timeout=timeout_s)
-        return {"returncode": proc.returncode, "stdout": proc.stdout[-4000:], "stderr": proc.stderr[-2000:]}
+    def _run(
+        repo: str, pr_number: int, author_family: str, *,
+        task_key: str | None = None, expected_head_sha: str | None = None, review_profile: str = "standard",
+    ) -> dict[str, Any]:
+        cmd = [
+            review_bin, "--repo", repo, "--pr", str(pr_number), "--author-family", author_family,
+            "--github-token-file", github_token_file, "--agent-token-file", agent_token_file,
+            "--review-profile", review_profile,
+        ]
+        if task_key:
+            cmd.extend(["--task-key", task_key])
+        if expected_head_sha:
+            cmd.extend(["--expected-head-sha", expected_head_sha])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)
+        return {"returncode": proc.returncode, "stdout": proc.stdout[-4000:], "stderr": proc.stderr[-2000:], "result": _parse_runner_json(proc.stdout)}
 
     return _run
+
+
+def _invoke_review_runner(
+    runner: Callable[..., dict[str, Any]], full_repo: str, pr_number: int, author_family: str, *,
+    task_key: str, expected_head_sha: str, review_profile: str,
+) -> dict[str, Any]:
+    try:
+        params = inspect.signature(runner).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params, has_varkw = {}, False
+    kw = {k: v for k, v in (("task_key", task_key), ("expected_head_sha", expected_head_sha), ("review_profile", review_profile)) if has_varkw or k in params}
+    return runner(full_repo, pr_number, author_family, **kw)
+
+
+def _route_architect_stop(
+    state: dict[str, Any], router: Callable[[dict[str, Any]], None] | None, target: RoutinePRTarget,
+    full_repo: str, head_sha: str, task_key: str, payload: dict[str, Any], *, dry_run: bool = False,
+) -> dict[str, Any]:
+    reason = str(payload.get("reason") or "architect_decision_required")
+    raw_dec = payload.get("architect_decision")
+    dec = raw_dec if isinstance(raw_dec, dict) else {"next_owner": "architect", "reason": reason, "task_key": task_key, "head_sha": head_sha, "stop_automatic_calls": True}
+    routed_map = dict(state.get("routed") or {})
+    rkey, sent = f"{task_key}:architect_hold", False
+    if not dry_run and router is not None and not routed_map.get(rkey):
+        ts = datetime.datetime.now(datetime.UTC).isoformat()
+        router({"repo": full_repo, "pr_number": target.pr_number, "head_sha": head_sha, "next_owner": "architect", "reason": reason, "architect_decision": dec, "ts": ts})
+        routed_map[rkey] = ts
+        state["routed"] = dict(list(routed_map.items())[-20:])
+        sent = True
+    if not dry_run:
+        state["architect_hold"] = {"task_key": task_key, "head_sha": head_sha, "reason": reason, "architect_decision": dec}
+    return _res(
+        ok=False, action="architect_decision_routed", reason=reason, repo=full_repo, pr_number=target.pr_number,
+        head_sha=head_sha, routed=sent, next_owner="architect", stop_automatic_calls=True,
+        escalate_to_architect=True, architect_decision=dec,
+    )
 
 
 def _check_pr_eligibility(pr: dict[str, Any], target: RoutinePRTarget, full_repo: str) -> dict[str, Any] | None:
@@ -196,22 +267,47 @@ def _check_mergeability(
     return None
 
 
+def _trigger_missing_review(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str, head_sha: str, task_key: str,
+    checks: list[dict[str, Any]], *, review_runner: Callable[..., dict[str, Any]], failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
+    if dry_run:
+        return checks, None, _res(ok=True, action="needs_review", reason="dry_run_would_trigger_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, task_key=task_key)
+    try:
+        run_out = _invoke_review_runner(
+            review_runner, full_repo, target.pr_number, target.author_family,
+            task_key=task_key, expected_head_sha=head_sha, review_profile=target.review_profile,
+        )
+    except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
+        return checks, None, _res(ok=False, action="held", reason=f"review_runner_error:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+    raw_res = run_out.get("result") if isinstance(run_out, dict) else None
+    if not isinstance(raw_res, dict) and isinstance(run_out, dict) and isinstance(run_out.get("stdout"), str):
+        raw_res = _parse_runner_json(run_out["stdout"])
+    parsed: dict[str, Any] = raw_res if isinstance(raw_res, dict) else (run_out if isinstance(run_out, dict) else {})
+    if parsed.get("stop_automatic_calls") or parsed.get("escalate_to_architect"):
+        return checks, None, _route_architect_stop(state, failure_router, target, full_repo, head_sha, task_key, parsed, dry_run=dry_run)
+    if validate_sha(str((gh_read.get_pr(owner, short, target.pr_number).get("head") or {}).get("sha") or "")) != head_sha:
+        return checks, None, _res(ok=True, action="waiting", reason="head_sha_changed_during_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+    checks = gh_read.list_check_runs(owner, short, head_sha)
+    return checks, _latest_check(checks, REVIEW_CHECK_NAME, target.review_app_id), None
+
+
 def _evaluate_review_gate(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str, head_sha: str,
-    checks: list[dict[str, Any]], *, review_runner: Callable[[str, int, str], dict[str, Any]], failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
+    checks: list[dict[str, Any]], *, review_runner: Callable[..., dict[str, Any]], failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    task_key = str(target.task_key or "").strip() or f"{full_repo}#{target.pr_number}"
+    hold = state.get("architect_hold")
+    if isinstance(hold, dict) and hold.get("task_key") == task_key:
+        return checks, _route_architect_stop(state, failure_router, target, full_repo, head_sha, task_key, hold, dry_run=dry_run)
     rev = _latest_check(checks, REVIEW_CHECK_NAME, target.review_app_id)
     if rev is None:
-        if dry_run:
-            return checks, _res(ok=True, action="needs_review", reason="dry_run_would_trigger_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-        try:
-            review_runner(full_repo, target.pr_number, target.author_family)
-        except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
-            return checks, _res(ok=False, action="held", reason=f"review_runner_error:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-        if validate_sha(str((gh_read.get_pr(owner, short, target.pr_number).get("head") or {}).get("sha") or "")) != head_sha:
-            return checks, _res(ok=True, action="waiting", reason="head_sha_changed_during_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-        checks = gh_read.list_check_runs(owner, short, head_sha)
-        rev = _latest_check(checks, REVIEW_CHECK_NAME, target.review_app_id)
+        checks, rev, early = _trigger_missing_review(
+            gh_read, owner, short, target, full_repo, head_sha, task_key, checks,
+            review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run,
+        )
+        if early is not None:
+            return checks, early
     if rev is None:
         return checks, _res(ok=False, action="held", reason="review_check_missing_after_run", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if str(rev.get("status") or "").lower() in ("queued", "in_progress"):
@@ -245,7 +341,7 @@ def _merge_exact_head(
 
 def _reconcile_locked(
     target: RoutinePRTarget, ci_checks: tuple[str, ...], owner: str, short: str, full_repo: str,
-    *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[[str, int, str], dict[str, Any]],
+    *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]],
     failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
 ) -> dict[str, Any]:
     pr = gh_read.get_pr(owner, short, target.pr_number)
@@ -282,7 +378,7 @@ def _reconcile_locked(
 
 def reconcile_routine_pr(
     target: RoutinePRTarget, *, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
-    review_runner: Callable[[str, int, str], dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
+    review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
     state_dir: Path | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Reconcile one explicitly authorized PR through protected-path, CI, review, and non-deploying merge gates."""
@@ -310,11 +406,12 @@ def main(argv: list[str] | None = None) -> int:
         ("--review-bin", {"default": "/usr/local/sbin/sov-qa-review-pr"}), ("--review-github-token-file", {"default": "/etc/sovworks/github_token_review"}),
         ("--review-agent-token-file", {"default": "/etc/sovworks/agent_token_review"}), ("--state-dir", {"default": "/var/lib/sovworks/qa/routine_prs"}),
         ("--use-merge-queue", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
+        ("--task-key", {"default": ""}), ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
     ):
         ap.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = ap.parse_args(argv)
     res = reconcile_routine_pr(
-        RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue)),
+        RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile),
         enrolled=load_direct_review_repos(args.enrolled_repos),
         gh_read=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
         gh_merge=GitHubClient(load_token_file(args.merge_token_file), api_base=args.github_api) if args.merge_token_file else None,

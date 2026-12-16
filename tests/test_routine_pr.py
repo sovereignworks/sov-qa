@@ -1,18 +1,24 @@
 """Unit & integration tests for scoped routine PR review & merge reconciliation (no auto-deploy)."""
 from __future__ import annotations
 
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from sov_qa.review import REVIEW_CHECK_NAME
+from sov_qa.review_direct import review_direct_pr
 from sov_qa.routine_pr import (
     SOVWORKS_REVIEWER_APP_ID,
     RoutinePRTarget,
+    default_review_runner,
     reconcile_routine_pr,
 )
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
+from tests._fixtures import StaticAgent
 from tests._fixtures import StubGitHub as _FakeGH
 
 SHA1 = "1" * 40
@@ -243,6 +249,58 @@ class TestRoutinePRReconciler(unittest.TestCase):
 
             r_to = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_timeout_runner, state_dir=None)
             self.assertEqual((r_to["ok"], r_to["action"], r_to["reason"]), (False, "held", "review_runner_error:TimeoutError"))
+
+    def test_default_review_runner_forwards_two_round_flags_and_parses_json(self) -> None:
+        payload = {"ok": True, "approved": False, "reason": "round_2_needs_more_work", "stop_automatic_calls": True, "escalate_to_architect": True}
+        seen_cmd: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmd.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, stdout="diag log line\n" + json.dumps(payload), stderr="")
+
+        with mock.patch("sov_qa.routine_pr.subprocess.run", side_effect=fake_run):
+            out = default_review_runner()("sovereignworks/sov-agile", 24, "google", task_key="task-routine-24", expected_head_sha=SHA1, review_profile="synthetic_prototype")
+        for tok in ("--task-key", "task-routine-24", "--expected-head-sha", SHA1, "--review-profile", "synthetic_prototype"):
+            self.assertIn(tok, seen_cmd[0])
+        self.assertEqual(out["result"], payload)
+
+    def test_joint_routine_pr_and_two_round_review_stop_propagation_blocks_redispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd, ledger, no_mirror = Path(td) / "state", Path(td) / "ledger.json", Path(td) / "no-m"
+            patch = [{"filename": "src/app.py", "status": "modified", "patch": "@@ -10,2 +10,3 @@\n+x = 1\n"}]
+            gh = _FakeGH(head_sha=SHA1, patches=patch, compare_files=patch, checks_by_sha={SHA1: [_ci_check("test", "success")]})
+            target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test",), task_key="task-joint-24")
+            answers = [
+                {"verdict": "CHANGES_REQUESTED", "summary": "R1 bug", "findings": [{"severity": "high", "issue": "Missing null guard", "evidence": "src/app.py:10"}]},
+                {"verdict": "CHANGES_REQUESTED", "summary": "R2 bug", "findings": [{"severity": "high", "issue": "Edge case still crashes", "evidence": "src/app.py:10"}]},
+            ]
+            agent = StaticAgent(answers[0])
+            runner_calls: list[dict[str, Any]] = []
+            routed: list[dict[str, Any]] = []
+
+            def _joint_runner(repo: str, pr_num: int, fam: str, *, task_key: str | None = None, expected_head_sha: str | None = None, review_profile: str = "standard") -> dict[str, Any]:
+                agent.answer_payload = answers[len(runner_calls)]
+                runner_calls.append({"repo": repo, "pr": pr_num, "task_key": task_key, "head": expected_head_sha, "profile": review_profile})
+                res = review_direct_pr(repo_slug=repo, pr_number=pr_num, enrolled=ENROLLED, gh=gh, agent=agent, author_family=fam, ledger_path=ledger, mirror_root=no_mirror, task_key=task_key, review_profile=review_profile, expected_head_sha=expected_head_sha)  # type: ignore[arg-type]
+                gh.checks_by_sha.setdefault(gh.head_sha, []).append(_rev_check("success" if res.get("approved") else "action_required", cid=30 + len(runner_calls)))
+                return {"returncode": 0 if res.get("approved") else 1, "result": res}
+
+            # Round 1 rejects -> routes once to engineer.
+            r1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_joint_runner, failure_router=routed.append, state_dir=sd)
+            self.assertEqual((r1["action"], r1["routed"], len(runner_calls), runner_calls[0]["task_key"], runner_calls[0]["head"]), ("changes_requested_routed", True, 1, "task-joint-24", SHA1))
+
+            # Round 2 on SHA2 rejects -> review_direct_pr stops + escalates to architect; dry_run/router=None must not poison routing.
+            gh.head_sha = SHA2
+            gh.checks_by_sha[SHA2] = [_ci_check("test", "success")]
+            r2_none = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_joint_runner, failure_router=None, state_dir=sd)
+            self.assertEqual((r2_none["action"], r2_none["next_owner"], r2_none["stop_automatic_calls"], r2_none["escalate_to_architect"], r2_none["routed"], len(runner_calls)), ("architect_decision_routed", "architect", True, True, False, 2))
+            # Dry-run on persisted hold does not call router or runner; live call delivers architect decision once and never re-dispatches!
+            r2_dry = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_joint_runner, failure_router=routed.append, state_dir=sd, dry_run=True)
+            r2_live = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_joint_runner, failure_router=routed.append, state_dir=sd)
+            gh.head_sha = "3" * 40
+            gh.checks_by_sha[gh.head_sha] = [_ci_check("test", "success")]
+            r3_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_joint_runner, failure_router=routed.append, state_dir=sd)
+            self.assertEqual((r2_dry["routed"], r2_live["routed"], r3_hold["action"], r3_hold["routed"], len(runner_calls), len(agent.prompts), len(routed), routed[-1]["next_owner"]), (False, True, "architect_decision_routed", False, 2, 2, 2, "architect"))
 
 
 if __name__ == "__main__":
