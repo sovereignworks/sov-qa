@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from sov_qa import routine_pr as rp
 from sov_qa.http_util import AgileClient, HttpClientError
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.review_direct import review_direct_pr
@@ -20,7 +21,6 @@ from sov_qa.routine_pr import (
     dispatch_routine_pr_event,
     load_routine_assignments,
     reconcile_routine_pr,
-    run_assigned_routine_tick,
 )
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
 from tests._fixtures import JsonHandler, StaticAgent, serve_http
@@ -41,24 +41,18 @@ def _rev_check(conclusion: str = "success", *, status: str = "completed", app_id
 class TestRoutinePRReconciler(unittest.TestCase):
     def test_routine_pr_waits_ci_triggers_review_merges_and_reconciles_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # GitHub reports mergeable_state="blocked" while required sov-qa/review check is missing
             gh = _FakeGH(mergeable_state="blocked", checks_by_sha={SHA1: [_ci_check("test-pg17", "", status="in_progress")]})
-            target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test-pg17",))
-            review_calls: list[tuple[str, int, str]] = []
-
+            target, review_calls = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test-pg17",)), []
             def _runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
                 review_calls.append((repo, pr_num, fam))
                 gh.checks_by_sha[SHA1].append(_rev_check("success"))
                 gh.mergeable_state = "clean"
                 return {"returncode": 0}
-
             r1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r1["ok"], r1["action"], review_calls, gh.merge_calls), (True, "waiting", [], []))
             gh.checks_by_sha[SHA1] = [_ci_check("test-pg17", "success")]
             r2 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r2["ok"], r2["action"], r2["merged"], r2["deploy_skipped"], r2["merge_sha"], review_calls, gh.merge_calls), (True, "merged", True, True, MERGE_SHA, [("sovereignworks/sov-agile", 24, "google")], [("sovereignworks", "sov-agile", 24, SHA1, "squash")]))
             r3 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r3["ok"], r3["action"], r3["merged"], r3["deploy_skipped"], len(gh.merge_calls), len(review_calls)), (True, "already_merged", True, True, 1, 1))
+            self.assertEqual((r1["ok"], r1["action"], r2["ok"], r2["action"], r2["merged"], r2["deploy_skipped"], r2["merge_sha"], r3["ok"], r3["action"], r3["merged"], r3["deploy_skipped"], review_calls, gh.merge_calls), (True, "waiting", True, "merged", True, True, MERGE_SHA, True, "already_merged", True, True, [("sovereignworks/sov-agile", 24, "google")], [("sovereignworks", "sov-agile", 24, SHA1, "squash")]))
 
     def test_protected_paths_hold_without_exact_head_human_approval_and_reevaluate_on_new_sha(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -73,62 +67,38 @@ class TestRoutinePRReconciler(unittest.TestCase):
                 return {"returncode": 0}
 
             r_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r_hold["ok"], r_hold["action"], r_hold["reason"], r_hold["protected_files"]), (False, "held", "protected_path_requires_exact_head_human_approval", ["sov_budget.toml", "tach.toml"]))
-            self.assertEqual(review_calls, [])
-
+            self.assertEqual((r_hold["ok"], r_hold["action"], r_hold["reason"], r_hold["protected_files"], review_calls), (False, "held", "protected_path_requires_exact_head_human_approval", ["sov_budget.toml", "tach.toml"], []))
             # Approval on SHA1 is NOT valid after push to SHA2
             gh.reviews = [{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED"}]
-            gh.head_sha = SHA2
-            gh.checks_by_sha[SHA2] = [_ci_check("test", "success")]
+            gh.head_sha, gh.checks_by_sha[SHA2] = SHA2, [_ci_check("test", "success")]
             r_stale = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertFalse(r_stale["ok"])
-            self.assertEqual(r_stale["action"], "held")
-            self.assertTrue(r_stale["revision_changed"])
-            self.assertEqual(review_calls, [])
-
+            self.assertEqual((r_stale["ok"], r_stale["action"], r_stale["revision_changed"], review_calls), (False, "held", True, []))
             # Exact-head approval on SHA2 unblocks independent review and merge (control: preserved approval merges)
             gh.reviews.append({"commit_id": SHA2, "user": {"login": "markcromwell"}, "state": "APPROVED"})
             r_ok = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertTrue(r_ok["ok"])
-            self.assertEqual(r_ok["action"], "merged")
-            self.assertEqual(r_ok["human_approved_by"], "markcromwell")
-            self.assertEqual(review_calls, [16])
-
+            self.assertEqual((r_ok["ok"], r_ok["action"], r_ok["human_approved_by"], review_calls), (True, "merged", "markcromwell", [16]))
             # Failure case: human approval withdrawn during review -> blocks final merge/queue write and clears approver!
-            gh_wd = _FakeGH(
-                patches=[{"filename": "tach.toml", "patch": "@@ -1 +1 @@"}],
-                reviews=[{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED"}],
-                checks_by_sha={SHA1: [_ci_check("test", "success")]},
-            )
-
+            gh_wd = _FakeGH(patches=[{"filename": "tach.toml", "patch": "@@ -1 +1 @@"}], reviews=[{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED"}], checks_by_sha={SHA1: [_ci_check("test", "success")]})
             def _withdraw_runner(_r: str, _p: int, _f: str) -> dict[str, Any]:
                 gh_wd.reviews.clear()
                 gh_wd.checks_by_sha[SHA1].append(_rev_check("success"))
                 return {"returncode": 0}
-
             r_wd = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_wd, gh_merge=gh_wd, review_runner=_withdraw_runner, state_dir=None)
             self.assertEqual((r_wd["ok"], r_wd["action"], r_wd["reason"], r_wd["merged"], r_wd.get("human_approved_by"), gh_wd.merge_calls), (False, "held", "protected_path_requires_exact_head_human_approval", False, "", []))
 
     def test_changes_requested_routes_once_and_new_revision_reevaluates_to_merge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gh = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]})
-            target = RoutinePRTarget(repo="sovereignworks/sov-control", pr_number=16, required_ci_checks=("test",), engineering_owner="neon")
-            routed: list[dict[str, Any]] = []
-
-            def _runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
-                del repo, pr_num, fam
+            target, routed = RoutinePRTarget(repo="sovereignworks/sov-control", pr_number=16, required_ci_checks=("test",), engineering_owner="neon"), []
+            def _runner(_r: str, _p: int, _f: str) -> dict[str, Any]:
                 verdict = "action_required" if gh.head_sha == SHA1 else "success"
                 gh.checks_by_sha[gh.head_sha].append(_rev_check(verdict, summary="Fix crash recovery"))
                 return {"returncode": 0 if verdict == "success" else 1}
-
             r1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, failure_router=routed.append, state_dir=Path(td))
-            self.assertEqual((r1["ok"], r1["action"], r1["routed"], len(routed), routed[0]["engineering_owner"]), (False, "changes_requested_routed", True, 1, "neon"))
             r2 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, failure_router=routed.append, state_dir=Path(td))
-            self.assertEqual((r2["routed"], len(routed)), (False, 1))
-            gh.head_sha = SHA2
-            gh.checks_by_sha[SHA2] = [_ci_check("test", "success")]
+            gh.head_sha, gh.checks_by_sha[SHA2] = SHA2, [_ci_check("test", "success")]
             r3 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, failure_router=routed.append, state_dir=Path(td))
-            self.assertEqual((r3["ok"], r3["action"], r3["revision_changed"], r3["head_sha"]), (True, "merged", True, SHA2))
+            self.assertEqual((r1["ok"], r1["action"], r1["routed"], r2["routed"], len(routed), routed[0]["engineering_owner"], r3["ok"], r3["action"], r3["revision_changed"], r3["head_sha"]), (False, "changes_requested_routed", True, False, 1, "neon", True, "merged", True, SHA2))
 
     def test_ci_failure_routes_to_engineer_without_running_review(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -147,36 +117,24 @@ class TestRoutinePRReconciler(unittest.TestCase):
             r_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_hold, gh_merge=gh_hold, state_dir=Path(td))
             gh_base = _FakeGH(base_ref="release", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
             r_base = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_base, gh_merge=gh_base, state_dir=Path(td))
-            self.assertEqual((r_spoof["action"], gh_spoof.merge_calls, r_hold["ok"], r_hold["action"], r_base["ok"]), ("waiting", [], False, "held", False))
-            self.assertIn("hold_label_present", r_hold["reason"])
-            self.assertIn("base_ref_mismatch", r_base["reason"])
+            self.assertEqual((r_spoof["action"], gh_spoof.merge_calls, r_hold["ok"], r_hold["action"], "hold_label_present" in r_hold["reason"], r_base["ok"], "base_ref_mismatch" in r_base["reason"]), ("waiting", [], False, "held", True, False, True))
             with self.assertRaises(PermissionError):
                 reconcile_routine_pr(RoutinePRTarget(repo="sovereignworks/unrelated-repo", pr_number=1, required_ci_checks=("test",)), enrolled=ENROLLED, gh_read=gh_base, gh_merge=gh_base, state_dir=Path(td))
 
     def test_merge_conflict_and_head_sha_race_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            gh_dirty = _FakeGH(mergeable=False, mergeable_state="dirty", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
-            target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test",))
-            routed: list[dict[str, Any]] = []
+            gh_dirty, routed, target = _FakeGH(mergeable=False, mergeable_state="dirty", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]}), [], RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test",))
             r_dirty = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_dirty, gh_merge=gh_dirty, failure_router=routed.append, state_dir=Path(td))
-            self.assertEqual((r_dirty["ok"], r_dirty["action"], len(routed), gh_dirty.merge_calls), (False, "conflict_routed", 1, []))
             gh_race = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]})
-            def _racy_runner(_r: str, _p: int, _f: str) -> dict[str, Any]:
-                gh_race.head_sha = SHA2
-                return {"returncode": 0}
-            r_race = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_race, gh_merge=gh_race, review_runner=_racy_runner, state_dir=Path(td))
-            self.assertEqual((r_race["ok"], r_race["action"], r_race["reason"], gh_race.merge_calls), (True, "waiting", "head_sha_changed_during_review", []))
+            r_race = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_race, gh_merge=gh_race, review_runner=lambda *_a: (setattr(gh_race, "head_sha", SHA2), {"returncode": 0})[1], state_dir=Path(td))
+            self.assertEqual((r_dirty["ok"], r_dirty["action"], len(routed), gh_dirty.merge_calls, r_race["ok"], r_race["action"], r_race["reason"], gh_race.merge_calls), (False, "conflict_routed", 1, [], True, "waiting", "head_sha_changed_during_review", []))
 
-            # Branch turns behind/dirty during review -> refreshed mergeability check blocks merge/queue write!
             for late_state, want_action in (("behind", "behind_routed"), ("dirty", "conflict_routed")):
-                gh_late = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]})
-                late_routed: list[dict[str, Any]] = []
-
+                gh_late, late_routed = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]}), []
                 def _late_runner(_r: str, _p: int, _f: str, *, _gh: _FakeGH = gh_late, _st: str = late_state) -> dict[str, Any]:
                     _gh.mergeable_state = _st
                     _gh.checks_by_sha[SHA1].append(_rev_check("success"))
                     return {"returncode": 0}
-
                 r_late = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_late, gh_merge=gh_late, review_runner=_late_runner, failure_router=late_routed.append, state_dir=None)
                 self.assertEqual((r_late["ok"], r_late["action"], r_late["merged"], gh_late.merge_calls, len(late_routed)), (False, want_action, False, [], 1), late_state)
 
@@ -186,49 +144,26 @@ class TestRoutinePRReconciler(unittest.TestCase):
             target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("tests", "lint"))
             gh = _FakeGH(checks_by_sha={SHA1: [_ci_check("tests", "failure"), _ci_check("lint", "success")]})
             routed: list[dict[str, Any]] = []
-            # Dry run and router=None must NOT record routed=True or suppress later live routing.
             r_dry = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=routed.append, state_dir=sd, dry_run=True)
             r_none = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=None, state_dir=sd)
-            self.assertFalse(r_dry["routed"])
-            self.assertFalse(r_none["routed"])
-            self.assertEqual(routed, [])
-            # Live run delivers once; changing failing check name on same SHA deduplicates under ci_failed.
+            self.assertEqual((r_dry["routed"], r_none["routed"], routed), (False, False, []))
             r_live1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=routed.append, state_dir=sd)
             gh.checks_by_sha[SHA1] = [_ci_check("tests", "success"), _ci_check("lint", "failure")]
             r_live2 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, failure_router=routed.append, state_dir=sd)
-            self.assertTrue(r_live1["routed"])
-            self.assertFalse(r_live2["routed"])
-            self.assertEqual(len(routed), 1)
-
-            # Terminal non-success conclusions (skipped/neutral/stale) fail closed (never stall as waiting).
+            self.assertEqual((r_live1["routed"], r_live2["routed"], len(routed)), (True, False, 1))
             for conc in ("skipped", "neutral", "stale"):
                 gh_t = _FakeGH(head_sha=SHA2, checks_by_sha={SHA2: [_ci_check("tests", conc), _ci_check("lint", "success")]})
                 rt = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_t, gh_merge=gh_t, state_dir=None)
                 self.assertEqual((rt["ok"], rt["action"]), (False, "ci_failed_routed"), conc)
-
-            # Review runner exception returns structured held dict instead of crashing.
             gh_ok = _FakeGH(head_sha=SHA2, checks_by_sha={SHA2: [_ci_check("tests", "success"), _ci_check("lint", "success")]})
-
-            def _timeout_runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
-                del repo, pr_num, fam
-                raise TimeoutError("review_timed_out")
-
-            r_to = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_timeout_runner, state_dir=None)
+            r_to = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=lambda *_a: (_ for _ in ()).throw(TimeoutError("review_timed_out")), state_dir=None)
             self.assertEqual((r_to["ok"], r_to["action"], r_to["reason"]), (False, "held", "review_runner_error:TimeoutError"))
 
     def test_default_review_runner_forwards_two_round_flags_and_parses_json(self) -> None:
-        payload = {"ok": True, "approved": False, "reason": "round_2_needs_more_work", "stop_automatic_calls": True, "escalate_to_architect": True}
-        seen_cmd: list[list[str]] = []
-
-        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            seen_cmd.append(list(cmd))
-            return subprocess.CompletedProcess(cmd, 1, stdout="diag log line\n" + json.dumps(payload), stderr="")
-
-        with mock.patch("sov_qa.routine_pr.subprocess.run", side_effect=fake_run):
+        payload, seen_cmd = {"ok": True, "approved": False, "reason": "round_2_needs_more_work", "stop_automatic_calls": True, "escalate_to_architect": True}, []
+        with mock.patch("sov_qa.routine_pr.subprocess.run", side_effect=lambda cmd, **_kw: (seen_cmd.append(list(cmd)), subprocess.CompletedProcess(cmd, 1, stdout="diag log line\n" + json.dumps(payload), stderr=""))[1]):
             out = default_review_runner()("sovereignworks/sov-agile", 24, "google", task_key="task-routine-24", expected_head_sha=SHA1, review_profile="synthetic_prototype")
-        for tok in ("--task-key", "task-routine-24", "--expected-head-sha", SHA1, "--review-profile", "synthetic_prototype"):
-            self.assertIn(tok, seen_cmd[0])
-        self.assertEqual(out["result"], payload)
+        self.assertEqual((all(t in seen_cmd[0] for t in ("--task-key", "task-routine-24", "--expected-head-sha", SHA1, "--review-profile", "synthetic_prototype")), out["result"]), (True, payload))
 
     def test_joint_routine_pr_and_two_round_review_stop_propagation_blocks_redispatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -302,18 +237,60 @@ class TestRoutinePRReconciler(unittest.TestCase):
             self.assertEqual(rpcs[-1]["args"].get("sender_id"), "sovworks-review")
             empty_p, tick_p, tick_sd = Path(td) / "empty.json", Path(td) / "tick.json", Path(td) / "tick_state"
             empty_p.write_text(json.dumps({"assignments": []}), encoding="utf-8")
-            t_empty = run_assigned_routine_tick(assignments_path=empty_p, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=tick_sd)
+            t_empty = rp.run_assigned_routine_tick(assignments_path=empty_p, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=tick_sd)
             tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]}]}), encoding="utf-8")
-            t1, t2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd), run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            t1, t2 = rp.run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd), rp.run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
             gh_el = _FakeGH(draft=True, base_ref="release", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
-            t_d1 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            t_d1 = rp.run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
             gh_el.draft = False
-            t_d2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            t_d2 = rp.run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
             gh_el.base_ref = "main"
-            t_d3 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            t_d3 = rp.run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
             tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"], "enabled": False}]}), encoding="utf-8")
-            t_rb = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            t_rb = rp.run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
             self.assertEqual((t_empty["action"], t_empty["processed"], t1["results"][0]["action"], t2["results"][0]["action"], t2["results"][0]["reconciler_invoked"], t_d1["results"][0]["reason"], t_d2["results"][0]["reason"], t_d3["results"][0]["action"], t_rb["action"]), ("noop", 0, "held", "duplicate_event_ignored", False, "pr_is_draft", "base_ref_mismatch:release!=main", "merged", "noop"))
+
+    def test_merge_ready_delegation_consumer_security_and_replay_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rev_sd, mrg_sd, apath = Path(td) / "rev", Path(td) / "mrg", Path(td) / "assignments.json"
+            apath.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-qa", "pr_number": 110, "required_ci_checks": ["test"]}]}), encoding="utf-8")
+            store: dict[str, dict[str, Any]] = {}
+            posted_args, replies = [], []
+            class _AgileSrv(JsonHandler):
+                def do_POST(self) -> None:
+                    op, args = (req := self.read_json())["op"], req["args"]
+                    if op == "post_handoff":
+                        posted_args.append(args)
+                        hid = f"h-{len(posted_args)}"
+                        store[hid] = {"id": hid, "sender_id": "sovworks-review", "recipient": args["recipient"], "ref_id": args["ref_id"], "status": "open", "body": args["body"]}
+                        self.send_json(200, {"ok": True, "result": store[hid]})
+                    elif op == "list_handoffs":
+                        self.send_json(200, {"ok": True, "result": [h for h in store.values() if h["status"] == args.get("status", "open") and h["ref_id"] == args.get("ref_id")]})
+                    else:
+                        replies.append(args)
+                        store[args["handoff_id"]]["status"] = args["status"]
+                        self.send_json(200, {"ok": True, "result": store[args["handoff_id"]]})
+            _, agile_url = serve_http(_AgileSrv, self)
+            agile = AgileClient("tok", base_url=agile_url)
+            gh = _FakeGH(head_sha=SHA1, checks_by_sha={SHA1: [_ci_check("test", "success", cid=11), _rev_check("success", cid=22)]})
+            mr_not = rp.agile_merge_ready_notifier(agile)
+            t1 = rp.run_assigned_routine_tick(assignments_path=apath, enrolled=ENROLLED, gh_read=gh, gh_merge=None, merge_ready_notifier=mr_not, state_dir=rev_sd)
+            t2 = rp.run_assigned_routine_tick(assignments_path=apath, enrolled=ENROLLED, gh_read=gh, gh_merge=None, merge_ready_notifier=mr_not, state_dir=rev_sd)
+            t3 = dispatch_routine_pr_event({"event_id": "e-diff", "repo": "sovereignworks/sov-qa", "pr_number": 110}, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=None, merge_ready_notifier=mr_not, state_dir=rev_sd)
+            self.assertEqual((t1["results"][0]["action"], t1["results"][0]["merge_ready_notified"], t2["results"][0]["action"], t3["action"], t3["merge_ready_notified"], len(posted_args), "sender_id" in posted_args[0]), ("merge_ready_delegated", True, "duplicate_event_ignored", "merge_ready_already_delegated", False, 1, False))
+            h1 = dict(store["h-1"])
+            r_spoof = rp.reconcile_merge_ready_handoff({**h1, "sender_id": "evil"}, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=agile, state_dir=mrg_sd)
+            r_revoked = rp.reconcile_merge_ready_handoff({**h1, "id": "h-rev"}, assignments={}, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=None, state_dir=mrg_sd)
+            gh.head_sha = SHA2
+            r_stale = rp.reconcile_merge_ready_handoff({**h1, "id": "h-stale"}, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=None, state_dir=mrg_sd)
+            gh.head_sha, gh.checks_by_sha[SHA1] = SHA1, [_ci_check("test", "success")]
+            r_norev = rp.reconcile_merge_ready_handoff({**h1, "id": "h-norev"}, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=None, state_dir=mrg_sd)
+            self.assertEqual((r_spoof["reason"], r_revoked["reason"], r_stale["reason"], r_norev["reason"], len(gh.merge_calls)), ("untrusted_handoff_sender:evil", "unassigned_or_revoked_target", "stale_head_sha", "review_check_missing_after_run", 0))
+            gh.checks_by_sha[SHA1] = [_ci_check("test", "success", cid=11), _rev_check("success", cid=22)]
+            c1 = rp.consume_merge_ready_handoffs(assignments_path=apath, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=agile, state_dir=mrg_sd, handoff_id="h-1")
+            c2 = rp.consume_merge_ready_handoffs(assignments_path=apath, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=agile, state_dir=mrg_sd, handoff_id="h-1")
+            r_restart = rp.reconcile_merge_ready_handoff(h1, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=None, state_dir=Path(td) / "fresh_after_restart")
+            self.assertEqual((c1["results"][0]["action"], c1["results"][0]["merged"], c1["results"][0]["handoff_replied"], c2["action"], r_restart["action"], len(gh.merge_calls), len(replies), store["h-1"]["status"], rp.MERGE_READY_REF_ID), ("merged", True, True, "duplicate_handoff_ignored", "already_merged", 1, 1, "replied", "qa-routine-merge-ready"))
 
 
 if __name__ == "__main__":
