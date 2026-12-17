@@ -276,7 +276,9 @@ def _parse_pyproject_gates(text: str | None) -> dict[str, Any] | None:
 
 
 def pyproject_gate_sections_equal(text_a: str | None, text_b: str | None) -> bool:
-    """Return True iff both pyproject.toml texts parse cleanly and have identical gate tool sections."""
+    """Return True iff both pyproject.toml texts are present, parse cleanly, and have identical gate tool sections."""
+    if text_a is None or text_b is None:
+        return False
     ga, gb = _parse_pyproject_gates(text_a), _parse_pyproject_gates(text_b)
     return ga is not None and gb is not None and ga == gb
 

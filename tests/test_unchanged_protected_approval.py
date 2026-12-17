@@ -9,14 +9,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from sov_qa import policy
+from sov_qa import policy, routine_pr
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.review_direct import resolve_pr_human_gate_approver, review_direct_pr
-from sov_qa.routine_pr import (
-    SOVWORKS_REVIEWER_APP_ID,
-    RoutinePRTarget,
-    reconcile_routine_pr,
-)
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
 from tests._fixtures import StaticAgent, StubGitHub, commit_file, json_server, run_git
 
@@ -85,8 +80,8 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
     def test_direct_review_and_routine_merge_enforce_unchanged_protected_content_and_current_head_checks(self) -> None:
         cmp_ok = {(BASE_A, APPR_A): {"status": "ahead", "merge_base_sha": BASE_A, "files": []}, (BASE_A, HEAD_A): {"status": "ahead", "merge_base_sha": BASE_A, "files": []}, (APPR_A, HEAD_A): {"status": "ahead", "merge_base_sha": APPR_A, "files": [{"filename": "app.py", "previous_filename": "", "status": "modified"}]}}
         revs_ok = [{"state": "APPROVED", "commit_id": APPR_A, "user": {"login": "markcromwell"}}]
-        checks_ok = {HEAD_A: [{"id": 1, "name": "gate-guard", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"}, {"id": 2, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"}, {"id": 3, "name": REVIEW_CHECK_NAME, "app_id": SOVWORKS_REVIEWER_APP_ID, "status": "completed", "conclusion": "success"}]}
-        target = RoutinePRTarget(repo="sovereignworks/demo", pr_number=7, required_ci_checks=("gate-guard", "test"))
+        checks_ok = {HEAD_A: [{"id": 1, "name": "gate-guard", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"}, {"id": 2, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"}, {"id": 3, "name": REVIEW_CHECK_NAME, "app_id": routine_pr.SOVWORKS_REVIEWER_APP_ID, "status": "completed", "conclusion": "success"}]}
+        target = routine_pr.RoutinePRTarget(repo="sovereignworks/demo", pr_number=7, required_ci_checks=("gate-guard", "test"))
         with tempfile.TemporaryDirectory() as td:
             # 1. Direct review reuses unrevoked prior approval (including version-only pyproject.toml) AND still runs current-head reviewer
             gh_rev, ag = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_ok), StaticAgent({"verdict": "APPROVE", "summary": "ok", "findings": []})
@@ -94,12 +89,13 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
             self.assertTrue(res_rev["approved"] and len(ag.prompts) == 1)
             cmp_pyp = {**cmp_ok, (APPR_A, HEAD_A): {"status": "ahead", "merge_base_sha": APPR_A, "files": [{"filename": "pyproject.toml", "previous_filename": "", "status": "modified"}]}}
             py_a, py_b, py_bad = '[project]\nversion = "0.1.0"\n[tool.ruff]\nline-length = 100\n', '[project]\nversion = "0.2.0"\n[tool.ruff]\nline-length = 100\n', '[project]\nversion = "0.2.0"\n[tool.ruff]\nline-length = 240\n'
-            gh_py_ok = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_pyp, by_ref={APPR_A: py_a, HEAD_A: py_b})
-            gh_py_bad = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_pyp, by_ref={APPR_A: py_a, HEAD_A: py_bad})
-            self.assertEqual((resolve_pr_human_gate_approver(gh_py_ok, "sovereignworks", "demo", gh_py_ok.get_pr("sovereignworks", "demo", 7), HEAD_A), resolve_pr_human_gate_approver(gh_py_bad, "sovereignworks", "demo", gh_py_bad.get_pr("sovereignworks", "demo", 7), HEAD_A)), ("markcromwell", ""))
+            self.assertFalse(any(policy.pyproject_gate_sections_equal(a, b) for a, b in ((None, None), (None, ""), ("", None))))
+            for ref_map, exp in (({APPR_A: py_a, HEAD_A: py_b}, "markcromwell"), ({APPR_A: py_a, HEAD_A: py_bad}, ""), ({}, "")):
+                gh_py = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_pyp, by_ref=ref_map)
+                self.assertEqual(resolve_pr_human_gate_approver(gh_py, "sovereignworks", "demo", gh_py.get_pr("sovereignworks", "demo", 7), HEAD_A), exp)
             # 2. Routine PR reconciler merges automatically on unchanged protected content + green current-head checks
             gh_m = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, checks_by_sha=checks_ok, compare_map=cmp_ok)
-            res_m = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_m, gh_merge=gh_m, state_dir=None)  # type: ignore[arg-type]
+            res_m = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_m, gh_merge=gh_m, state_dir=None)  # type: ignore[arg-type]
             self.assertTrue(res_m["ok"] and res_m["merged"] and res_m["human_approved_by"] == "markcromwell")
             # 3. Changed protected content, revoked approval, stale base, diverged history, and 300-file truncation ALL fail closed (0 calls / 0 merges)
             bad_cases = (
@@ -113,6 +109,6 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
                 gh_bad = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs, checks_by_sha=checks_ok, compare_map=cmap)
                 ag_bad = StaticAgent({"verdict": "APPROVE", "summary": "ok", "findings": []})
                 r_bad = review_direct_pr(repo_slug="sovereignworks/demo", pr_number=7, enrolled=ENROLLED, gh=gh_bad, agent=ag_bad, author_family="google", ledger_path=Path(td) / f"{label}.json", mirror_root=None)  # type: ignore[arg-type]
-                m_bad = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_bad, gh_merge=gh_bad, state_dir=None)  # type: ignore[arg-type]
+                m_bad = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_bad, gh_merge=gh_bad, state_dir=None)  # type: ignore[arg-type]
                 self.assertEqual((r_bad["approved"], len(ag_bad.prompts), m_bad["merged"], m_bad["action"]), (False, 0, False, "held"), label)
                 self.assertEqual(resolve_pr_human_gate_approver(gh_bad, "sovereignworks", "demo", gh_bad.get_pr("sovereignworks", "demo", 7), HEAD_A), "", label)
