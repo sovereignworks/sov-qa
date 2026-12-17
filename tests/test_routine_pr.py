@@ -297,7 +297,9 @@ class TestRoutinePRReconciler(unittest.TestCase):
             r_403a = dispatch_routine_pr_event({"event_id": "e3", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
             r_403b = dispatch_routine_pr_event({"event_id": "e4", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
             trig = json.loads((sd / "_trigger_state.json").read_text(encoding="utf-8"))
-            self.assertEqual((r_403a["reason"], r_403a["architect_ci_notified"], r_403b["architect_ci_notified"], len(rpcs), rpcs[0]["op"], rpcs[0]["args"]["recipient"], trig["targets"]["sovereignworks/sov-control#16"]["action"]), ("ci_rerun_refused:403", True, False, 1, "post_handoff", "sovworks_architect", "held"))
+            self.assertEqual((r_403a["reason"], r_403a["architect_ci_notified"], r_403b["architect_ci_notified"], len(rpcs), rpcs[0]["op"], rpcs[0]["args"]["recipient"], "sender_id" in rpcs[0]["args"], trig["targets"]["sovereignworks/sov-control#16"]["action"]), ("ci_rerun_refused:403", True, False, 1, "post_handoff", "sovworks_architect", False, "held"))
+            agile_architect_ci_notifier(AgileClient("tok", base_url=agile_url), sender_id="sovworks-review")({"repo": "sovereignworks/sov-qa", "pr_number": 106, "head_sha": SHA1, "run_id": 701, "reason": "ci_rerun_refused:403", "event_id": "e5"})
+            self.assertEqual(rpcs[-1]["args"].get("sender_id"), "sovworks-review")
             empty_p, tick_p, tick_sd = Path(td) / "empty.json", Path(td) / "tick.json", Path(td) / "tick_state"
             empty_p.write_text(json.dumps({"assignments": []}), encoding="utf-8")
             t_empty = run_assigned_routine_tick(assignments_path=empty_p, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=tick_sd)

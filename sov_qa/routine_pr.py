@@ -542,14 +542,17 @@ def load_routine_assignments(path: Path | str) -> dict[tuple[str, int], RoutineP
 
 
 def agile_architect_ci_notifier(
-    agile: AgileClient, *, sender_id: str = "neon", recipient: str = "sovworks_architect", ref_id: str = "qa-routine-pr",
+    agile: AgileClient, *, sender_id: str | None = None, recipient: str = "sovworks_architect", ref_id: str = "qa-routine-pr",
 ) -> Callable[[dict[str, Any]], None]:
     """Build a durable Architect stale-CI rerun notifier over existing sov-agile handoff access."""
+    extra = {"sender_id": s} if (s := str(sender_id or "").strip()) else {}
+
     def _notify(evt: dict[str, Any]) -> None:
         agile.rpc(
-            "post_handoff", sender_id=sender_id, recipient=recipient, ref_id=ref_id, needs_human_approval=False,
+            "post_handoff", recipient=recipient, ref_id=ref_id, needs_human_approval=False,
             topic=f"Routine QA · stale CI rerun needed · {evt['repo']}#{evt['pr_number']} ({str(evt['head_sha'])[:8]})",
             body=f"Routine PR trigger hit `{evt['reason']}` on `{evt['repo']}#{evt['pr_number']}` (head `{evt['head_sha']}`, workflow run `{evt['run_id']}`, event `{evt['event_id']}`). Existing factory App token lacks `actions:write`; please rerun failed jobs once verified.",
+            **extra,
         )
     return _notify
 
