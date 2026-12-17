@@ -18,12 +18,14 @@ from .http_util import (
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     find_gate_tamper_paths,
+    git_unchanged_protected_approval,
     is_advisory_budget_only_toml_diff,
     is_workflow_only_gate_edit,
-    latest_human_gate_approver,
+    latest_unrevoked_human_approval,
     load_required_skill,
     owner_workflow_push_approver,
     parse_repo_slug,
+    pyproject_gate_sections_equal,
     read_git_regular_file,
     required_reviewer_families,
     resolve_merge_base,
@@ -415,10 +417,95 @@ def _retryable_reason(
     return None, [], []
 
 
-def _has_human_gate_approval(
-    gh: GitHubClient, owner: str, short: str, pr: dict, head_sha: str, tampered: list[str],
+def _same_pr_repo(pr: dict) -> bool:
+    h_repo = str(((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").strip().lower()
+    b_repo = str(((pr.get("base") or {}).get("repo") or {}).get("full_name") or "").strip().lower()
+    return bool(h_repo and b_repo and h_repo == b_repo)
+
+
+def _is_single_modified_file(files: list[dict], target_low: str) -> bool:
+    matches = [
+        it for it in files
+        if str(it.get("filename") or "").replace("\\", "/").lstrip("/").lower() == target_low
+        or str(it.get("previous_filename") or "").replace("\\", "/").lstrip("/").lower() == target_low
+    ]
+    return len(matches) == 1 and matches[0].get("status") == "modified" and not matches[0].get("previous_filename")
+
+
+def _can_exempt_modified_file(
+    gh: GitHubClient, owner: str, short: str, approved_sha: str, head_sha: str, files: list[dict], target_low: str, check_fn,
 ) -> bool:
-    if latest_human_gate_approver(gh.list_pr_reviews(owner, short, int(pr["number"])), head_sha):
+    return (
+        _is_single_modified_file(files, target_low)
+        and hasattr(gh, "get_file_content")
+        and bool(check_fn(gh.get_file_content(owner, short, target_low, ref=approved_sha), gh.get_file_content(owner, short, target_low, ref=head_sha)))
+    )
+
+
+def _compare_protected_delta_clean(
+    gh: GitHubClient, owner: str, short: str, approved_sha: str, head_sha: str, files: list[dict],
+) -> bool:
+    if len(files) >= 300:
+        return False
+    paths = [p for it in files for p in (str(it.get("filename") or ""), str(it.get("previous_filename") or "")) if p]
+    tampered = set(find_gate_tamper_paths(files))
+    for p in paths:
+        norm = p.replace("\\", "/").lstrip("/")
+        if norm.lower().startswith(".github/"):
+            tampered.add(norm)
+    if "pyproject.toml:gate_config" in tampered and _can_exempt_modified_file(gh, owner, short, approved_sha, head_sha, files, "pyproject.toml", pyproject_gate_sections_equal):
+        tampered.discard("pyproject.toml:gate_config")
+    if "sov_budget.toml" in tampered and _can_exempt_modified_file(gh, owner, short, approved_sha, head_sha, files, "sov_budget.toml", is_advisory_budget_only_toml_diff):
+        tampered.discard("sov_budget.toml")
+    return not tampered
+
+
+def _compare_unchanged_protected(
+    gh: GitHubClient, owner: str, short: str, base_sha: str, approved_sha: str, head: str,
+) -> bool:
+    if not hasattr(gh, "compare_commits_meta"):
+        return False
+    try:
+        m_ba = gh.compare_commits_meta(owner, short, base_sha, approved_sha)
+        m_bh = gh.compare_commits_meta(owner, short, base_sha, head)
+        m_ah = gh.compare_commits_meta(owner, short, approved_sha, head)
+    except Exception:  # noqa: BLE001
+        return False
+    if m_ba.get("merge_base_sha") != base_sha or m_bh.get("merge_base_sha") != base_sha:
+        return False
+    if m_ah.get("status") not in ("ahead", "identical") or m_ah.get("merge_base_sha") != approved_sha:
+        return False
+    return _compare_protected_delta_clean(gh, owner, short, approved_sha, head, list(m_ah.get("files") or []))
+
+
+def resolve_pr_human_gate_approver(
+    gh: GitHubClient,
+    owner: str,
+    short: str,
+    pr: dict,
+    head_sha: str,
+    *,
+    mirror_root: Path | None = None,
+    reviews: list[dict] | None = None,
+) -> str:
+    """Return unrevoked human approver for exact head SHA or unchanged protected content on same PR and base."""
+    all_reviews = reviews if reviews is not None else gh.list_pr_reviews(owner, short, int(pr["number"]))
+    login, approved_sha = latest_unrevoked_human_approval(all_reviews)
+    head = head_sha.strip().lower()
+    if not login or approved_sha == head:
+        return login
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip().lower()
+    if not (_same_pr_repo(pr) and len(base_sha) == 40):
+        return ""
+    if mirror_root is not None and all(_mirror_has_commit(mirror_root, short, s) for s in (base_sha, approved_sha, head)):
+        return git_unchanged_protected_approval(mirror_root / f"{short}.git", base_sha, head, all_reviews)
+    return login if _compare_unchanged_protected(gh, owner, short, base_sha, approved_sha, head) else ""
+
+
+def _has_human_gate_approval(
+    gh: GitHubClient, owner: str, short: str, pr: dict, head_sha: str, tampered: list[str], *, mirror_root: Path | None = None,
+) -> bool:
+    if resolve_pr_human_gate_approver(gh, owner, short, pr, head_sha, mirror_root=mirror_root):
         return True
     if not is_workflow_only_gate_edit(tampered):
         return False
@@ -522,7 +609,7 @@ def _check_direct_tamper_gate(
     tampered, advisory_budget_edit = _filter_advisory_budget_tamper(
         gh, owner, short, pr, head_sha, patches, mirror_root, raw_tampered,
     )
-    if tampered and not _has_human_gate_approval(gh, owner, short, pr, head_sha, tampered):
+    if tampered and not _has_human_gate_approval(gh, owner, short, pr, head_sha, tampered, mirror_root=mirror_root):
         summary = f"Gate/budget/CI config self-edit blocked (requires @markcromwell approval on `{head_sha[:12]}`): {', '.join(tampered)}"
         gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Gate config self-edit requires human approval", summary=summary)
         return {"ok": False, "approved": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit

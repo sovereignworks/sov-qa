@@ -263,28 +263,152 @@ def github_pr_owner_workflow_actor(
         return ""
 
 
+def _parse_pyproject_gates(text: str | None) -> dict[str, Any] | None:
+    if text is None or not text.strip():
+        return {}
+    try:
+        tools = tomllib.loads(text).get("tool") or {}
+    except tomllib.TOMLDecodeError:
+        return None
+    if not isinstance(tools, dict):
+        return None
+    return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
+
+
+def pyproject_gate_sections_equal(text_a: str | None, text_b: str | None) -> bool:
+    """Return True iff both pyproject.toml texts are present, parse cleanly, and have identical gate tool sections."""
+    if text_a is None or text_b is None:
+        return False
+    ga, gb = _parse_pyproject_gates(text_a), _parse_pyproject_gates(text_b)
+    return ga is not None and gb is not None and ga == gb
+
+
 def _load_git_pyproject_gates(root: Path, ref: str) -> dict[str, Any]:
     proc = subprocess.run(["git", "show", f"{ref}:pyproject.toml"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
     if proc.returncode != 0 or not proc.stdout.strip():
         return {}
-    try:
-        tools = tomllib.loads(proc.stdout).get("tool") or {}
-    except tomllib.TOMLDecodeError:
-        return {"__invalid_toml__": proc.stdout}
-    return {k: tools.get(k) for k in PYPROJECT_GATE_KEYS if k in tools}
+    parsed = _parse_pyproject_gates(proc.stdout)
+    return {"__invalid_toml__": proc.stdout} if parsed is None else parsed
+
+
+def _is_hex_sha(val: Any) -> bool:
+    s = str(val or "").strip().lower()
+    return len(s) == 40 and all(c in "0123456789abcdef" for c in s)
+
+
+def latest_unrevoked_human_approval(reviews: list[Any]) -> tuple[str, str]:
+    """Return (login, approved_sha) iff a human gate approver's latest PR-wide review is APPROVED."""
+    latest: dict[str, tuple[str, str]] = {}
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        login = _login(rev.get("user"))
+        state = str(rev.get("state") or "").upper()
+        if login in HUMAN_GATE_APPROVERS and state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[login] = (state, str(rev.get("commit_id") or "").strip().lower())
+    for login, (state, commit_id) in latest.items():
+        if state == "APPROVED" and _is_hex_sha(commit_id):
+            return login, commit_id
+    return "", ""
 
 
 def latest_human_gate_approver(reviews: list[Any], sha: str) -> str:
-    """Return human approver login iff their latest non-comment review on exact head sha is APPROVED."""
-    latest = {
-        login: state
-        for rev in reviews
-        if isinstance(rev, dict)
-        and rev.get("commit_id") == sha
-        and (login := str((rev.get("user") or {}).get("login") or "").strip().lower()) in HUMAN_GATE_APPROVERS
-        and (state := str(rev.get("state") or "").upper()) in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
-    }
-    return next((u for u, st in latest.items() if st == "APPROVED"), "")
+    """Return human approver login iff their latest unrevoked review is APPROVED on exact head sha."""
+    target = sha.strip().lower()
+    login, approved_sha = latest_unrevoked_human_approval(reviews)
+    return login if (login and approved_sha == target) else ""
+
+
+def _resolve_git_commit(root: Path, ref: str) -> str:
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    sha = proc.stdout.strip().lower()
+    return sha if (proc.returncode == 0 and _is_hex_sha(sha)) else ""
+
+
+def _protected_paths_with_github(paths: list[str]) -> list[str]:
+    found = set(find_gate_tamper_paths(paths))
+    for raw in paths:
+        norm = raw.replace("\\", "/").lstrip("/")
+        if norm.lower().startswith(".github/"):
+            found.add(norm)
+    return sorted(found)
+
+
+def _git_diff_name_status_z(root: Path, *diff_args: str) -> list[tuple[str, list[str]]] | None:
+    """Run NUL-delimited unquoted git diff --name-status (handles non-ASCII, spaces, renames)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "-z", "--name-status", *diff_args],
+            cwd=str(root), capture_output=True, text=True, check=False, timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    tokens = proc.stdout.split("\x00")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    rows: list[tuple[str, list[str]]] = []
+    idx = 0
+    while idx < len(tokens):
+        status = tokens[idx]
+        need = 2 if status[:1] in ("R", "C") else 1
+        if idx + need >= len(tokens):
+            return None
+        rows.append((status, tokens[idx + 1 : idx + 1 + need]))
+        idx += 1 + need
+    return rows
+
+
+def _git_protected_delta_paths(root: Path, ref_a: str, ref_b: str) -> list[str] | None:
+    """Return protected paths changed between ref_a and ref_b (two-dot exact tree diff), or None on error."""
+    rows = _git_diff_name_status_z(root, ref_a, ref_b)
+    if rows is None:
+        return None
+    paths = [p for _, ps in rows for p in ps]
+    tampered = [p for p in _protected_paths_with_github(paths) if p != "pyproject.toml:gate_config"]
+    if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and _load_git_pyproject_gates(root, ref_a) != _load_git_pyproject_gates(root, ref_b):
+        tampered.append("pyproject.toml:gate_config")
+    if "sov_budget.toml" in tampered:
+        b_rows = [(st, ps) for st, ps in rows if any(p.replace("\\", "/").lstrip("/").lower() == "sov_budget.toml" for p in ps)]
+        if (
+            len(b_rows) == 1
+            and b_rows[0][0] == "M"
+            and b_rows[0][1] == ["sov_budget.toml"]
+            and is_advisory_budget_only_toml_diff(read_git_regular_file(root, ref_a, "sov_budget.toml"), read_git_regular_file(root, ref_b, "sov_budget.toml"))
+        ):
+            tampered = [p for p in tampered if p != "sov_budget.toml"]
+    return sorted(set(tampered))
+
+
+def git_unchanged_protected_approval(
+    root: Path, base_sha: str, head_sha: str, reviews: list[Any], *, base_ref: str = "",
+) -> str:
+    """Return unrevoked human approver iff approved exact head or an ancestor on same unmoved base with unchanged protected content."""
+    login, approved_sha = latest_unrevoked_human_approval(reviews)
+    head = head_sha.strip().lower()
+    if not login:
+        return ""
+    if approved_sha == head:
+        return login
+    base = base_sha.strip().lower()
+    if not (_is_hex_sha(base) and _is_hex_sha(head)):
+        return ""
+    if base_ref and _resolve_git_commit(root, base_ref) != base:
+        return ""
+    if not _resolve_git_commit(root, approved_sha):
+        return ""
+    if resolve_merge_base(root, base, approved_sha, strict=True) != base:
+        return ""
+    if resolve_merge_base(root, base, head, strict=True) != base:
+        return ""
+    if resolve_merge_base(root, approved_sha, head, strict=True) != approved_sha:
+        return ""
+    delta = _git_protected_delta_paths(root, approved_sha, head)
+    return login if delta == [] else ""
 
 
 def _fetch_pr_reviews(api: str, repo: str, num: int, tok: str) -> list[Any]:
@@ -304,23 +428,23 @@ def _fetch_pr_reviews(api: str, repo: str, num: int, tok: str) -> list[Any]:
     return all_reviews
 
 
-def _load_verified_pr_ref(ev_path: str, root: Path | None, head_ref: str) -> tuple[int, str] | None:
+def _load_verified_pr_ref(ev_path: str, root: Path | None, head_ref: str) -> tuple[int, str, str, bool] | None:
     pr = json.loads(Path(ev_path).read_text(encoding="utf-8")).get("pull_request") or {}
     num = int(pr.get("number") or 0)
     head = pr.get("head") or {}
     sha = str(head.get("sha") or "").strip().lower()
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip().lower()
-    if not (num and len(sha) == 40):
+    if not (num and _is_hex_sha(sha)):
         return None
     if root is not None and not _head_matches_pr_sha(root, head_ref, sha, base_sha):
         return None
     if head.get("repo") is not None and not _same_pr_repo(pr):
         return None
-    return num, sha
+    return num, sha, base_sha, _same_pr_repo(pr)
 
 
-def github_pr_human_approver(root: Path | None = None, head_ref: str = "HEAD") -> str:
-    """Return approved human login when running in GitHub Actions PR with an exact-SHA approval."""
+def github_pr_human_approver(root: Path | None = None, head_ref: str = "HEAD", *, base_ref: str = "") -> str:
+    """Return unrevoked human approver for exact head SHA or unchanged protected content on same PR and base."""
     tok, repo, ev_path = (os.environ.get(k, "").strip() for k in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH"))
     if not (tok and repo and ev_path and Path(ev_path).is_file()):
         return ""
@@ -328,8 +452,17 @@ def github_pr_human_approver(root: Path | None = None, head_ref: str = "HEAD") -
         pr_ref = _load_verified_pr_ref(ev_path, root, head_ref)
         if pr_ref is None:
             return ""
+        num, sha, base_sha, same_repo = pr_ref
         api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-        return latest_human_gate_approver(_fetch_pr_reviews(api, repo, pr_ref[0], tok), pr_ref[1])
+        reviews = _fetch_pr_reviews(api, repo, num, tok)
+        if (exact := latest_human_gate_approver(reviews, sha)):
+            return exact
+        if root is None or not (same_repo and _is_hex_sha(base_sha)):
+            return ""
+        eff_base = base_ref.strip()
+        if not eff_base and (bref := os.environ.get("GITHUB_BASE_REF", "").strip()) and _resolve_git_commit(root, f"origin/{bref}"):
+            eff_base = f"origin/{bref}"
+        return git_unchanged_protected_approval(root, base_sha, sha, reviews, base_ref=eff_base)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -466,10 +599,9 @@ def check_gate_tamper(
 ) -> dict[str, Any]:
     """Fail closed if git diff base_ref...head_ref modifies gate/budget/quality/CI config without human approval."""
     root = Path(repo_dir).resolve()
-    proc = subprocess.run(["git", "diff", "--name-status", f"{base_ref}...{head_ref}"], cwd=str(root), capture_output=True, text=True, check=False, timeout=30)
-    if proc.returncode != 0:
+    diff_rows = _git_diff_name_status_z(root, f"{base_ref}...{head_ref}")
+    if diff_rows is None:
         return {"ok": False, "reason": "gate_guard_git_diff_failed", "tampered_files": []}
-    diff_rows = [(parts[0], parts[1:]) for ln in proc.stdout.splitlines() if ln.strip() and len(parts := ln.split("\t")) >= 2]
     paths = [p for _, ps in diff_rows for p in ps]
     tampered = [p for p in find_gate_tamper_paths(paths) if p != "pyproject.toml:gate_config"]
     if any(p.replace("\\", "/").lstrip("/").lower() == "pyproject.toml" for p in paths) and _pyproject_gate_changed(root, base_ref, head_ref):
