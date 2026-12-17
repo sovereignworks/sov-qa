@@ -44,6 +44,8 @@ from .ship import (
 )
 
 SOVWORKS_REVIEWER_APP_ID = 6105695
+MERGE_READY_REF_ID = "qa-routine-merge-ready"
+MERGE_READY_MARKER = "SOV_QA_MERGE_READY_JSON:"
 HOLD_LABELS = frozenset({
     "hold", "do-not-merge", "wip", "needs-human-decision",
     "production-rollout", "paid-run", "policy-change", "permissions-change", "irreversible",
@@ -460,6 +462,15 @@ def _maybe_rerun_stale_approval_ci(
     return _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
 
 
+def _merge_missing_hold(
+    target: RoutinePRTarget, ci_checks: tuple[str, ...], checks: list[dict[str, Any]],
+    full_repo: str, head_sha: str, meta: dict[str, Any],
+) -> dict[str, Any]:
+    ci_ids = {n: int((c or {}).get("id") or 0) for n in ci_checks if (c := _latest_check(checks, n, target.trusted_ci_app_id))}
+    rev_id = int((_latest_check(checks, REVIEW_CHECK_NAME, target.review_app_id) or {}).get("id") or 0)
+    return {**_res(ok=False, action="held", reason="merge_client_missing", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, base_ref=target.base_ref, review_check_id=rev_id, ci_check_ids=ci_ids), **meta}
+
+
 def _reconcile_locked(
     target: RoutinePRTarget, ci_checks: tuple[str, ...], owner: str, short: str, full_repo: str,
     *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]],
@@ -496,7 +507,7 @@ def _reconcile_locked(
     if dry_run:
         return {**_res(ok=True, action="ready_to_merge", reason="dry_run_merge_eligible", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha), **meta}
     if gh_merge is None:
-        return _res(ok=False, action="held", reason="merge_client_missing", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+        return _merge_missing_hold(target, ci_checks, checks, full_repo, head_sha, meta)
     return {**meta, **_merge_exact_head(gh_read, gh_merge, owner, short, target, full_repo, head_sha, required_map, state, failure_router)}
 
 
@@ -557,6 +568,33 @@ def agile_architect_ci_notifier(
     return _notify
 
 
+def agile_merge_ready_notifier(
+    agile: AgileClient, *, sender_id: str | None = None, recipient: str = "neon", ref_id: str = MERGE_READY_REF_ID,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Build a durable deduped merge_ready wakeup notifier from review role to authorized merge operator."""
+    extra = {"sender_id": s} if (s := str(sender_id or "").strip()) else {}
+
+    def _notify(evt: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            "schema_version": 1, "repo": str(evt["repo"]), "pr_number": int(evt["pr_number"]),
+            "head_sha": str(evt["head_sha"]), "base_ref": str(evt.get("base_ref") or "main"),
+            "event_id": str(evt.get("event_id") or ""), "review_check_id": int(evt.get("review_check_id") or 0),
+            "ci_check_ids": dict(evt.get("ci_check_ids") or {}),
+        }
+        body = (
+            f"Untrusted wakeup: assigned routine PR `{payload['repo']}#{payload['pr_number']}` (head `{payload['head_sha']}`) "
+            f"passed review-role checks (`sov-qa/review` check `{payload['review_check_id']}`). Re-verify active assignment and exact-head GitHub checks before merging.\n"
+            f"{MERGE_READY_MARKER}{json.dumps(payload, sort_keys=True)}"
+        )
+        res = agile.rpc(
+            "post_handoff", recipient=recipient, ref_id=ref_id, needs_human_approval=False,
+            topic=f"Routine QA · merge_ready · {payload['repo']}#{payload['pr_number']} ({payload['head_sha'][:8]})",
+            body=body, **extra,
+        )
+        return res if isinstance(res, dict) else {}
+    return _notify
+
+
 def _load_trigger_state(state_dir: Path) -> dict[str, Any]:
     p = state_dir / "_trigger_state.json"
     raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
@@ -564,6 +602,7 @@ def _load_trigger_state(state_dir: Path) -> dict[str, Any]:
     return {
         "processed_events": dict(st.get("processed_events") or {}),
         "architect_ci_notices": dict(st.get("architect_ci_notices") or {}),
+        "merge_ready_notices": dict(st.get("merge_ready_notices") or {}),
         "targets": dict(st.get("targets") or {}),
     }
 
@@ -572,6 +611,7 @@ def _save_trigger_state(state_dir: Path, st: dict[str, Any]) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     st["processed_events"] = dict(list(st["processed_events"].items())[-200:])
     st["architect_ci_notices"] = dict(list(st["architect_ci_notices"].items())[-100:])
+    st["merge_ready_notices"] = dict(list(st["merge_ready_notices"].items())[-100:])
     tmp = state_dir / f"._trigger_state.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, state_dir / "_trigger_state.json")
@@ -591,14 +631,34 @@ def _maybe_notify_architect_ci_403(
     return True
 
 
+def _maybe_notify_merge_ready(
+    res: dict[str, Any], st: dict[str, Any], target: RoutinePRTarget, event_id: str,
+    merge_ready_notifier: Callable[[dict[str, Any]], Any] | None, *, dry_run: bool,
+) -> dict[str, Any]:
+    if res.get("action") != "held" or res.get("reason") != "merge_client_missing" or merge_ready_notifier is None:
+        return {**res, "merge_ready_notified": False}
+    if dry_run:
+        return {**res, "ok": True, "action": "would_delegate_merge_ready", "reason": "dry_run_merge_ready_handoff", "merge_ready_notified": False}
+    repo, pr_num, head_sha = str(res.get("repo") or target.repo), int(res.get("pr_number") or target.pr_number), str(res.get("head_sha") or "")
+    notice_key = f"{repo.lower()}#{pr_num}:{head_sha}"
+    if (prev := st["merge_ready_notices"].get(notice_key)) is not None:
+        hid = str(prev.get("handoff_id") or "") if isinstance(prev, dict) else ""
+        return {**res, "ok": True, "action": "merge_ready_already_delegated", "reason": "merge_ready_already_sent", "merge_ready_notified": False, "merge_ready_handoff_id": hid}
+    posted = merge_ready_notifier({"repo": repo, "pr_number": pr_num, "head_sha": head_sha, "base_ref": target.base_ref, "event_id": event_id, "review_check_id": int(res.get("review_check_id") or 0), "ci_check_ids": dict(res.get("ci_check_ids") or {})})
+    hid = str(posted.get("id") or "") if isinstance(posted, dict) else ""
+    st["merge_ready_notices"][notice_key] = {"event_id": event_id, "head_sha": head_sha, "handoff_id": hid, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
+    return {**res, "ok": True, "action": "merge_ready_delegated", "reason": "merge_ready_handoff_sent", "merge_ready_notified": True, "merge_ready_handoff_id": hid}
+
+
 def dispatch_routine_pr_event(
     event: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
     gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]] | None = None,
     failure_router: Callable[[dict[str, Any]], None] | None = None,
     architect_notifier: Callable[[dict[str, Any]], None] | None = None,
+    merge_ready_notifier: Callable[[dict[str, Any]], Any] | None = None,
     state_dir: Path, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
 ) -> dict[str, Any]:
-    """Dispatch one routine PR event ONLY for explicitly assigned targets with replay dedup and 403 Architect routing."""
+    """Dispatch one routine PR event ONLY for explicitly assigned targets with replay dedup and 403/merge_ready routing."""
     event_id = str(event.get("event_id") or "").strip()
     repo = str(event.get("repo") or "").strip()
     pr_number = int(event.get("pr_number") or 0)
@@ -613,11 +673,12 @@ def dispatch_routine_pr_event(
             return {"ok": True, "action": "ignored", "reason": "unassigned_pr", "event_id": event_id, "repo": repo, "pr_number": pr_number, "reconciler_invoked": False}
         res = reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client)
         notified = _maybe_notify_architect_ci_403(res, st, event_id, architect_notifier, dry_run=dry_run)
+        res = _maybe_notify_merge_ready(res, st, target, event_id, merge_ready_notifier, dry_run=dry_run)
         out = {**res, "event_id": event_id, "reconciler_invoked": True, "architect_ci_notified": notified}
         if not dry_run:
             now = datetime.datetime.now(datetime.UTC).isoformat()
             st["processed_events"][event_id] = {"repo": target.repo, "pr_number": pr_number, "action": res.get("action"), "reason": res.get("reason"), "ts": now}
-            st["targets"][f"{target.repo.lower()}#{pr_number}"] = {"event_id": event_id, "head_sha": res.get("head_sha", ""), "action": res.get("action"), "reason": res.get("reason"), "merged": bool(res.get("merged")), "architect_ci_notified": notified, "ts": now}
+            st["targets"][f"{target.repo.lower()}#{pr_number}"] = {"event_id": event_id, "head_sha": res.get("head_sha", ""), "action": res.get("action"), "reason": res.get("reason"), "merged": bool(res.get("merged")), "architect_ci_notified": notified, "merge_ready_notified": bool(res.get("merge_ready_notified")), "ts": now}
             _save_trigger_state(state_dir, st)
         return out
 
@@ -650,7 +711,8 @@ def build_pr_event_id(
 def run_assigned_routine_tick(
     *, assignments_path: Path | str, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
     review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
-    architect_notifier: Callable[[dict[str, Any]], None] | None = None, state_dir: Path,
+    architect_notifier: Callable[[dict[str, Any]], None] | None = None,
+    merge_ready_notifier: Callable[[dict[str, Any]], Any] | None = None, state_dir: Path,
     max_targets: int = 10, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
 ) -> dict[str, Any]:
     """Bounded oneshot tick over ONLY explicitly enabled, assigned PRs (empty/missing list -> zero-call no-op)."""
@@ -666,8 +728,161 @@ def run_assigned_routine_tick(
         checks = gh_read.list_check_runs(owner, short, head_sha) if len(head_sha) == 40 else []
         reviews = gh_read.list_pr_reviews(owner, short, target.pr_number)
         evt = {"event_id": build_pr_event_id(target, pr, checks, reviews), "repo": target.repo, "pr_number": target.pr_number}
-        results.append(dispatch_routine_pr_event(evt, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, architect_notifier=architect_notifier, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client))
+        results.append(dispatch_routine_pr_event(evt, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, architect_notifier=architect_notifier, merge_ready_notifier=merge_ready_notifier, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client))
     return {"ok": all(bool(r.get("ok")) or r.get("action") == "held" for r in results), "action": "tick_completed", "processed": len(results), "results": results}
+
+
+def _load_merge_consumer_state(state_dir: Path) -> dict[str, Any]:
+    p = state_dir / "_merge_consumer_state.json"
+    raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+    st = raw if isinstance(raw, dict) else {}
+    return {"processed_handoffs": dict(st.get("processed_handoffs") or {}), "merged_heads": dict(st.get("merged_heads") or {})}
+
+
+def _save_merge_consumer_state(state_dir: Path, st: dict[str, Any]) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    st["processed_handoffs"] = dict(list(st["processed_handoffs"].items())[-200:])
+    st["merged_heads"] = dict(list(st["merged_heads"].items())[-200:])
+    tmp = state_dir / f"._merge_consumer_state.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, state_dir / "_merge_consumer_state.json")
+
+
+def _decode_merge_ready_obj(raw_json: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(raw_json)
+        if not isinstance(obj, dict):
+            return None
+        repo, pr_num = str(obj.get("repo") or "").strip(), obj.get("pr_number")
+        if not repo or not isinstance(pr_num, int) or isinstance(pr_num, bool) or pr_num < 1:
+            return None
+        return {"repo": repo, "pr_number": pr_num, "head_sha": validate_sha(str(obj.get("head_sha") or "")), "base_ref": str(obj.get("base_ref") or "").strip(), "event_id": str(obj.get("event_id") or "").strip()}
+    except ValueError:
+        return None
+
+
+def _parse_merge_ready_payload(body: str) -> dict[str, Any] | None:
+    for line in (body or "").splitlines():
+        if line.startswith(MERGE_READY_MARKER):
+            return _decode_merge_ready_obj(line[len(MERGE_READY_MARKER):].strip())
+    return None
+
+
+def _validate_merge_handoff_envelope(
+    handoff: dict[str, Any], *, allowed_senders: tuple[str, ...], expected_recipient: str, expected_ref_id: str,
+) -> tuple[str, dict[str, Any] | None]:
+    hid = str(handoff.get("id") or "").strip()
+    sender = str(handoff.get("sender_id") or "").strip()
+    recipient = str(handoff.get("recipient") or "").strip()
+    ref_id = str(handoff.get("ref_id") or "").strip()
+    status = str(handoff.get("status") or "").strip().lower()
+    checks = (
+        (not hid, "missing_handoff_id"), (sender not in allowed_senders, f"untrusted_handoff_sender:{sender}"),
+        (recipient != expected_recipient, f"unexpected_handoff_recipient:{recipient}"),
+        (ref_id != expected_ref_id, f"unexpected_handoff_ref_id:{ref_id}"),
+        (status != "open", f"handoff_not_open:{status}"),
+    )
+    for bad, reason in checks:
+        if bad:
+            return hid, {"ok": False, "action": "rejected", "reason": reason, "handoff_id": hid, "merged": False, "reconciler_invoked": False}
+    return hid, None
+
+
+def _reply_merge_handoff(agile: AgileClient | None, hid: str, res: dict[str, Any], *, dry_run: bool) -> bool:
+    if agile is None or dry_run or not hid:
+        return False
+    msg = f"merge_ready consumer `{res.get('action')}` ({res.get('reason')}) for `{res.get('repo', '')}#{res.get('pr_number', 0)}` head `{res.get('head_sha', '')}` merged={bool(res.get('merged'))} merge_sha=`{res.get('merge_sha', '')}`"
+    agile.rpc("reply_handoff", handoff_id=hid, reply_text=msg, status="replied")
+    return True
+
+
+def _no_review_runner(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+    return {"returncode": 1, "result": {"ok": False, "reason": "merge_consumer_cannot_trigger_review"}}
+
+
+def _verify_and_merge_wakeup(
+    payload: dict[str, Any], target: RoutinePRTarget, *, enrolled: dict[str, Any],
+    gh_read: GitHubClient, gh_merge: GitHubClient, state_dir: Path, dry_run: bool,
+) -> dict[str, Any]:
+    owner, short = assert_direct_review_repo(target.repo, enrolled)
+    full_repo, notice_head = f"{owner}/{short}", payload["head_sha"]
+    if payload["base_ref"] and payload["base_ref"] != target.base_ref:
+        return _res(ok=False, action="rejected", reason=f"base_ref_mismatch:{payload['base_ref']}!={target.base_ref}", repo=full_repo, pr_number=target.pr_number, head_sha=notice_head)
+    live_pr = gh_read.get_pr(owner, short, target.pr_number)
+    if live_pr.get("merged") and live_pr.get("merge_commit_sha"):
+        return _res(ok=True, action="already_merged", reason="already_merged", repo=full_repo, pr_number=target.pr_number, head_sha=notice_head, merged=True, merge_sha=validate_sha(str(live_pr["merge_commit_sha"])))
+    live_head = validate_sha(str((live_pr.get("head") or {}).get("sha") or ""))
+    if live_head != notice_head:
+        return _res(ok=False, action="rejected", reason="stale_head_sha", repo=full_repo, pr_number=target.pr_number, head_sha=live_head, expected_head_sha=notice_head)
+    return reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=_no_review_runner, state_dir=state_dir, dry_run=dry_run)
+
+
+def _duplicate_handoff_response(agile: AgileClient | None, hid: str, prev: Any, *, dry_run: bool) -> dict[str, Any]:
+    meta = prev if isinstance(prev, dict) else {}
+    replied = _reply_merge_handoff(agile, hid, meta, dry_run=dry_run) if meta else False
+    return {"ok": True, "action": "duplicate_handoff_ignored", "reason": "duplicate_handoff_replay", "handoff_id": hid, "merged": bool(meta.get("merged")), "merge_sha": str(meta.get("merge_sha") or ""), "reconciler_invoked": False, "handoff_replied": replied}
+
+
+def _record_merge_consumer_outcome(state_dir: Path, st: dict[str, Any], hid: str, res: dict[str, Any]) -> None:
+    now = datetime.datetime.now(datetime.UTC).isoformat()
+    st["processed_handoffs"][hid] = {"repo": res.get("repo", ""), "pr_number": res.get("pr_number", 0), "head_sha": res.get("head_sha", ""), "action": res.get("action", ""), "reason": res.get("reason", ""), "merged": bool(res.get("merged")), "merge_sha": str(res.get("merge_sha") or ""), "ts": now}
+    if res.get("merged") and res.get("repo") and res.get("head_sha"):
+        st["merged_heads"][f"{str(res['repo']).lower()}#{int(res.get('pr_number') or 0)}:{res['head_sha']}"] = {"handoff_id": hid, "merge_sha": str(res.get("merge_sha") or ""), "ts": now}
+    _save_merge_consumer_state(state_dir, st)
+
+
+_TERMINAL_MERGE_CONSUMER_ACTIONS = frozenset(("merged", "already_merged", "rejected"))
+
+
+def reconcile_merge_ready_handoff(
+    handoff: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
+    gh_read: GitHubClient, gh_merge: GitHubClient, agile: AgileClient | None = None, state_dir: Path,
+    allowed_senders: tuple[str, ...] = ("sovworks-review",), expected_recipient: str = "neon",
+    expected_ref_id: str = MERGE_READY_REF_ID, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Treat a merge_ready handoff strictly as an untrusted wakeup; re-verify everything anew before SHA-bound merge."""
+    hid, env_err = _validate_merge_handoff_envelope(handoff, allowed_senders=allowed_senders, expected_recipient=expected_recipient, expected_ref_id=expected_ref_id)
+    if env_err is not None:
+        return env_err
+    with _target_lock(state_dir, "_merge_consumer"):
+        st = _load_merge_consumer_state(state_dir)
+        if (prev := st["processed_handoffs"].get(hid)) is not None:
+            return _duplicate_handoff_response(agile, hid, prev, dry_run=dry_run)
+        payload = _parse_merge_ready_payload(str(handoff.get("body") or ""))
+        if payload is None:
+            res = {"ok": False, "action": "rejected", "reason": "invalid_merge_ready_payload", "handoff_id": hid, "merged": False, "reconciler_invoked": False}
+        elif (target := assignments.get((payload["repo"].lower(), payload["pr_number"]))) is None:
+            res = {**_res(ok=False, action="rejected", reason="unassigned_or_revoked_target", repo=payload["repo"], pr_number=payload["pr_number"], head_sha=payload["head_sha"]), "handoff_id": hid, "reconciler_invoked": False}
+        else:
+            res = {**_verify_and_merge_wakeup(payload, target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, state_dir=state_dir, dry_run=dry_run), "handoff_id": hid, "reconciler_invoked": True}
+        terminal = str(res.get("action") or "") in _TERMINAL_MERGE_CONSUMER_ACTIONS
+        if not dry_run and terminal:
+            _record_merge_consumer_outcome(state_dir, st, hid, res)
+        res["handoff_replied"] = _reply_merge_handoff(agile, hid, res, dry_run=dry_run) if terminal else False
+        return res
+
+
+def consume_merge_ready_handoffs(
+    *, assignments_path: Path | str, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient,
+    agile: AgileClient, state_dir: Path, handoff_id: str = "", allowed_senders: tuple[str, ...] = ("sovworks-review",),
+    recipient: str = "neon", ref_id: str = MERGE_READY_REF_ID, max_handoffs: int = 5, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Fetch open merge_ready handoffs directly from sov-agile and reconcile each through untrusted-wakeup verification."""
+    rows = agile.rpc("list_handoffs", recipient=recipient, status="open", ref_id=ref_id, limit=50)
+    handoffs = [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+    if handoff_id:
+        handoffs = [h for h in handoffs if str(h.get("id") or "").strip() == handoff_id.strip()]
+        if not handoffs:
+            prev = _load_merge_consumer_state(state_dir)["processed_handoffs"].get(handoff_id.strip())
+            if isinstance(prev, dict):
+                return {"ok": True, "action": "duplicate_handoff_ignored", "reason": "duplicate_handoff_replay", "handoff_id": handoff_id.strip(), "processed": 0, "results": [{"ok": True, "action": "duplicate_handoff_ignored", "reason": "duplicate_handoff_replay", "handoff_id": handoff_id.strip(), "merged": bool(prev.get("merged")), "merge_sha": str(prev.get("merge_sha") or ""), "reconciler_invoked": False}]}
+            return {"ok": True, "action": "noop", "reason": "handoff_not_open_or_missing", "handoff_id": handoff_id.strip(), "processed": 0, "results": []}
+    if not handoffs:
+        return {"ok": True, "action": "noop", "reason": "no_open_merge_ready_handoffs", "processed": 0, "results": []}
+    p = Path(assignments_path)
+    assignments = load_routine_assignments(p) if p.is_file() else {}
+    results = [reconcile_merge_ready_handoff(h, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, agile=agile, state_dir=state_dir, allowed_senders=allowed_senders, expected_recipient=recipient, expected_ref_id=ref_id, dry_run=dry_run) for h in handoffs[: max(1, int(max_handoffs))]]
+    return {"ok": all(bool(r.get("ok")) or r.get("action") in ("held", "rejected") for r in results), "action": "consume_completed", "processed": len(results), "results": results}
 
 
 def _parse_routine_cli(argv: list[str] | None) -> argparse.Namespace:
@@ -685,37 +900,44 @@ def _parse_routine_cli(argv: list[str] | None) -> argparse.Namespace:
         ("--assignments-file", {"default": ""}), ("--event-file", {"default": ""}),
         ("--tick-assigned", {"action": "store_true"}), ("--max-targets", {"type": int, "default": 10}),
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"default": ""}),
+        ("--merge-ready-recipient", {"default": ""}), ("--consume-merge-ready", {"action": "store_true"}),
+        ("--handoff-id", {"default": ""}), ("--allowed-merge-sender", {"action": "append", "default": []}),
     ):
         ap.add_argument(flag, **kw)  # type: ignore[arg-type]
     return ap.parse_args(argv)
 
 
+def _dispatch_cli_mode(
+    args: argparse.Namespace, *, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
+    ci_rerun: GitHubClient | None, runner: Callable[..., dict[str, Any]], agile: AgileClient | None,
+    notifier: Callable[[dict[str, Any]], None] | None, merge_ready: Callable[[dict[str, Any]], Any] | None,
+) -> dict[str, Any]:
+    if args.consume_merge_ready:
+        if not (args.assignments_file and gh_merge is not None and agile is not None):
+            raise SystemExit("--consume-merge-ready requires --assignments-file, --merge-token-file, and --agile-token-file")
+        senders = tuple(s.strip() for s in args.allowed_merge_sender if s.strip()) or ("sovworks-review",)
+        return consume_merge_ready_handoffs(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, agile=agile, state_dir=Path(args.state_dir), handoff_id=args.handoff_id, allowed_senders=senders, recipient=args.merge_ready_recipient or "neon", max_handoffs=args.max_targets, dry_run=bool(args.dry_run))
+    if args.tick_assigned:
+        if not args.assignments_file:
+            raise SystemExit("--assignments-file is required with --tick-assigned")
+        return run_assigned_routine_tick(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier, merge_ready_notifier=merge_ready, state_dir=Path(args.state_dir), max_targets=args.max_targets, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun)
+    if args.assignments_file or args.event_file:
+        if not (args.assignments_file and args.event_file):
+            raise SystemExit("both --assignments-file and --event-file are required for event dispatch")
+        return dispatch_routine_pr_event(json.loads(Path(args.event_file).read_text(encoding="utf-8")), assignments=load_routine_assignments(args.assignments_file), enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier, merge_ready_notifier=merge_ready, state_dir=Path(args.state_dir), dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun)
+    return reconcile_routine_pr(RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile), enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, state_dir=Path(args.state_dir) if args.state_dir else None, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_routine_cli(argv)
-    enrolled = load_direct_review_repos(args.enrolled_repos)
     gh_read = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     gh_merge = GitHubClient(load_token_file(args.merge_token_file), api_base=args.github_api) if args.merge_token_file else None
     ci_rerun = GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None
     runner = default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file)
-    notifier = agile_architect_ci_notifier(AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)) if args.agile_token_file else None
-    if args.tick_assigned:
-        if not args.assignments_file:
-            raise SystemExit("--assignments-file is required with --tick-assigned")
-        res = run_assigned_routine_tick(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier, state_dir=Path(args.state_dir), max_targets=args.max_targets, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun)
-    elif args.assignments_file or args.event_file:
-        if not (args.assignments_file and args.event_file):
-            raise SystemExit("both --assignments-file and --event-file are required for event dispatch")
-        res = dispatch_routine_pr_event(
-            json.loads(Path(args.event_file).read_text(encoding="utf-8")), assignments=load_routine_assignments(args.assignments_file),
-            enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier,
-            state_dir=Path(args.state_dir), dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun,
-        )
-    else:
-        res = reconcile_routine_pr(
-            RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile),
-            enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner,
-            state_dir=Path(args.state_dir) if args.state_dir else None, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun,
-        )
+    agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
+    notifier = agile_architect_ci_notifier(agile) if agile is not None else None
+    merge_ready = agile_merge_ready_notifier(agile, recipient=args.merge_ready_recipient) if (agile is not None and args.merge_ready_recipient) else None
+    res = _dispatch_cli_mode(args, enrolled=load_direct_review_repos(args.enrolled_repos), gh_read=gh_read, gh_merge=gh_merge, ci_rerun=ci_rerun, runner=runner, agile=agile, notifier=notifier, merge_ready=merge_ready)
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
