@@ -15,7 +15,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .http_util import GitHubClient, HttpClientError, load_token_file, validate_sha
+from .http_util import (
+    AgileClient,
+    GitHubClient,
+    HttpClientError,
+    load_token_file,
+    validate_sha,
+)
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     find_gate_tamper_paths,
@@ -512,11 +518,111 @@ def reconcile_routine_pr(
         return res
 
 
+def load_routine_assignments(path: Path | str) -> dict[tuple[str, int], RoutinePRTarget]:
+    """Load ONLY explicitly assigned routine PR targets (no blanket repo sweep)."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    items = raw.get("assignments") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise TypeError("invalid_routine_assignments")
+    out: dict[tuple[str, int], RoutinePRTarget] = {}
+    for it in items:
+        if not isinstance(it, dict) or it.get("enabled", True) is False:
+            continue
+        t = RoutinePRTarget(
+            repo=str(it["repo"]).strip(), pr_number=int(it["pr_number"]),
+            required_ci_checks=tuple(str(c).strip() for c in (it.get("required_ci_checks") or ()) if str(c).strip()),
+            base_ref=str(it.get("base_ref") or "main").strip(), author_family=str(it.get("author_family") or "google").strip(),
+            engineering_owner=str(it.get("engineering_owner") or "neon").strip(), use_merge_queue=bool(it.get("use_merge_queue")),
+            task_key=str(it.get("task_key") or "").strip(), review_profile=str(it.get("review_profile") or "standard").strip(),
+        )
+        _validate_target(t)
+        out[(t.repo.lower(), t.pr_number)] = t
+    return out
+
+
+def agile_architect_ci_notifier(
+    agile: AgileClient, *, sender_id: str = "neon", recipient: str = "sovworks_architect", ref_id: str = "qa-routine-pr",
+) -> Callable[[dict[str, Any]], None]:
+    """Build a durable Architect stale-CI rerun notifier over existing sov-agile handoff access."""
+    def _notify(evt: dict[str, Any]) -> None:
+        agile.rpc(
+            "post_handoff", sender_id=sender_id, recipient=recipient, ref_id=ref_id, needs_human_approval=False,
+            topic=f"Routine QA · stale CI rerun needed · {evt['repo']}#{evt['pr_number']} ({str(evt['head_sha'])[:8]})",
+            body=f"Routine PR trigger hit `{evt['reason']}` on `{evt['repo']}#{evt['pr_number']}` (head `{evt['head_sha']}`, workflow run `{evt['run_id']}`, event `{evt['event_id']}`). Existing factory App token lacks `actions:write`; please rerun failed jobs once verified.",
+        )
+    return _notify
+
+
+def _load_trigger_state(state_dir: Path) -> dict[str, Any]:
+    p = state_dir / "_trigger_state.json"
+    raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+    st = raw if isinstance(raw, dict) else {}
+    return {
+        "processed_events": dict(st.get("processed_events") or {}),
+        "architect_ci_notices": dict(st.get("architect_ci_notices") or {}),
+        "targets": dict(st.get("targets") or {}),
+    }
+
+
+def _save_trigger_state(state_dir: Path, st: dict[str, Any]) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    st["processed_events"] = dict(list(st["processed_events"].items())[-200:])
+    st["architect_ci_notices"] = dict(list(st["architect_ci_notices"].items())[-100:])
+    tmp = state_dir / f"._trigger_state.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, state_dir / "_trigger_state.json")
+
+
+def _maybe_notify_architect_ci_403(
+    res: dict[str, Any], st: dict[str, Any], event_id: str,
+    architect_notifier: Callable[[dict[str, Any]], None] | None, *, dry_run: bool,
+) -> bool:
+    if res.get("action") != "held" or not str(res.get("reason") or "").startswith("ci_rerun_refused:403"):
+        return False
+    notice_key = f"{res.get('repo', '')}#{res.get('pr_number', 0)}:{res.get('head_sha', '')}:{res.get('run_id', 0)}"
+    if notice_key in st["architect_ci_notices"] or dry_run or architect_notifier is None:
+        return False
+    architect_notifier({"repo": res.get("repo", ""), "pr_number": res.get("pr_number", 0), "head_sha": res.get("head_sha", ""), "run_id": res.get("run_id", 0), "reason": res["reason"], "event_id": event_id})
+    st["architect_ci_notices"][notice_key] = {"event_id": event_id, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
+    return True
+
+
+def dispatch_routine_pr_event(
+    event: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
+    gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]] | None = None,
+    failure_router: Callable[[dict[str, Any]], None] | None = None,
+    architect_notifier: Callable[[dict[str, Any]], None] | None = None,
+    state_dir: Path, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
+) -> dict[str, Any]:
+    """Dispatch one routine PR event ONLY for explicitly assigned targets with replay dedup and 403 Architect routing."""
+    event_id = str(event.get("event_id") or "").strip()
+    repo = str(event.get("repo") or "").strip()
+    pr_number = int(event.get("pr_number") or 0)
+    if not event_id or not repo or pr_number <= 0:
+        raise ValueError("invalid_routine_pr_event")
+    with _target_lock(state_dir, "_trigger"):
+        st = _load_trigger_state(state_dir)
+        if event_id in st["processed_events"]:
+            return {"ok": True, "action": "duplicate_event_ignored", "reason": "duplicate_event_replay", "event_id": event_id, "repo": repo, "pr_number": pr_number, "reconciler_invoked": False}
+        target = assignments.get((repo.lower(), pr_number))
+        if target is None:
+            return {"ok": True, "action": "ignored", "reason": "unassigned_pr", "event_id": event_id, "repo": repo, "pr_number": pr_number, "reconciler_invoked": False}
+        res = reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client)
+        notified = _maybe_notify_architect_ci_403(res, st, event_id, architect_notifier, dry_run=dry_run)
+        out = {**res, "event_id": event_id, "reconciler_invoked": True, "architect_ci_notified": notified}
+        if not dry_run:
+            now = datetime.datetime.now(datetime.UTC).isoformat()
+            st["processed_events"][event_id] = {"repo": target.repo, "pr_number": pr_number, "action": res.get("action"), "reason": res.get("reason"), "ts": now}
+            st["targets"][f"{target.repo.lower()}#{pr_number}"] = {"event_id": event_id, "head_sha": res.get("head_sha", ""), "action": res.get("action"), "reason": res.get("reason"), "merged": bool(res.get("merged")), "architect_ci_notified": notified, "ts": now}
+            _save_trigger_state(state_dir, st)
+        return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="sov-qa-routine-pr")
     for flag, kw in (
-        ("--repo", {"required": True}), ("--pr", {"type": int, "required": True}),
-        ("--required-ci", {"action": "append", "required": True}), ("--base-ref", {"default": "main"}),
+        ("--repo", {"default": ""}), ("--pr", {"type": int, "default": 0}),
+        ("--required-ci", {"action": "append", "default": []}), ("--base-ref", {"default": "main"}),
         ("--author-family", {"default": "google", "choices": CANONICAL_FAMILIES}), ("--engineering-owner", {"default": "neon"}),
         ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}), ("--github-api", {"default": "https://api.github.com"}),
         ("--github-token-file", {"required": True}), ("--merge-token-file", {"default": ""}), ("--ci-rerun-token-file", {"default": ""}),
@@ -524,19 +630,31 @@ def main(argv: list[str] | None = None) -> int:
         ("--review-agent-token-file", {"default": "/etc/sovworks/agent_token_review"}), ("--state-dir", {"default": "/var/lib/sovworks/qa/routine_prs"}),
         ("--use-merge-queue", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
         ("--task-key", {"default": ""}), ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
+        ("--assignments-file", {"default": ""}), ("--event-file", {"default": ""}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"default": ""}),
     ):
         ap.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = ap.parse_args(argv)
-    res = reconcile_routine_pr(
-        RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile),
-        enrolled=load_direct_review_repos(args.enrolled_repos),
-        gh_read=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
-        gh_merge=GitHubClient(load_token_file(args.merge_token_file), api_base=args.github_api) if args.merge_token_file else None,
-        review_runner=default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file),
-        state_dir=Path(args.state_dir) if args.state_dir else None,
-        dry_run=bool(args.dry_run),
-        ci_rerun_client=GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None,
-    )
+    enrolled = load_direct_review_repos(args.enrolled_repos)
+    gh_read = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
+    gh_merge = GitHubClient(load_token_file(args.merge_token_file), api_base=args.github_api) if args.merge_token_file else None
+    ci_rerun = GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None
+    runner = default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file)
+    if args.assignments_file or args.event_file:
+        if not (args.assignments_file and args.event_file):
+            raise SystemExit("both --assignments-file and --event-file are required for event dispatch")
+        notifier = agile_architect_ci_notifier(AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)) if args.agile_token_file else None
+        res = dispatch_routine_pr_event(
+            json.loads(Path(args.event_file).read_text(encoding="utf-8")), assignments=load_routine_assignments(args.assignments_file),
+            enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier,
+            state_dir=Path(args.state_dir), dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun,
+        )
+    else:
+        res = reconcile_routine_pr(
+            RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile),
+            enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner,
+            state_dir=Path(args.state_dir) if args.state_dir else None, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun,
+        )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
