@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import secrets
 import subprocess
@@ -234,9 +235,21 @@ def _extract_local_timeout_call_id(exc: Exception) -> str | None:
     return None
 
 
-def _invoke_agent_safe(agent: AgentClient, payload: dict) -> dict:
+def _supports_on_call_created(agent: AgentClient) -> bool:
+    try:
+        params = inspect.signature(agent.call_and_wait).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_call_created" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _invoke_agent_safe(
+    agent: AgentClient, payload: dict, *, on_call_created: Callable[[str], None] | None = None,
+) -> dict:
     fam = str((payload.get("select") or {}).get("family") or "").strip().lower()
     try:
+        if on_call_created is not None and _supports_on_call_created(agent):
+            return agent.call_and_wait(payload, on_call_created=on_call_created)
         return agent.call_and_wait(payload)
     except TimeoutError as exc:
         return {"id": _extract_local_timeout_call_id(exc), "state": "local_timeout", "family": fam, "error": str(exc)}
@@ -249,7 +262,7 @@ def _classify_call_outcome(run: dict) -> str:
     err = str(run.get("error") or "").strip().lower()
     if st == "done":
         return "done"
-    if st in ("running", "queued", "pending", "local_timeout", "unknown") or "agent_call_timeout:" in err:
+    if st in ("running", "queued", "pending", "local_timeout", "poll_error", "unknown") or "agent_call_timeout:" in err:
         return "pending"
     if st == "unavailable" or any(m in err for m in _UNAVAILABLE_MARKERS):
         return "unavailable"
@@ -402,7 +415,12 @@ def _dispatch_seat_attempt(
         "tried_families": sorted({*list(seat_st.get("tried_families") or []), *([sfam] if sfam else [])}),
     })
     persist_fn()
-    run = _invoke_agent_safe(agent, {**base_payload, "select": sel})
+
+    def _on_created(cid: str) -> None:
+        seat_st["call_id"] = cid
+        persist_fn("pending_seat_recovery")
+
+    run = _invoke_agent_safe(agent, {**base_payload, "select": sel}, on_call_created=_on_created)
     return _record_seat_call_result(seat_st, run, sfam, used_families, unavailable_families, persist_fn)
 
 
@@ -850,13 +868,14 @@ def _handle_seat_recovery_outcome(
             "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha, "author_family": clean_author,
             "pending_call_ids": pending_ids, "seats": seats,
         }
-    if seat_status == "routing_fault":
+    if seat_status == "routing_fault" and not any(s.get("verdict") == "CHANGES_REQUESTED" for s in seats):
         return _record_retryable(ledger_file, task_key, pr_key, prev, head_sha, "reviewer_infra_failure", full_repo, pr_number, clean_author, seats)
-    if seat_status != "exhausted":
+    if seat_status not in ("exhausted", "routing_fault"):
         return None
     dissent_entry = {"round": round_number, "head_sha": head_sha, "seats": [{"family": s["family"], "verdict": s["verdict"], "call_id": s.get("call_id")} for s in seats]}
+    esc_reason = "seat_routing_fault_with_dissent" if seat_status == "routing_fault" else "seat_recovery_exhausted"
     dec = _build_architect_decision(
-        reason="seat_recovery_exhausted", task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        reason=esc_reason, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
         prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
         findings=[f for s in seats for f in (s.get("grounded_findings") or s.get("findings") or [])],
         dissent=[*list(prev.get("dissent_history") or []), dissent_entry],

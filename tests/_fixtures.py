@@ -86,6 +86,10 @@ def json_server(handler_fn: Callable[[str, str], tuple[int, Any]]) -> Iterator[s
             status, payload = handler_fn(self.path, str(self.headers.get("Authorization") or ""))
             self.send_json(status, payload)
 
+        def do_POST(self) -> None:
+            self.read_json()
+            self.do_GET()
+
     srv, url = serve_http(_Handler)
     try:
         yield url
@@ -253,9 +257,15 @@ class QueuedAgent:
         self.reconciles.append(call_id)
         return self._pop(self.get_calls[call_id])
 
-    def call_and_wait(self, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+    def call_and_wait(self, payload: dict[str, Any], *, on_call_created: Callable[[str], None] | None = None, **_kw: Any) -> dict[str, Any]:
         self.dispatches.append(dict(payload))
-        return self._pop(self.responses)
+        item = self.responses.pop(0)
+        if isinstance(item, tuple) and len(item) == 2 and callable(on_call_created):
+            on_call_created(str(item[0]))
+            item = item[1]
+        if isinstance(item, Exception):
+            raise item
+        return item
 
 
 class StaticAgent:

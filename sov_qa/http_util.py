@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -353,23 +354,56 @@ class GitHubClient:
             return ""
 
 
+def _lane_healthy_for_family(spec: Any, target: str, now: float) -> bool:
+    if not isinstance(spec, dict) or str(spec.get("family") or "").strip().lower() != target:
+        return False
+    roles = [str(r).strip().lower() for r in (spec.get("allowed_roles") or [])]
+    if roles and "review" not in roles:
+        return False
+    paused = spec.get("paused_until")
+    return int(spec.get("workers") or 0) > 0 and (paused is None or float(paused) <= now)
+
+
 class AgentClient:
     def __init__(self, token: str, base_url: str = "http://127.0.0.1:18790"):
         self.token = token
         self.base_url = base_url.rstrip("/")
 
-    def call_and_wait(self, payload: dict, *, poll_s: float = 2.0, max_wait_s: float = 900.0) -> dict:
+    def call_and_wait(
+        self, payload: dict, *, poll_s: float = 2.0, max_wait_s: float = 900.0,
+        on_call_created: Callable[[str], None] | None = None,
+    ) -> dict:
         _, run, _ = http_json("POST", f"{self.base_url}/v1/calls", token=self.token, payload=payload, timeout_s=75.0)
         assert isinstance(run, dict)
         call_id = validate_call_id(run["id"])
+        if on_call_created is not None:
+            on_call_created(call_id)
         deadline = time.monotonic() + max_wait_s
         while run.get("state") == "running":
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"agent_call_timeout:{call_id}")
             time.sleep(poll_s)
-            _, run, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}", token=self.token, timeout_s=15.0)
+            try:
+                _, run, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}", token=self.token, timeout_s=15.0)
+            except (HttpClientError, TimeoutError, OSError) as exc:
+                fam = str(run.get("family") or (payload.get("select") or {}).get("family") or "").strip().lower()
+                return {"id": call_id, "state": "poll_error", "family": fam, "error": f"agent_poll_error:{call_id}:{exc}"}
             assert isinstance(run, dict)
         return run
+
+    def is_family_healthy(self, family: str) -> bool:
+        target = family.strip().lower()
+        if not target:
+            return False
+        try:
+            _, data, _ = http_json("GET", f"{self.base_url}/v1/capacity", token=self.token, timeout_s=10.0)
+        except HttpClientError as exc:
+            return exc.status in (404, 405, 501)
+        except (TimeoutError, OSError):
+            return False
+        lanes = data.get("lanes") if isinstance(data, dict) else None
+        now = time.time()
+        return isinstance(lanes, dict) and any(_lane_healthy_for_family(s, target, now) for s in lanes.values())
 
     def get_call(self, call_id: str) -> dict:
         _, data, _ = http_json("GET", f"{self.base_url}/v1/calls/{validate_call_id(call_id)}", token=self.token, timeout_s=15.0)

@@ -1210,6 +1210,16 @@ def review_pr(
             head_sha=head_sha, author_family=author_family, needed=needed, candidate_families=candidate_families,
         )
         if infra_error:
+            if any(s.get("verdict") == "CHANGES_REQUESTED" for s in seats):
+                dissent_entry = {"round": round_number, "head_sha": head_sha, "seats": [{"family": s["family"], "verdict": s["verdict"], "call_id": s.get("call_id")} for s in seats]}
+                dec = _build_architect_decision(
+                    reason="seat_routing_fault_with_dissent", task_key=resolved_task_key, pr_key=pr_key, head_sha=head_sha,
+                    prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+                    findings=[f for s in seats for f in (s.get("grounded_findings") or s.get("findings") or [])],
+                    dissent=[*list(prev.get("dissent_history") or []), dissent_entry],
+                )
+                _persist_escalation(ledger_file, resolved_task_key, pr_key, prev, dec)
+                return {**_retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, author_family, seats), "stop_automatic_calls": True, "escalate_to_architect": True, "next_owner": "architect", "architect_decision": dec}
             _record_retryable_state(ledger_file, resolved_task_key, pr_key, prev, head_sha)
             return _retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, author_family, seats)
         if any(s["verdict"] == "CHANGES_REQUESTED" and not s.get("evidence_valid", True) for s in seats):

@@ -170,7 +170,7 @@ def _parse_runner_json(stdout: str) -> dict[str, Any] | None:
 
 def default_review_runner(
     *, review_bin: str = "/usr/local/sbin/sov-qa-review-pr", github_token_file: str = "/etc/sovworks/github_token_review",
-    agent_token_file: str = "/etc/sovworks/agent_token_review", timeout_s: float = 600.0,
+    agent_token_file: str = "/etc/sovworks/agent_token_review", timeout_s: float = 960.0,
 ) -> Callable[..., dict[str, Any]]:
     """Invoke the existing sanctioned read-only sov-qa-review-pr runner (zero new credentials)."""
 
@@ -392,13 +392,20 @@ def _current_human_approval_ts(gh_read: GitHubClient, owner: str, short: str, pr
     return approver, (max(ts_vals) if ts_vals else None)
 
 
+_GUARD_STEP_TOKENS = ("gate-guard", "gate tamper", "approval guard")
+
+
 def _job_failed_only_for_gate_guard(job: dict[str, Any]) -> bool:
     name = str(job.get("name") or "")
     conc = str(job.get("conclusion") or "").lower()
-    if name == "gate-guard" or conc in ("success", "skipped", ""):
+    if conc in ("success", "skipped", ""):
         return True
     failed_steps = [s for s in (job.get("steps") or []) if isinstance(s, dict) and str(s.get("conclusion") or "").lower() == "failure"]
-    return bool(failed_steps) and all("gate-guard" in str(s.get("name") or "").lower() for s in failed_steps)
+    if not failed_steps:
+        return False
+    if name == "gate-guard":
+        return all(any(tok in str(s.get("name") or "").lower() for tok in _GUARD_STEP_TOKENS) for s in failed_steps)
+    return all("gate-guard" in str(s.get("name") or "").lower() for s in failed_steps)
 
 
 def _is_sole_stale_approval_failure(jobs: list[dict[str, Any]], approved_at: datetime.datetime) -> bool:
@@ -429,7 +436,8 @@ def _maybe_rerun_stale_approval_ci(
     if active:
         return _res(ok=True, action="waiting", reason="ci_run_active", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, human_approved_by=approver)
     reruns = dict(state.get("ci_reruns") or {})
-    if not run_id or reruns.get(head_sha) or not _is_sole_stale_approval_failure(gh_read.list_workflow_run_jobs(owner, short, run_id), approved_at):
+    rerun_key = f"{head_sha}:{run_id}"
+    if not run_id or reruns.get(rerun_key) or not _is_sole_stale_approval_failure(gh_read.list_workflow_run_jobs(owner, short, run_id), approved_at):
         return None
     if dry_run:
         return _res(ok=True, action="would_rerun_stale_approval_ci", reason="dry_run_stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
@@ -440,7 +448,7 @@ def _maybe_rerun_stale_approval_ci(
         client.rerun_failed_jobs(owner, short, run_id)
     except HttpClientError as exc:
         return _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
-    reruns[head_sha] = {"run_id": run_id, "approved_by": approver, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
+    reruns[rerun_key] = {"head_sha": head_sha, "run_id": run_id, "approved_by": approver, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
     state["ci_reruns"] = dict(list(reruns.items())[-20:])
     return _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
 
