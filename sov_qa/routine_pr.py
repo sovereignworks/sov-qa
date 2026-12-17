@@ -5,6 +5,7 @@ import argparse
 import dataclasses
 import datetime
 import fcntl
+import hashlib
 import inspect
 import json
 import os
@@ -618,7 +619,54 @@ def dispatch_routine_pr_event(
         return out
 
 
-def main(argv: list[str] | None = None) -> int:
+def _event_fingerprint_parts(checks: list[dict[str, Any]], reviews: list[dict[str, Any]]) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+    chk_sig = sorted(
+        (str(c.get("name") or ""), int((c.get("app") or {}).get("id") or c.get("app_id") or 0), str(c.get("status") or "").lower(), str(c.get("conclusion") or "").lower(), str(c.get("completed_at") or ""))
+        for c in checks if isinstance(c, dict)
+    )
+    rev_sig = sorted(
+        (str((r.get("user") or {}).get("login") or "").lower(), str(r.get("state") or "").upper(), str(r.get("commit_id") or "").lower(), str(r.get("submitted_at") or ""))
+        for r in reviews if isinstance(r, dict)
+    )
+    return chk_sig, rev_sig
+
+
+def build_pr_event_id(
+    target: RoutinePRTarget, pr: dict[str, Any], checks: list[dict[str, Any]], reviews: list[dict[str, Any]],
+) -> str:
+    """Produce a deterministic state-fingerprint event_id for one assigned PR (no duplicate on unchanged state)."""
+    head = str((pr.get("head") or {}).get("sha") or "").strip().lower()
+    base = str((pr.get("base") or {}).get("sha") or "").strip().lower()
+    labels = sorted(str(lb.get("name") or "").strip().lower() for lb in (pr.get("labels") or []) if isinstance(lb, dict))
+    chk_sig, rev_sig = _event_fingerprint_parts(checks, reviews)
+    blob = json.dumps({"r": target.repo.lower(), "n": target.pr_number, "h": head, "b": base, "s": pr.get("state"), "m": bool(pr.get("merged")), "ms": pr.get("mergeable_state"), "l": labels, "c": chk_sig, "v": rev_sig}, sort_keys=True)
+    return f"tick:{target.repo.lower()}#{target.pr_number}:{hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]}"
+
+
+def run_assigned_routine_tick(
+    *, assignments_path: Path | str, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
+    review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
+    architect_notifier: Callable[[dict[str, Any]], None] | None = None, state_dir: Path,
+    max_targets: int = 10, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
+) -> dict[str, Any]:
+    """Bounded oneshot tick over ONLY explicitly enabled, assigned PRs (empty/missing list -> zero-call no-op)."""
+    p = Path(assignments_path)
+    assignments = load_routine_assignments(p) if p.is_file() else {}
+    if not assignments:
+        return {"ok": True, "action": "noop", "reason": "no_enabled_assignments", "processed": 0, "results": []}
+    results: list[dict[str, Any]] = []
+    for (_, _), target in sorted(assignments.items())[: max(1, int(max_targets))]:
+        owner, short = assert_direct_review_repo(target.repo, enrolled)
+        pr = gh_read.get_pr(owner, short, target.pr_number)
+        head_sha = str((pr.get("head") or {}).get("sha") or "").strip()
+        checks = gh_read.list_check_runs(owner, short, head_sha) if len(head_sha) == 40 else []
+        reviews = gh_read.list_pr_reviews(owner, short, target.pr_number)
+        evt = {"event_id": build_pr_event_id(target, pr, checks, reviews), "repo": target.repo, "pr_number": target.pr_number}
+        results.append(dispatch_routine_pr_event(evt, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, architect_notifier=architect_notifier, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client))
+    return {"ok": all(bool(r.get("ok")) or r.get("action") == "held" for r in results), "action": "tick_completed", "processed": len(results), "results": results}
+
+
+def _parse_routine_cli(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="sov-qa-routine-pr")
     for flag, kw in (
         ("--repo", {"default": ""}), ("--pr", {"type": int, "default": 0}),
@@ -631,19 +679,28 @@ def main(argv: list[str] | None = None) -> int:
         ("--use-merge-queue", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
         ("--task-key", {"default": ""}), ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
         ("--assignments-file", {"default": ""}), ("--event-file", {"default": ""}),
+        ("--tick-assigned", {"action": "store_true"}), ("--max-targets", {"type": int, "default": 10}),
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"default": ""}),
     ):
         ap.add_argument(flag, **kw)  # type: ignore[arg-type]
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_routine_cli(argv)
     enrolled = load_direct_review_repos(args.enrolled_repos)
     gh_read = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     gh_merge = GitHubClient(load_token_file(args.merge_token_file), api_base=args.github_api) if args.merge_token_file else None
     ci_rerun = GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None
     runner = default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file)
-    if args.assignments_file or args.event_file:
+    notifier = agile_architect_ci_notifier(AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)) if args.agile_token_file else None
+    if args.tick_assigned:
+        if not args.assignments_file:
+            raise SystemExit("--assignments-file is required with --tick-assigned")
+        res = run_assigned_routine_tick(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier, state_dir=Path(args.state_dir), max_targets=args.max_targets, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun)
+    elif args.assignments_file or args.event_file:
         if not (args.assignments_file and args.event_file):
             raise SystemExit("both --assignments-file and --event-file are required for event dispatch")
-        notifier = agile_architect_ci_notifier(AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)) if args.agile_token_file else None
         res = dispatch_routine_pr_event(
             json.loads(Path(args.event_file).read_text(encoding="utf-8")), assignments=load_routine_assignments(args.assignments_file),
             enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier,

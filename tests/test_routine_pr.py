@@ -20,14 +20,13 @@ from sov_qa.routine_pr import (
     dispatch_routine_pr_event,
     load_routine_assignments,
     reconcile_routine_pr,
+    run_assigned_routine_tick,
 )
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
 from tests._fixtures import JsonHandler, StaticAgent, serve_http
 from tests._fixtures import StubGitHub as _FakeGH
 
-SHA1 = "1" * 40
-SHA2 = "2" * 40
-MERGE_SHA = "a" * 40
+SHA1, SHA2, MERGE_SHA = "1" * 40, "2" * 40, "a" * 40
 ENROLLED = {"owner": "sovereignworks", "direct_review_repos": ("sov-agile", "sov-control", "sov-qa")}
 
 
@@ -307,6 +306,16 @@ class TestRoutinePRReconciler(unittest.TestCase):
             r_403b = dispatch_routine_pr_event({"event_id": "e4", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
             trig = json.loads((sd / "_trigger_state.json").read_text(encoding="utf-8"))
             self.assertEqual((r_403a["reason"], r_403a["architect_ci_notified"], r_403b["architect_ci_notified"], len(rpcs), rpcs[0]["op"], rpcs[0]["args"]["recipient"], trig["targets"]["sovereignworks/sov-control#16"]["action"]), ("ci_rerun_refused:403", True, False, 1, "post_handoff", "sovworks_architect", "held"))
+            # 4. Bounded oneshot tick: empty list no-op -> deterministic event producer + dedup on unchanged tick -> rollback via disable
+            empty_p, tick_p, tick_sd = Path(td) / "empty.json", Path(td) / "tick.json", Path(td) / "tick_state"
+            empty_p.write_text(json.dumps({"assignments": []}), encoding="utf-8")
+            t_empty = run_assigned_routine_tick(assignments_path=empty_p, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=tick_sd)
+            tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]}]}), encoding="utf-8")
+            t1 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            t2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"], "enabled": False}]}), encoding="utf-8")
+            t_rb = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            self.assertEqual((t_empty["action"], t_empty["processed"], t1["results"][0]["action"], t2["results"][0]["action"], t2["results"][0]["reconciler_invoked"], t_rb["action"], t_rb["processed"]), ("noop", 0, "held", "duplicate_event_ignored", False, "noop", 0))
 
 
 if __name__ == "__main__":
