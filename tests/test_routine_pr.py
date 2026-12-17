@@ -9,21 +9,24 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from sov_qa.http_util import AgileClient, HttpClientError
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.review_direct import review_direct_pr
 from sov_qa.routine_pr import (
     SOVWORKS_REVIEWER_APP_ID,
     RoutinePRTarget,
+    agile_architect_ci_notifier,
     default_review_runner,
+    dispatch_routine_pr_event,
+    load_routine_assignments,
     reconcile_routine_pr,
+    run_assigned_routine_tick,
 )
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
-from tests._fixtures import StaticAgent
+from tests._fixtures import JsonHandler, StaticAgent, serve_http
 from tests._fixtures import StubGitHub as _FakeGH
 
-SHA1 = "1" * 40
-SHA2 = "2" * 40
-MERGE_SHA = "a" * 40
+SHA1, SHA2, MERGE_SHA = "1" * 40, "2" * 40, "a" * 40
 ENROLLED = {"owner": "sovereignworks", "direct_review_repos": ("sov-agile", "sov-control", "sov-qa")}
 
 
@@ -50,35 +53,16 @@ class TestRoutinePRReconciler(unittest.TestCase):
                 return {"returncode": 0}
 
             r1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertTrue(r1["ok"])
-            self.assertEqual(r1["action"], "waiting")
-            self.assertEqual(review_calls, [])
-            self.assertEqual(gh.merge_calls, [])
-
+            self.assertEqual((r1["ok"], r1["action"], review_calls, gh.merge_calls), (True, "waiting", [], []))
             gh.checks_by_sha[SHA1] = [_ci_check("test-pg17", "success")]
             r2 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertTrue(r2["ok"])
-            self.assertEqual(r2["action"], "merged")
-            self.assertTrue(r2["merged"])
-            self.assertTrue(r2["deploy_skipped"])
-            self.assertEqual(r2["merge_sha"], MERGE_SHA)
-            self.assertEqual(review_calls, [("sovereignworks/sov-agile", 24, "google")])
-            self.assertEqual(gh.merge_calls, [("sovereignworks", "sov-agile", 24, SHA1, "squash")])
-
+            self.assertEqual((r2["ok"], r2["action"], r2["merged"], r2["deploy_skipped"], r2["merge_sha"], review_calls, gh.merge_calls), (True, "merged", True, True, MERGE_SHA, [("sovereignworks/sov-agile", 24, "google")], [("sovereignworks", "sov-agile", 24, SHA1, "squash")]))
             r3 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertTrue(r3["ok"])
-            self.assertEqual(r3["action"], "already_merged")
-            self.assertTrue(r3["merged"])
-            self.assertTrue(r3["deploy_skipped"])
-            self.assertEqual(len(gh.merge_calls), 1)
-            self.assertEqual(len(review_calls), 1)
+            self.assertEqual((r3["ok"], r3["action"], r3["merged"], r3["deploy_skipped"], len(gh.merge_calls), len(review_calls)), (True, "already_merged", True, True, 1, 1))
 
     def test_protected_paths_hold_without_exact_head_human_approval_and_reevaluate_on_new_sha(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            gh = _FakeGH(
-                patches=[{"filename": "sov_budget.toml", "patch": "@@ -1 +1 @@"}, {"filename": "tach.toml", "patch": "@@ -1 +1 @@"}],
-                checks_by_sha={SHA1: [_ci_check("test", "success")]},
-            )
+            gh = _FakeGH(patches=[{"filename": "sov_budget.toml", "patch": "@@ -1 +1 @@"}, {"filename": "tach.toml", "patch": "@@ -1 +1 @@"}], checks_by_sha={SHA1: [_ci_check("test", "success")]})
             target = RoutinePRTarget(repo="sovereignworks/sov-control", pr_number=16, required_ci_checks=("test",))
             review_calls: list[int] = []
 
@@ -89,10 +73,7 @@ class TestRoutinePRReconciler(unittest.TestCase):
                 return {"returncode": 0}
 
             r_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertFalse(r_hold["ok"])
-            self.assertEqual(r_hold["action"], "held")
-            self.assertEqual(r_hold["reason"], "protected_path_requires_exact_head_human_approval")
-            self.assertEqual(r_hold["protected_files"], ["sov_budget.toml", "tach.toml"])
+            self.assertEqual((r_hold["ok"], r_hold["action"], r_hold["reason"], r_hold["protected_files"]), (False, "held", "protected_path_requires_exact_head_human_approval", ["sov_budget.toml", "tach.toml"]))
             self.assertEqual(review_calls, [])
 
             # Approval on SHA1 is NOT valid after push to SHA2
@@ -141,68 +122,36 @@ class TestRoutinePRReconciler(unittest.TestCase):
                 return {"returncode": 0 if verdict == "success" else 1}
 
             r1 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, failure_router=routed.append, state_dir=Path(td))
-            self.assertFalse(r1["ok"])
-            self.assertEqual(r1["action"], "changes_requested_routed")
-            self.assertTrue(r1["routed"])
-            self.assertEqual(len(routed), 1)
-            self.assertEqual(routed[0]["engineering_owner"], "neon")
-
-            # Repeated tick on same SHA does not re-spam engineer
+            self.assertEqual((r1["ok"], r1["action"], r1["routed"], len(routed), routed[0]["engineering_owner"]), (False, "changes_requested_routed", True, 1, "neon"))
             r2 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, failure_router=routed.append, state_dir=Path(td))
-            self.assertFalse(r2["routed"])
-            self.assertEqual(len(routed), 1)
-
-            # Engineer pushes SHA2 -> re-evaluated cleanly and merged
+            self.assertEqual((r2["routed"], len(routed)), (False, 1))
             gh.head_sha = SHA2
             gh.checks_by_sha[SHA2] = [_ci_check("test", "success")]
             r3 = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, failure_router=routed.append, state_dir=Path(td))
-            self.assertTrue(r3["ok"])
-            self.assertEqual(r3["action"], "merged")
-            self.assertTrue(r3["revision_changed"])
-            self.assertEqual(r3["head_sha"], SHA2)
+            self.assertEqual((r3["ok"], r3["action"], r3["revision_changed"], r3["head_sha"]), (True, "merged", True, SHA2))
 
     def test_ci_failure_routes_to_engineer_without_running_review(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gh = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "failure")]})
             target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test",))
-            routed: list[dict[str, Any]] = []
-            called: list[int] = []
-            res = reconcile_routine_pr(
-                target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh,
-                review_runner=lambda r, p, f: (called.append(p), {})[1],
-                failure_router=routed.append, state_dir=Path(td),
-            )
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["action"], "ci_failed_routed")
-            self.assertEqual(called, [])
-            self.assertEqual(len(routed), 1)
+            routed, called = [], []
+            res = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=lambda r, p, f: (called.append(p), {})[1], failure_router=routed.append, state_dir=Path(td))
+            self.assertEqual((res["ok"], res["action"], called, len(routed)), (False, "ci_failed_routed", [], 1))
 
     def test_spoofed_checks_hold_labels_wrong_base_and_unenrolled_repo_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # Spoofed CI and review app_ids
             gh_spoof = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success", app_id=999), _rev_check("success", app_id=888)]})
             target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test",))
             r_spoof = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_spoof, gh_merge=gh_spoof, dry_run=True, state_dir=Path(td))
-            self.assertEqual(r_spoof["action"], "waiting")
-            self.assertEqual(gh_spoof.merge_calls, [])
-
-            # Hold label
             gh_hold = _FakeGH(labels=[{"name": "production-rollout"}], checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
             r_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_hold, gh_merge=gh_hold, state_dir=Path(td))
-            self.assertFalse(r_hold["ok"])
-            self.assertEqual(r_hold["action"], "held")
-            self.assertIn("hold_label_present", r_hold["reason"])
-
-            # Wrong base branch
             gh_base = _FakeGH(base_ref="release", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
             r_base = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_base, gh_merge=gh_base, state_dir=Path(td))
-            self.assertFalse(r_base["ok"])
+            self.assertEqual((r_spoof["action"], gh_spoof.merge_calls, r_hold["ok"], r_hold["action"], r_base["ok"]), ("waiting", [], False, "held", False))
+            self.assertIn("hold_label_present", r_hold["reason"])
             self.assertIn("base_ref_mismatch", r_base["reason"])
-
-            # Unenrolled repo rejected outright
-            bad_target = RoutinePRTarget(repo="sovereignworks/unrelated-repo", pr_number=1, required_ci_checks=("test",))
             with self.assertRaises(PermissionError):
-                reconcile_routine_pr(bad_target, enrolled=ENROLLED, gh_read=gh_base, gh_merge=gh_base, state_dir=Path(td))
+                reconcile_routine_pr(RoutinePRTarget(repo="sovereignworks/unrelated-repo", pr_number=1, required_ci_checks=("test",)), enrolled=ENROLLED, gh_read=gh_base, gh_merge=gh_base, state_dir=Path(td))
 
     def test_merge_conflict_and_head_sha_race_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -210,24 +159,13 @@ class TestRoutinePRReconciler(unittest.TestCase):
             target = RoutinePRTarget(repo="sovereignworks/sov-agile", pr_number=24, required_ci_checks=("test",))
             routed: list[dict[str, Any]] = []
             r_dirty = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_dirty, gh_merge=gh_dirty, failure_router=routed.append, state_dir=Path(td))
-            self.assertFalse(r_dirty["ok"])
-            self.assertEqual(r_dirty["action"], "conflict_routed")
-            self.assertEqual(len(routed), 1)
-            self.assertEqual(gh_dirty.merge_calls, [])
-
-            # Head SHA changes mid-review -> waits, never merges stale SHA
+            self.assertEqual((r_dirty["ok"], r_dirty["action"], len(routed), gh_dirty.merge_calls), (False, "conflict_routed", 1, []))
             gh_race = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]})
-
-            def _racy_runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
-                del repo, pr_num, fam
+            def _racy_runner(_r: str, _p: int, _f: str) -> dict[str, Any]:
                 gh_race.head_sha = SHA2
                 return {"returncode": 0}
-
             r_race = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_race, gh_merge=gh_race, review_runner=_racy_runner, state_dir=Path(td))
-            self.assertTrue(r_race["ok"])
-            self.assertEqual(r_race["action"], "waiting")
-            self.assertEqual(r_race["reason"], "head_sha_changed_during_review")
-            self.assertEqual(gh_race.merge_calls, [])
+            self.assertEqual((r_race["ok"], r_race["action"], r_race["reason"], gh_race.merge_calls), (True, "waiting", "head_sha_changed_during_review", []))
 
             # Branch turns behind/dirty during review -> refreshed mergeability check blocks merge/queue write!
             for late_state, want_action in (("behind", "behind_routed"), ("dirty", "conflict_routed")):
@@ -329,6 +267,51 @@ class TestRoutinePRReconciler(unittest.TestCase):
             gh.checks_by_sha[gh.head_sha] = [_ci_check("test", "success")]
             r3_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_joint_runner, failure_router=routed.append, state_dir=sd)
             self.assertEqual((r2_dry["routed"], r2_live["routed"], r3_hold["action"], r3_hold["routed"], len(runner_calls), len(agent.prompts), len(routed), routed[-1]["next_owner"]), (False, True, "architect_decision_routed", False, 2, 2, 2, "architect"))
+
+    def test_routine_pr_event_trigger_assignment_replay_hold_and_architect_403_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd, apath = Path(td) / "state", Path(td) / "assignments.json"
+            apath.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-agile", "pr_number": 24, "required_ci_checks": ["test"]}, {"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]}, {"repo": "sovereignworks/sov-qa", "pr_number": 106, "required_ci_checks": ["gate-guard", "test"]}, {"repo": "sovereignworks/sov-qa", "pr_number": 999, "required_ci_checks": ["test"], "enabled": False}]}), encoding="utf-8")
+            assignments = load_routine_assignments(apath)
+            gh_ok, rev_calls = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]}), []
+            def _rev(_r: str, _p: int, _f: str) -> dict[str, Any]:
+                rev_calls.append(1)
+                gh_ok.checks_by_sha[SHA1].append(_rev_check("success"))
+                return {"returncode": 0}
+            r_un = dispatch_routine_pr_event({"event_id": "e0", "repo": "sovereignworks/sov-qa", "pr_number": 999}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_rev, state_dir=sd)
+            r_go = dispatch_routine_pr_event({"event_id": "e1", "repo": "sovereignworks/sov-agile", "pr_number": 24}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_rev, state_dir=sd)
+            r_rep = dispatch_routine_pr_event({"event_id": "e1", "repo": "sovereignworks/sov-agile", "pr_number": 24}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_rev, state_dir=sd)
+            self.assertEqual((r_un["reason"], r_un["reconciler_invoked"], r_go["action"], r_go["merged"], r_rep["action"], r_rep["reconciler_invoked"], len(rev_calls), len(gh_ok.merge_calls)), ("unassigned_pr", False, "merged", True, "duplicate_event_ignored", False, 1, 1))
+            gh_prot = _FakeGH(patches=[{"filename": "sov_budget.toml", "patch": "@@ -1 +1 @@"}], checks_by_sha={SHA1: [_ci_check("test", "success")]})
+            r_hold = dispatch_routine_pr_event({"event_id": "e2", "repo": "sovereignworks/sov-control", "pr_number": 16}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=sd)
+            self.assertEqual((r_hold["action"], r_hold["merged"], len(gh_prot.merge_calls)), ("held", False, 0))
+            rpcs: list[dict[str, Any]] = []
+            class _AgileH(JsonHandler):
+                def do_POST(self) -> None:
+                    rpcs.append(self.read_json())
+                    self.send_json(200, {"ok": True, "result": {"id": "h-1"}})
+            _, agile_url = serve_http(_AgileH, self)
+            notifier = agile_architect_ci_notifier(AgileClient("tok", base_url=agile_url))
+            stale_jobs = [{"name": "gate-guard", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z", "steps": [{"name": "Trusted-baseline gate tamper & exact-head approval guard", "conclusion": "failure"}]}, {"name": "test", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z", "steps": [{"name": "Require gate-guard pass on pull_request", "conclusion": "failure"}]}]
+            gh_403 = _FakeGH(head_sha=SHA1, patches=[{"filename": "sov_qa/review_direct.py", "patch": "@@ -1 +1 @@"}], reviews=[{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED", "submitted_at": "2026-12-16T13:25:52Z"}], checks_by_sha={SHA1: [_ci_check("gate-guard", "failure"), _ci_check("test", "failure")]}, workflow_runs=[{"id": 701, "status": "completed", "conclusion": "failure"}], workflow_jobs=stale_jobs, rerun_error=HttpClientError(403, "actions_write_required"))
+            r_403a = dispatch_routine_pr_event({"event_id": "e3", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
+            r_403b = dispatch_routine_pr_event({"event_id": "e4", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
+            trig = json.loads((sd / "_trigger_state.json").read_text(encoding="utf-8"))
+            self.assertEqual((r_403a["reason"], r_403a["architect_ci_notified"], r_403b["architect_ci_notified"], len(rpcs), rpcs[0]["op"], rpcs[0]["args"]["recipient"], trig["targets"]["sovereignworks/sov-control#16"]["action"]), ("ci_rerun_refused:403", True, False, 1, "post_handoff", "sovworks_architect", "held"))
+            empty_p, tick_p, tick_sd = Path(td) / "empty.json", Path(td) / "tick.json", Path(td) / "tick_state"
+            empty_p.write_text(json.dumps({"assignments": []}), encoding="utf-8")
+            t_empty = run_assigned_routine_tick(assignments_path=empty_p, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=tick_sd)
+            tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]}]}), encoding="utf-8")
+            t1, t2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd), run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            gh_el = _FakeGH(draft=True, base_ref="release", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
+            t_d1 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            gh_el.draft = False
+            t_d2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            gh_el.base_ref = "main"
+            t_d3 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"], "enabled": False}]}), encoding="utf-8")
+            t_rb = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            self.assertEqual((t_empty["action"], t_empty["processed"], t1["results"][0]["action"], t2["results"][0]["action"], t2["results"][0]["reconciler_invoked"], t_d1["results"][0]["reason"], t_d2["results"][0]["reason"], t_d3["results"][0]["action"], t_rb["action"]), ("noop", 0, "held", "duplicate_event_ignored", False, "pr_is_draft", "base_ref_mismatch:release!=main", "merged", "noop"))
 
 
 if __name__ == "__main__":
