@@ -271,14 +271,8 @@ class TestRoutinePRReconciler(unittest.TestCase):
     def test_routine_pr_event_trigger_assignment_replay_hold_and_architect_403_notice(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd, apath = Path(td) / "state", Path(td) / "assignments.json"
-            apath.write_text(json.dumps({"assignments": [
-                {"repo": "sovereignworks/sov-agile", "pr_number": 24, "required_ci_checks": ["test"]},
-                {"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]},
-                {"repo": "sovereignworks/sov-qa", "pr_number": 106, "required_ci_checks": ["gate-guard", "test"]},
-                {"repo": "sovereignworks/sov-qa", "pr_number": 999, "required_ci_checks": ["test"], "enabled": False},
-            ]}), encoding="utf-8")
+            apath.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-agile", "pr_number": 24, "required_ci_checks": ["test"]}, {"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]}, {"repo": "sovereignworks/sov-qa", "pr_number": 106, "required_ci_checks": ["gate-guard", "test"]}, {"repo": "sovereignworks/sov-qa", "pr_number": 999, "required_ci_checks": ["test"], "enabled": False}]}), encoding="utf-8")
             assignments = load_routine_assignments(apath)
-            # 1. Unassigned/disabled PR ignored with 0 reconciler calls; assigned eligible event reconciles + merges + persists durable status; replay ignored!
             gh_ok, rev_calls = _FakeGH(checks_by_sha={SHA1: [_ci_check("test", "success")]}), []
             def _rev(_r: str, _p: int, _f: str) -> dict[str, Any]:
                 rev_calls.append(1)
@@ -288,11 +282,9 @@ class TestRoutinePRReconciler(unittest.TestCase):
             r_go = dispatch_routine_pr_event({"event_id": "e1", "repo": "sovereignworks/sov-agile", "pr_number": 24}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_rev, state_dir=sd)
             r_rep = dispatch_routine_pr_event({"event_id": "e1", "repo": "sovereignworks/sov-agile", "pr_number": 24}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, review_runner=_rev, state_dir=sd)
             self.assertEqual((r_un["reason"], r_un["reconciler_invoked"], r_go["action"], r_go["merged"], r_rep["action"], r_rep["reconciler_invoked"], len(rev_calls), len(gh_ok.merge_calls)), ("unassigned_pr", False, "merged", True, "duplicate_event_ignored", False, 1, 1))
-            # 2. Held protected change stays held and records durable held status
             gh_prot = _FakeGH(patches=[{"filename": "sov_budget.toml", "patch": "@@ -1 +1 @@"}], checks_by_sha={SHA1: [_ci_check("test", "success")]})
             r_hold = dispatch_routine_pr_event({"event_id": "e2", "repo": "sovereignworks/sov-control", "pr_number": 16}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=sd)
             self.assertEqual((r_hold["action"], r_hold["merged"], len(gh_prot.merge_calls)), ("held", False, 0))
-            # 3. Stale CI 403 routes strictly ONE durable Architect handoff notice via real AgileClient RPC
             rpcs: list[dict[str, Any]] = []
             class _AgileH(JsonHandler):
                 def do_POST(self) -> None:
@@ -306,16 +298,20 @@ class TestRoutinePRReconciler(unittest.TestCase):
             r_403b = dispatch_routine_pr_event({"event_id": "e4", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
             trig = json.loads((sd / "_trigger_state.json").read_text(encoding="utf-8"))
             self.assertEqual((r_403a["reason"], r_403a["architect_ci_notified"], r_403b["architect_ci_notified"], len(rpcs), rpcs[0]["op"], rpcs[0]["args"]["recipient"], trig["targets"]["sovereignworks/sov-control#16"]["action"]), ("ci_rerun_refused:403", True, False, 1, "post_handoff", "sovworks_architect", "held"))
-            # 4. Bounded oneshot tick: empty list no-op -> deterministic event producer + dedup on unchanged tick -> rollback via disable
             empty_p, tick_p, tick_sd = Path(td) / "empty.json", Path(td) / "tick.json", Path(td) / "tick_state"
             empty_p.write_text(json.dumps({"assignments": []}), encoding="utf-8")
             t_empty = run_assigned_routine_tick(assignments_path=empty_p, enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=tick_sd)
             tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"]}]}), encoding="utf-8")
-            t1 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
-            t2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            t1, t2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd), run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
+            gh_el = _FakeGH(draft=True, base_ref="release", checks_by_sha={SHA1: [_ci_check("test", "success"), _rev_check("success")]})
+            t_d1 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            gh_el.draft = False
+            t_d2 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
+            gh_el.base_ref = "main"
+            t_d3 = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_el, gh_merge=gh_el, state_dir=tick_sd)
             tick_p.write_text(json.dumps({"assignments": [{"repo": "sovereignworks/sov-control", "pr_number": 16, "required_ci_checks": ["test"], "enabled": False}]}), encoding="utf-8")
             t_rb = run_assigned_routine_tick(assignments_path=tick_p, enrolled=ENROLLED, gh_read=gh_prot, gh_merge=gh_prot, state_dir=tick_sd)
-            self.assertEqual((t_empty["action"], t_empty["processed"], t1["results"][0]["action"], t2["results"][0]["action"], t2["results"][0]["reconciler_invoked"], t_rb["action"], t_rb["processed"]), ("noop", 0, "held", "duplicate_event_ignored", False, "noop", 0))
+            self.assertEqual((t_empty["action"], t_empty["processed"], t1["results"][0]["action"], t2["results"][0]["action"], t2["results"][0]["reconciler_invoked"], t_d1["results"][0]["reason"], t_d2["results"][0]["reason"], t_d3["results"][0]["action"], t_rb["action"]), ("noop", 0, "held", "duplicate_event_ignored", False, "pr_is_draft", "base_ref_mismatch:release!=main", "merged", "noop"))
 
 
 if __name__ == "__main__":

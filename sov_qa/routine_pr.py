@@ -636,10 +636,11 @@ def build_pr_event_id(
 ) -> str:
     """Produce a deterministic state-fingerprint event_id for one assigned PR (no duplicate on unchanged state)."""
     head = str((pr.get("head") or {}).get("sha") or "").strip().lower()
-    base = str((pr.get("base") or {}).get("sha") or "").strip().lower()
+    base = pr.get("base") or {}
+    base_sha, base_ref = str(base.get("sha") or "").strip().lower(), str(base.get("ref") or "").strip()
     labels = sorted(str(lb.get("name") or "").strip().lower() for lb in (pr.get("labels") or []) if isinstance(lb, dict))
     chk_sig, rev_sig = _event_fingerprint_parts(checks, reviews)
-    blob = json.dumps({"r": target.repo.lower(), "n": target.pr_number, "h": head, "b": base, "s": pr.get("state"), "m": bool(pr.get("merged")), "ms": pr.get("mergeable_state"), "l": labels, "c": chk_sig, "v": rev_sig}, sort_keys=True)
+    blob = json.dumps({"r": target.repo.lower(), "n": target.pr_number, "h": head, "b": base_sha, "br": base_ref, "d": bool(pr.get("draft")), "s": pr.get("state"), "m": bool(pr.get("merged")), "mb": pr.get("mergeable"), "ms": pr.get("mergeable_state"), "l": labels, "c": chk_sig, "v": rev_sig}, sort_keys=True)
     return f"tick:{target.repo.lower()}#{target.pr_number}:{hashlib.sha256(blob.encode('utf-8')).hexdigest()[:16]}"
 
 
