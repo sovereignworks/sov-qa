@@ -20,15 +20,6 @@ BASE_A, APPR_A, HEAD_A, BASE_NEW = "1" * 40, "2" * 40, "3" * 40, "4" * 40
 PROT_PATCH = [{"filename": "sov_qa/policy.py", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1\n"}]
 
 
-class _CompareStubGH(StubGitHub):
-    def __init__(self, *, compare_map: dict[tuple[str, str], dict[str, Any]], **kw: Any) -> None:
-        super().__init__(**kw)
-        self._compare_map = dict(compare_map)
-
-    def compare_commits_meta(self, _o: str, _r: str, base: str, head: str) -> dict[str, Any]:
-        return dict(self._compare_map[(base, head)])
-
-
 class TestUnchangedProtectedContentApproval(unittest.TestCase):
     def test_ci_gate_guard_reuses_unrevoked_approval_and_blocks_changed_revoked_stale_and_diverged(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -84,17 +75,17 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
         target = routine_pr.RoutinePRTarget(repo="sovereignworks/demo", pr_number=7, required_ci_checks=("gate-guard", "test"))
         with tempfile.TemporaryDirectory() as td:
             # 1. Direct review reuses unrevoked prior approval (including version-only pyproject.toml) AND still runs current-head reviewer
-            gh_rev, ag = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_ok), StaticAgent({"verdict": "APPROVE", "summary": "ok", "findings": []})
+            gh_rev, ag = StubGitHub(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_ok), StaticAgent({"verdict": "APPROVE", "summary": "ok", "findings": []})
             res_rev = review_direct_pr(repo_slug="sovereignworks/demo", pr_number=7, enrolled=ENROLLED, gh=gh_rev, agent=ag, author_family="google", ledger_path=Path(td) / "l.json", mirror_root=None)  # type: ignore[arg-type]
             self.assertTrue(res_rev["approved"] and len(ag.prompts) == 1)
             cmp_pyp = {**cmp_ok, (APPR_A, HEAD_A): {"status": "ahead", "merge_base_sha": APPR_A, "files": [{"filename": "pyproject.toml", "previous_filename": "", "status": "modified"}]}}
             py_a, py_b, py_bad = '[project]\nversion = "0.1.0"\n[tool.ruff]\nline-length = 100\n', '[project]\nversion = "0.2.0"\n[tool.ruff]\nline-length = 100\n', '[project]\nversion = "0.2.0"\n[tool.ruff]\nline-length = 240\n'
             self.assertFalse(any(policy.pyproject_gate_sections_equal(a, b) for a, b in ((None, None), (None, ""), ("", None))))
             for ref_map, exp in (({APPR_A: py_a, HEAD_A: py_b}, "markcromwell"), ({APPR_A: py_a, HEAD_A: py_bad}, ""), ({}, "")):
-                gh_py = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_pyp, by_ref=ref_map)
+                gh_py = StubGitHub(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, compare_map=cmp_pyp, by_ref=ref_map)
                 self.assertEqual(resolve_pr_human_gate_approver(gh_py, "sovereignworks", "demo", gh_py.get_pr("sovereignworks", "demo", 7), HEAD_A), exp)
             # 2. Routine PR reconciler merges automatically on unchanged protected content + green current-head checks
-            gh_m = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, checks_by_sha=checks_ok, compare_map=cmp_ok)
+            gh_m = StubGitHub(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, checks_by_sha=checks_ok, compare_map=cmp_ok)
             res_m = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_m, gh_merge=gh_m, state_dir=None)  # type: ignore[arg-type]
             self.assertTrue(res_m["ok"] and res_m["merged"] and res_m["human_approved_by"] == "markcromwell")
             # 3. Changed protected content, revoked approval, stale base, diverged history, and 300-file truncation ALL fail closed (0 calls / 0 merges)
@@ -106,7 +97,7 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
                 ("truncated_300", revs_ok, {**cmp_ok, (APPR_A, HEAD_A): {"status": "ahead", "merge_base_sha": APPR_A, "files": [{"filename": f"f{i}.py", "previous_filename": "", "status": "modified"} for i in range(300)]}}),
             )
             for label, revs, cmap in bad_cases:
-                gh_bad = _CompareStubGH(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs, checks_by_sha=checks_ok, compare_map=cmap)
+                gh_bad = StubGitHub(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs, checks_by_sha=checks_ok, compare_map=cmap)
                 ag_bad = StaticAgent({"verdict": "APPROVE", "summary": "ok", "findings": []})
                 r_bad = review_direct_pr(repo_slug="sovereignworks/demo", pr_number=7, enrolled=ENROLLED, gh=gh_bad, agent=ag_bad, author_family="google", ledger_path=Path(td) / f"{label}.json", mirror_root=None)  # type: ignore[arg-type]
                 m_bad = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_bad, gh_merge=gh_bad, state_dir=None)  # type: ignore[arg-type]

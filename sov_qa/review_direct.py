@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
 import secrets
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .http_util import (
@@ -44,6 +48,7 @@ from .review import (
     _load_strict_r2_delta,
     _max_rounds_for_profile,
     _persist_escalation,
+    _persist_seat_recovery,
     _prior_reviewed_sha,
     _record_retryable_state,
     _resolve_ledger_path,
@@ -217,105 +222,283 @@ def _select_for_seat(
     return {"family": next_fam, "review_tier": "top"}
 
 
-def _invoke_agent_safe(agent: AgentClient, payload: dict) -> dict:
+_UNAVAILABLE_MARKERS = (
+    "429", "503", "502", "oauth", "revoked", "rate_limit", "rate limited",
+    "unavailable", "unhealthy", "circuit", "down", "insufficient_distinct_reviewer_families",
+)
+
+
+def _extract_local_timeout_call_id(exc: Exception) -> str | None:
+    msg = str(exc)
+    if "agent_call_timeout:" in msg:
+        return msg.split("agent_call_timeout:", 1)[1].strip().split()[0] or None
+    return None
+
+
+def _supports_on_call_created(agent: AgentClient) -> bool:
     try:
+        params = inspect.signature(agent.call_and_wait).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_call_created" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _invoke_agent_safe(
+    agent: AgentClient, payload: dict, *, on_call_created: Callable[[str], None] | None = None,
+) -> dict:
+    fam = str((payload.get("select") or {}).get("family") or "").strip().lower()
+    try:
+        if on_call_created is not None and _supports_on_call_created(agent):
+            return agent.call_and_wait(payload, on_call_created=on_call_created)
         return agent.call_and_wait(payload)
-    except (HttpClientError, TimeoutError) as exc:
-        return {
-            "id": None,
-            "state": "failed",
-            "family": str((payload.get("select") or {}).get("family") or "").strip().lower(),
-            "error": str(exc),
-        }
+    except TimeoutError as exc:
+        return {"id": _extract_local_timeout_call_id(exc), "state": "local_timeout", "family": fam, "error": str(exc)}
+    except HttpClientError as exc:
+        return {"id": None, "state": "failed", "family": fam, "error": str(exc)}
 
 
-def _call_seat_with_failover(
-    agent: AgentClient,
-    base_payload: dict,
-    *,
-    seat_idx: int,
-    primary_alias: str | None,
-    used_families: set[str],
-    failed_families: set[str],
-    candidate_families: tuple[str, ...],
-) -> tuple[dict, str]:
+def _classify_call_outcome(run: dict) -> str:
+    st = str(run.get("state") or "").strip().lower()
+    err = str(run.get("error") or "").strip().lower()
+    if st == "done":
+        return "done"
+    if st in ("running", "queued", "pending", "local_timeout", "poll_error", "unknown") or "agent_call_timeout:" in err:
+        return "pending"
+    if st == "unavailable" or any(m in err for m in _UNAVAILABLE_MARKERS):
+        return "unavailable"
+    if st in ("timed_out", "timeout") or "timeout" in err or "timed out" in err:
+        return "terminal_timeout"
+    return "terminal_failed"
+
+
+def _is_family_healthy(agent: AgentClient, family: str) -> bool:
+    fn = getattr(agent, "is_family_healthy", None)
+    return bool(fn(family)) if callable(fn) else True
+
+
+def _seat_binding(
+    *, full_repo: str, task_key: str, pr_key: str, round_number: int, base_sha: str, head_sha: str,
+    review_profile: str, prior_sha: str | None, policy_paths: list[str], needed: int, author_family: str,
+) -> dict:
+    scope_raw = json.dumps({"p": review_profile, "prior": prior_sha or "", "paths": sorted(policy_paths)}, sort_keys=True)
+    return {
+        "repo": full_repo, "task_key": task_key, "pr_key": pr_key, "round_number": round_number,
+        "base_sha": base_sha, "head_sha": head_sha, "policy_seats": needed, "author_family": author_family,
+        "scope_sha256": hashlib.sha256(scope_raw.encode("utf-8")).hexdigest()[:16],
+    }
+
+
+def _reconcile_seat_call(agent: AgentClient, seat_st: dict) -> tuple[str, dict | None]:
+    cid = str(seat_st.get("call_id") or "").strip()
+    if not cid:
+        return ("pending", None) if seat_st.get("status") == "in_flight" else ("none", None)
+    get_fn = getattr(agent, "get_call", None)
+    if not callable(get_fn):
+        return "pending", None
     try:
-        select = _select_for_seat(
-            seat_idx,
-            alias=primary_alias,
-            used_families=used_families | failed_families,
-            candidate_families=candidate_families,
-        )
-    except RuntimeError as exc:
-        return {"id": None, "state": "failed", "family": "", "error": str(exc)}, ""
-    run = _invoke_agent_safe(agent, {**base_payload, "select": select})
-    while run.get("state") != "done":
-        for raw_f in (run.get("family"), select.get("family")):
-            if fam_val := str(raw_f or "").strip().lower():
-                failed_families.add(fam_val)
-        nxt = next(
-            (fn for f in candidate_families if (fn := f.strip().lower()) and fn not in (used_families | failed_families)),
-            None,
-        )
-        if not nxt:
-            break
-        select = {"family": nxt, "review_tier": "top"}
-        run = _invoke_agent_safe(agent, {**base_payload, "select": select})
-    return run, str(run.get("family") or "").strip().lower()
+        run = get_fn(cid)
+    except (HttpClientError, TimeoutError, OSError):
+        return "pending", None
+    return (_classify_call_outcome(run), run) if isinstance(run, dict) else ("pending", None)
 
 
-def _run_review_seats(
-    *,
-    agent: AgentClient,
-    full_repo: str,
-    short: str,
-    head_sha: str,
-    prompt: str,
-    author_family: str,
-    needed: int,
-    has_workspace: bool,
-    primary_alias: str | None,
-    candidate_families: tuple[str, ...],
-) -> tuple[list[dict], bool]:
-    seats, used_families, failed_families, infra_error = [], {author_family}, set(), False
+def _pick_healthy_fallback(
+    agent: AgentClient, candidate_families: tuple[str, ...], excluded: set[str],
+) -> str | None:
+    return next(
+        (fn for f in candidate_families if (fn := f.strip().lower()) and fn not in excluded and _is_family_healthy(agent, fn)),
+        None,
+    )
+
+
+def _select_initial_seat(
+    agent: AgentClient, seat_st: dict, *, seat_idx: int, primary_alias: str | None,
+    excluded: set[str], candidate_families: tuple[str, ...],
+) -> tuple[dict | None, str]:
+    try:
+        sel = _select_for_seat(seat_idx, alias=primary_alias, used_families=excluded, candidate_families=candidate_families)
+    except RuntimeError:
+        return None, "exhausted"
+    sfam = str(sel.get("family") or "").strip().lower()
+    if not sfam or _is_family_healthy(agent, sfam):
+        return sel, "initial"
+    seat_st["tried_families"] = sorted({*list(seat_st.get("tried_families") or []), sfam})
+    seat_st["primary_family"] = sfam
+    return None, "unavailable"
+
+
+def _choose_next_seat_dispatch(
+    agent: AgentClient, seat_st: dict, *, seat_idx: int, primary_alias: str | None,
+    used_families: set[str], candidate_families: tuple[str, ...], last_outcome: str,
+) -> tuple[dict | None, str]:
+    tried = {str(f).strip().lower() for f in (seat_st.get("tried_families") or []) if str(f).strip()}
+    if int(seat_st.get("attempts") or 0) == 0:
+        sel, mode = _select_initial_seat(agent, seat_st, seat_idx=seat_idx, primary_alias=primary_alias, excluded=used_families | tried, candidate_families=candidate_families)
+        if mode != "unavailable":
+            return sel, mode
+        tried = {str(f).strip().lower() for f in (seat_st.get("tried_families") or []) if str(f).strip()}
+        last_outcome = "unavailable"
+    primary = str(seat_st.get("primary_family") or "").strip().lower()
+    can_retry = last_outcome == "terminal_timeout" and int(seat_st.get("same_family_retries") or 0) < 1
+    if can_retry and primary and primary not in used_families and _is_family_healthy(agent, primary):
+        return {"family": primary, "review_tier": "top"}, "retry_same"
+    if int(seat_st.get("fallback_attempts") or 0) < 1 and (fb := _pick_healthy_fallback(agent, candidate_families, used_families | tried)):
+        return {"family": fb, "review_tier": "top"}, "fallback"
+    return None, "exhausted"
+
+
+def _finalize_seat_done(seat_st: dict, run: dict, used_families: set[str], persist_fn: Callable[..., None]) -> tuple[str, dict]:
+    fam = str(run.get("family") or "").strip().lower()
+    if fam not in CANONICAL_FAMILIES or fam in used_families:
+        reason = f"reviewer_same_or_invalid_family:{fam}"
+        return "routing_fault", {"call_id": run.get("id"), "family": fam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [f"Seat invalid/duplicate family: {fam}"]}
+    verdict_seat = {"call_id": run.get("id"), "family": fam, **parse_verdict_json(str(run.get("answer") or ""))}
+    seat_st.update({"status": "completed", "family": fam, "call_id": run.get("id"), "verdict_seat": verdict_seat})
+    used_families.add(fam)
+    persist_fn()
+    return "completed", verdict_seat
+
+
+def _reconcile_inflight_seat(
+    agent: AgentClient, seat_st: dict, used_families: set[str], unavailable_families: set[str], persist_fn: Callable[..., None],
+) -> tuple[str | None, dict | None, str]:
+    rec_out, rec_run = _reconcile_seat_call(agent, seat_st)
+    if rec_out == "done" and rec_run is not None:
+        st, out = _finalize_seat_done(seat_st, rec_run, used_families, persist_fn)
+        return st, out, rec_out
+    if rec_out == "pending":
+        persist_fn("pending_seat_recovery")
+        return "pending", None, "pending"
+    if rec_out == "unavailable" and seat_st.get("family"):
+        unavailable_families.add(str(seat_st["family"]).strip().lower())
+    seat_st.update({"status": rec_out, "last_outcome": rec_out, "last_error": str((rec_run or {}).get("error") or rec_out)})
+    persist_fn()
+    return None, None, rec_out
+
+
+def _record_seat_call_result(
+    seat_st: dict, run: dict, sfam: str, used_families: set[str], unavailable_families: set[str], persist_fn: Callable[..., None],
+) -> tuple[str | None, dict | None, str]:
+    rfam = str(run.get("family") or sfam).strip().lower()
+    if rfam:
+        seat_st.update({"family": rfam, "primary_family": str(seat_st.get("primary_family") or rfam), "tried_families": sorted({*list(seat_st.get("tried_families") or []), rfam})})
+    if run.get("id"):
+        seat_st["call_id"] = run["id"]
+    outcome = _classify_call_outcome(run)
+    if outcome == "done":
+        st, out = _finalize_seat_done(seat_st, run, used_families, persist_fn)
+        return st, out, outcome
+    if outcome == "pending":
+        seat_st.update({"status": "in_flight", "last_outcome": "pending", "last_error": str(run.get("error") or "pending")})
+        persist_fn("pending_seat_recovery")
+        return "pending", None, "pending"
+    if outcome == "unavailable" and rfam:
+        unavailable_families.add(rfam)
+    seat_st.update({"status": outcome, "last_outcome": outcome, "last_error": str(run.get("error") or run.get("state") or outcome)})
+    persist_fn()
+    return None, None, outcome
+
+
+def _dispatch_seat_attempt(
+    *, agent: AgentClient, base_payload: dict, seat_st: dict, sel: dict, mode: str,
+    used_families: set[str], unavailable_families: set[str], persist_fn: Callable[..., None],
+    retry_backoff_s: float, sleep_fn: Callable[[float], None],
+) -> tuple[str | None, dict | None, str]:
+    if mode == "retry_same" and retry_backoff_s > 0:
+        sleep_fn(retry_backoff_s)
+    sfam = str(sel.get("family") or "").strip().lower()
+    seat_st.update({
+        "status": "in_flight", "call_id": None, "attempts": int(seat_st.get("attempts") or 0) + 1,
+        "same_family_retries": int(seat_st.get("same_family_retries") or 0) + (1 if mode == "retry_same" else 0),
+        "fallback_attempts": int(seat_st.get("fallback_attempts") or 0) + (1 if mode == "fallback" else 0),
+        "primary_family": str(seat_st.get("primary_family") or sfam),
+        "tried_families": sorted({*list(seat_st.get("tried_families") or []), *([sfam] if sfam else [])}),
+    })
+    persist_fn()
+
+    def _on_created(cid: str) -> None:
+        seat_st["call_id"] = cid
+        persist_fn("pending_seat_recovery")
+
+    run = _invoke_agent_safe(agent, {**base_payload, "select": sel}, on_call_created=_on_created)
+    return _record_seat_call_result(seat_st, run, sfam, used_families, unavailable_families, persist_fn)
+
+
+def _exhausted_seat_dict(seat_idx: int, seat_st: dict, persist_fn: Callable[..., None]) -> dict:
+    reason = f"reviewer_infra_failed:{seat_st.get('last_error') or 'seat_recovery_exhausted'}"
+    seat_st.update({"status": "exhausted", "last_error": reason})
+    persist_fn()
+    return {"call_id": seat_st.get("call_id"), "family": seat_st.get("family", ""), "verdict": "INFRA_ERROR", "summary": reason, "findings": [f"Seat {seat_idx + 1} infra/routing fault: {reason}"]}
+
+
+def _recover_or_run_seat(
+    *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict, primary_alias: str | None,
+    used_families: set[str], unavailable_families: set[str], candidate_families: tuple[str, ...],
+    persist_fn: Callable[..., None], retry_backoff_s: float, sleep_fn: Callable[[float], None],
+) -> tuple[str, dict | None]:
+    last_outcome = str(seat_st.get("last_outcome") or "")
+    if seat_st.get("status") == "in_flight":
+        done_st, done_out, last_outcome = _reconcile_inflight_seat(agent, seat_st, used_families, unavailable_families, persist_fn)
+        if done_st is not None:
+            return done_st, done_out
+    for _ in range(3):
+        sel, mode = _choose_next_seat_dispatch(
+            agent, seat_st, seat_idx=seat_idx, primary_alias=primary_alias,
+            used_families=used_families | unavailable_families, candidate_families=candidate_families, last_outcome=last_outcome,
+        )
+        if sel is None:
+            return "exhausted", _exhausted_seat_dict(seat_idx, seat_st, persist_fn)
+        done_st, done_out, last_outcome = _dispatch_seat_attempt(
+            agent=agent, base_payload=base_payload, seat_st=seat_st, sel=sel, mode=mode,
+            used_families=used_families, unavailable_families=unavailable_families, persist_fn=persist_fn,
+            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+        )
+        if done_st is not None:
+            return done_st, done_out
+    return "exhausted", _exhausted_seat_dict(seat_idx, seat_st, persist_fn)
+
+
+def _init_recovery_map(existing_recovery: dict | None, binding: dict, author_family: str) -> tuple[dict, dict[str, dict], set[str]]:
+    rec = dict(existing_recovery) if isinstance(existing_recovery, dict) else {"binding": binding, "seats": {}}
+    seat_map: dict[str, dict] = {str(k): dict(v) for k, v in (rec.get("seats") or {}).items() if isinstance(v, dict)}
+    rec["seats"] = seat_map
+    used = {author_family, *(str(s["family"]).strip().lower() for s in seat_map.values() if s.get("status") == "completed" and s.get("family"))}
+    return rec, seat_map, used
+
+
+def _run_review_seats_durable(
+    *, agent: AgentClient, full_repo: str, short: str, head_sha: str, prompt: str, author_family: str,
+    needed: int, has_workspace: bool, primary_alias: str | None, candidate_families: tuple[str, ...],
+    binding: dict, existing_recovery: dict | None, persist_recovery: Callable[[dict, str], None],
+    retry_backoff_s: float, sleep_fn: Callable[[float], None],
+) -> tuple[list[dict], str, list[str]]:
+    if existing_recovery is not None and existing_recovery.get("binding") != binding:
+        return [], "binding_mismatch", []
+    rec, seat_map, used_families = _init_recovery_map(existing_recovery, binding, author_family)
+    unavailable_families: set[str] = set()
     base_payload: dict = {
-        "prompt": prompt,
-        "input_tiers": ["external_ok"],
-        "writable_workspace": False,
-        "exclude_family": author_family,
-        "target_repo": full_repo,
-        "timeout_s": 300,
-        "wait_s": 60,
+        "prompt": prompt, "input_tiers": ["external_ok"], "writable_workspace": False,
+        "exclude_family": author_family, "target_repo": full_repo, "timeout_s": 300, "wait_s": 60,
         **({"workspace_repo": short, "workspace_ref": head_sha} if has_workspace else {}),
     }
+    seats: list[dict] = []
     for seat_idx in range(needed):
-        run, fam = _call_seat_with_failover(
-            agent,
-            base_payload,
-            seat_idx=seat_idx,
-            primary_alias=primary_alias,
-            used_families=used_families,
-            failed_families=failed_families,
-            candidate_families=candidate_families,
+        seat_st = seat_map.setdefault(str(seat_idx), {"seat_idx": seat_idx, "status": "new", "attempts": 0, "same_family_retries": 0, "fallback_attempts": 0, "tried_families": []})
+        if seat_st.get("status") == "completed" and isinstance(seat_st.get("verdict_seat"), dict):
+            seats.append(dict(seat_st["verdict_seat"]))
+            continue
+        state, seat_out = _recover_or_run_seat(
+            agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st, primary_alias=primary_alias,
+            used_families=used_families, unavailable_families=unavailable_families, candidate_families=candidate_families,
+            persist_fn=lambda st="in_progress": persist_recovery(rec, st), retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
         )
-        if run.get("state") != "done" or fam not in CANONICAL_FAMILIES or fam in used_families:
-            infra_error = True
-            reason = (
-                f"reviewer_same_or_invalid_family:{fam}"
-                if run.get("state") == "done"
-                else f"reviewer_infra_failed:{run.get('error') or run.get('state')}"
-            )
-            seats.append({
-                "call_id": run.get("id"),
-                "family": fam,
-                "verdict": "INFRA_ERROR",
-                "summary": reason,
-                "findings": [f"Seat {seat_idx + 1} infra/routing fault: {reason}"],
-            })
-            break
-        used_families.add(fam)
-        seats.append({"call_id": run.get("id"), "family": fam, **parse_verdict_json(str(run.get("answer") or ""))})
-    return seats, infra_error
+        if state == "completed" and seat_out is not None:
+            seats.append(seat_out)
+            continue
+        if state == "pending":
+            return seats, "pending", [str(s["call_id"]) for s in seat_map.values() if s.get("status") == "in_flight" and s.get("call_id")]
+        return seats + ([seat_out] if seat_out is not None else []), state, []
+    return seats, "done", []
 
 
 def _prepare_rereview_scope(
@@ -667,6 +850,57 @@ def _check_direct_round_gate(
     )
 
 
+def _handle_seat_recovery_outcome(
+    seat_status: str, *, ledger_file: Path | None, task_key: str, pr_key: str, prev: dict,
+    full_repo: str, pr_number: int, head_sha: str, prior_sha: str | None, round_number: int,
+    max_rounds: int, clean_author: str, seats: list[dict], pending_ids: list[str],
+) -> dict | None:
+    if seat_status == "binding_mismatch":
+        esc = _escalation_block(
+            "stale_head_during_seat_recovery", task_key=task_key, pr_key=pr_key,
+            head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prev=prev,
+        )
+        _persist_escalation(ledger_file, task_key, pr_key, prev, esc["architect_decision"])
+        return esc
+    if seat_status == "pending":
+        return {
+            "ok": False, "approved": False, "retryable": True, "reason": "seat_pending_reconciliation",
+            "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha, "author_family": clean_author,
+            "pending_call_ids": pending_ids, "seats": seats,
+        }
+    if seat_status == "routing_fault" and not any(s.get("verdict") == "CHANGES_REQUESTED" for s in seats):
+        return _record_retryable(ledger_file, task_key, pr_key, prev, head_sha, "reviewer_infra_failure", full_repo, pr_number, clean_author, seats)
+    if seat_status not in ("exhausted", "routing_fault"):
+        return None
+    dissent_entry = {"round": round_number, "head_sha": head_sha, "seats": [{"family": s["family"], "verdict": s["verdict"], "call_id": s.get("call_id")} for s in seats]}
+    esc_reason = "seat_routing_fault_with_dissent" if seat_status == "routing_fault" else "seat_recovery_exhausted"
+    dec = _build_architect_decision(
+        reason=esc_reason, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+        prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+        findings=[f for s in seats for f in (s.get("grounded_findings") or s.get("findings") or [])],
+        dissent=[*list(prev.get("dissent_history") or []), dissent_entry],
+    )
+    _persist_escalation(ledger_file, task_key, pr_key, prev, dec)
+    return {
+        **_retryable_result("reviewer_infra_failure", full_repo, pr_number, head_sha, clean_author, seats),
+        "stop_automatic_calls": True, "escalate_to_architect": True, "next_owner": "architect", "architect_decision": dec,
+    }
+
+
+def _begin_round_recovery(
+    task_key: str, pr_key: str, prev: dict, *,
+    full_repo: str, round_number: int, base_sha: str, head_sha: str,
+    review_profile: str, prior_sha: str | None, policy_paths: list[str], needed: int, author_family: str,
+) -> tuple[dict, dict | None]:
+    resuming_rec = prev.get("seat_recovery") if (prev.get("status") == "pending_seat_recovery" and isinstance(prev.get("seat_recovery"), dict)) else None
+    binding = _seat_binding(
+        full_repo=full_repo, task_key=task_key, pr_key=pr_key, round_number=round_number,
+        base_sha=base_sha, head_sha=head_sha, review_profile=review_profile, prior_sha=prior_sha,
+        policy_paths=policy_paths, needed=needed, author_family=author_family,
+    )
+    return binding, resuming_rec
+
+
 def review_direct_pr(
     *,
     repo_slug: str,
@@ -682,6 +916,8 @@ def review_direct_pr(
     task_key: str | None = None,
     review_profile: str = "standard",
     expected_head_sha: str | None = None,
+    retry_backoff_s: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict:
     """Run a read-only bounded two-round cross-family review of a direct PR and stamp sov-qa/review."""
     clean_author = author_family.strip().lower()
@@ -727,7 +963,12 @@ def review_direct_pr(
             _restore_unstarted_round(ledger_file, resolved_task_key, pr_key, prev)
             return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
 
-        seats, infra_error = _run_review_seats(
+        binding, resuming_rec = _begin_round_recovery(
+            resolved_task_key, pr_key, prev, full_repo=full_repo, round_number=round_number,
+            base_sha=base_sha, head_sha=head_sha, review_profile=review_profile,
+            prior_sha=prior_sha, policy_paths=policy_paths, needed=needed, author_family=clean_author,
+        )
+        seats, seat_status, pending_ids = _run_review_seats_durable(
             agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
             prompt=_direct_prompt(
                 full_repo, pr, files, load_required_skill(SKILLS_DIR / "review.md"),
@@ -737,8 +978,20 @@ def review_direct_pr(
             ),
             author_family=clean_author, needed=needed, has_workspace=has_workspace,
             primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
+            binding=binding, existing_recovery=resuming_rec,
+            persist_recovery=lambda rec, st="in_progress": _persist_seat_recovery(
+                ledger_file, resolved_task_key, pr_key, prev, head_sha=head_sha, base_sha=base_sha,
+                prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, seat_recovery=rec, status=st,
+            ),
+            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
         )
-        retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=infra_error, changed_lines=changed_lines, prior_lines=prior_lines)
+        if (rec_early := _handle_seat_recovery_outcome(
+            seat_status, ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
+            full_repo=full_repo, pr_number=pr_number, head_sha=head_sha, prior_sha=prior_sha,
+            round_number=round_number, max_rounds=max_rounds, clean_author=clean_author, seats=seats, pending_ids=pending_ids,
+        )) is not None:
+            return rec_early
+        retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=False, changed_lines=changed_lines, prior_lines=prior_lines)
         if retry_reason is not None:
             return _record_retryable(ledger_file, resolved_task_key, pr_key, prev, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
 

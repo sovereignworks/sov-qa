@@ -19,6 +19,7 @@ from .http_util import GitHubClient, HttpClientError, load_token_file, validate_
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     find_gate_tamper_paths,
+    latest_unrevoked_human_approval,
     normalize_rel_path,
 )
 from .review import REVIEW_CHECK_NAME
@@ -169,7 +170,7 @@ def _parse_runner_json(stdout: str) -> dict[str, Any] | None:
 
 def default_review_runner(
     *, review_bin: str = "/usr/local/sbin/sov-qa-review-pr", github_token_file: str = "/etc/sovworks/github_token_review",
-    agent_token_file: str = "/etc/sovworks/agent_token_review", timeout_s: float = 600.0,
+    agent_token_file: str = "/etc/sovworks/agent_token_review", timeout_s: float = 960.0,
 ) -> Callable[..., dict[str, Any]]:
     """Invoke the existing sanctioned read-only sov-qa-review-pr runner (zero new credentials)."""
 
@@ -267,6 +268,17 @@ def _check_mergeability(
     return None
 
 
+def _extract_runner_payload(run_out: object) -> dict[str, Any]:
+    if not isinstance(run_out, dict):
+        return {}
+    raw_res = run_out.get("result")
+    if isinstance(raw_res, dict):
+        return raw_res
+    if isinstance(run_out.get("stdout"), str) and (parsed := _parse_runner_json(run_out["stdout"])) is not None:
+        return parsed
+    return run_out
+
+
 def _trigger_missing_review(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str, head_sha: str, task_key: str,
     checks: list[dict[str, Any]], *, review_runner: Callable[..., dict[str, Any]], failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
@@ -280,12 +292,11 @@ def _trigger_missing_review(
         )
     except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
         return checks, None, _res(ok=False, action="held", reason=f"review_runner_error:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
-    raw_res = run_out.get("result") if isinstance(run_out, dict) else None
-    if not isinstance(raw_res, dict) and isinstance(run_out, dict) and isinstance(run_out.get("stdout"), str):
-        raw_res = _parse_runner_json(run_out["stdout"])
-    parsed: dict[str, Any] = raw_res if isinstance(raw_res, dict) else (run_out if isinstance(run_out, dict) else {})
+    parsed = _extract_runner_payload(run_out)
     if parsed.get("stop_automatic_calls") or parsed.get("escalate_to_architect"):
         return checks, None, _route_architect_stop(state, failure_router, target, full_repo, head_sha, task_key, parsed, dry_run=dry_run)
+    if str(parsed.get("reason") or "") == "seat_pending_reconciliation":
+        return checks, None, _res(ok=True, action="waiting", reason="seat_pending_reconciliation", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, pending_call_ids=list(parsed.get("pending_call_ids") or []))
     if validate_sha(str((gh_read.get_pr(owner, short, target.pr_number).get("head") or {}).get("sha") or "")) != head_sha:
         return checks, None, _res(ok=True, action="waiting", reason="head_sha_changed_during_review", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     checks = gh_read.list_check_runs(owner, short, head_sha)
@@ -354,10 +365,99 @@ def _merge_exact_head(
     return {**(_res(ok=True, action="merged", reason="routine_pr_merged", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, merged=True, merge_sha=validate_sha(str(merged["sha"]))) if merged.get("merged") else _res(ok=False, action="held", reason="github_merge_refused", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)), **fresh_meta}
 
 
+def _parse_iso_ts(raw: object) -> datetime.datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=datetime.UTC)
+    except ValueError:
+        return None
+
+
+def _current_human_approval_ts(gh_read: GitHubClient, owner: str, short: str, pr: dict[str, Any], head_sha: str) -> tuple[str, datetime.datetime | None]:
+    reviews = gh_read.list_pr_reviews(owner, short, int(pr["number"]))
+    approver = resolve_pr_human_gate_approver(gh_read, owner, short, pr, head_sha, reviews=reviews)
+    _, approved_sha = latest_unrevoked_human_approval(reviews)
+    if not approver or not approved_sha:
+        return "", None
+    matched = [
+        r for r in reviews
+        if isinstance(r, dict) and str(r.get("commit_id") or "").strip().lower() == approved_sha
+        and str(r.get("state") or "").upper() == "APPROVED"
+        and str((r.get("user") or {}).get("login") or "").strip().lower() == approver.lower()
+    ]
+    ts_vals = [dt for r in matched if (dt := _parse_iso_ts(r.get("submitted_at"))) is not None]
+    return approver, (max(ts_vals) if ts_vals else None)
+
+
+_GUARD_STEP_TOKENS = ("gate-guard", "gate tamper", "approval guard")
+
+
+def _job_failed_only_for_gate_guard(job: dict[str, Any]) -> bool:
+    name = str(job.get("name") or "")
+    conc = str(job.get("conclusion") or "").lower()
+    if conc in ("success", "skipped", ""):
+        return True
+    failed_steps = [s for s in (job.get("steps") or []) if isinstance(s, dict) and str(s.get("conclusion") or "").lower() == "failure"]
+    if not failed_steps:
+        return False
+    if name == "gate-guard":
+        return all(any(tok in str(s.get("name") or "").lower() for tok in _GUARD_STEP_TOKENS) for s in failed_steps)
+    return all("gate-guard" in str(s.get("name") or "").lower() for s in failed_steps)
+
+
+def _is_sole_stale_approval_failure(jobs: list[dict[str, Any]], approved_at: datetime.datetime) -> bool:
+    guard = next((j for j in jobs if str(j.get("name") or "") == "gate-guard"), None)
+    if not isinstance(guard, dict) or str(guard.get("conclusion") or "").lower() != "failure":
+        return False
+    guard_done = _parse_iso_ts(guard.get("completed_at"))
+    return guard_done is not None and guard_done < approved_at and all(_job_failed_only_for_gate_guard(j) for j in jobs)
+
+
+def _find_stale_approval_run(runs: list[dict[str, Any]]) -> tuple[bool, int]:
+    if any(str(r.get("status") or "").lower() in ("queued", "in_progress", "waiting", "pending", "requested") for r in runs):
+        return True, 0
+    failed_runs = [r for r in runs if str(r.get("conclusion") or "").lower() == "failure" and int(r.get("id") or 0) > 0]
+    return False, (int(max(failed_runs, key=lambda r: int(r.get("id") or 0))["id"]) if failed_runs else 0)
+
+
+def _maybe_rerun_stale_approval_ci(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any], full_repo: str, head_sha: str,
+    protected: list[str], state: dict[str, Any], *, ci_rerun_client: GitHubClient | None, dry_run: bool,
+) -> dict[str, Any] | None:
+    if not protected or not hasattr(gh_read, "list_workflow_runs_for_sha") or not hasattr(gh_read, "list_workflow_run_jobs"):
+        return None
+    approver, approved_at = _current_human_approval_ts(gh_read, owner, short, pr, head_sha)
+    if not approver or approved_at is None:
+        return None
+    active, run_id = _find_stale_approval_run(gh_read.list_workflow_runs_for_sha(owner, short, head_sha))
+    if active:
+        return _res(ok=True, action="waiting", reason="ci_run_active", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, human_approved_by=approver)
+    reruns = dict(state.get("ci_reruns") or {})
+    rerun_key = f"{head_sha}:{run_id}"
+    if not run_id or reruns.get(rerun_key) or not _is_sole_stale_approval_failure(gh_read.list_workflow_run_jobs(owner, short, run_id), approved_at):
+        return None
+    if dry_run:
+        return _res(ok=True, action="would_rerun_stale_approval_ci", reason="dry_run_stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
+    client = ci_rerun_client or gh_read
+    if not hasattr(client, "rerun_failed_jobs"):
+        return None
+    try:
+        client.rerun_failed_jobs(owner, short, run_id)
+    except HttpClientError as exc:
+        return _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
+    reruns[rerun_key] = {"head_sha": head_sha, "run_id": run_id, "approved_by": approver, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
+    state["ci_reruns"] = dict(list(reruns.items())[-20:])
+    return _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
+
+
 def _reconcile_locked(
     target: RoutinePRTarget, ci_checks: tuple[str, ...], owner: str, short: str, full_repo: str,
     *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]],
     failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
+    ci_rerun_client: GitHubClient | None = None,
 ) -> dict[str, Any]:
     pr = gh_read.get_pr(owner, short, target.pr_number)
     if (elig := _check_pr_eligibility(pr, target, full_repo)) is not None:
@@ -375,6 +475,8 @@ def _reconcile_locked(
     if ci_state == "pending":
         return _res(ok=True, action="waiting", reason=f"waiting_for_ci:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, revision_changed=rev_changed)
     if ci_state == "failed":
+        if (rerun_res := _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run)) is not None:
+            return rerun_res
         return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items, dedupe_reason="ci_failed", dry_run=dry_run)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)
     meta = {"protected_files": protected, "human_approved_by": approver, "revision_changed": rev_changed}
@@ -394,7 +496,7 @@ def _reconcile_locked(
 def reconcile_routine_pr(
     target: RoutinePRTarget, *, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
     review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
-    state_dir: Path | None = None, dry_run: bool = False,
+    state_dir: Path | None = None, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
 ) -> dict[str, Any]:
     """Reconcile one explicitly authorized PR through protected-path, CI, review, and non-deploying merge gates."""
     ci_checks = _validate_target(target)
@@ -404,7 +506,7 @@ def reconcile_routine_pr(
         p = (state_dir / f"{key}.json") if state_dir is not None else None
         raw = json.loads(p.read_text(encoding="utf-8")) if (p is not None and p.is_file()) else None
         state = raw if isinstance(raw, dict) else {"last_head_sha": "", "routed": {}, "history": []}
-        res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run)
+        res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run, ci_rerun_client=ci_rerun_client)
         if not dry_run:
             _save_state(state_dir, key, state, res)
         return res
@@ -417,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--required-ci", {"action": "append", "required": True}), ("--base-ref", {"default": "main"}),
         ("--author-family", {"default": "google", "choices": CANONICAL_FAMILIES}), ("--engineering-owner", {"default": "neon"}),
         ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}), ("--github-api", {"default": "https://api.github.com"}),
-        ("--github-token-file", {"required": True}), ("--merge-token-file", {"default": ""}),
+        ("--github-token-file", {"required": True}), ("--merge-token-file", {"default": ""}), ("--ci-rerun-token-file", {"default": ""}),
         ("--review-bin", {"default": "/usr/local/sbin/sov-qa-review-pr"}), ("--review-github-token-file", {"default": "/etc/sovworks/github_token_review"}),
         ("--review-agent-token-file", {"default": "/etc/sovworks/agent_token_review"}), ("--state-dir", {"default": "/var/lib/sovworks/qa/routine_prs"}),
         ("--use-merge-queue", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}),
@@ -433,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         review_runner=default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file),
         state_dir=Path(args.state_dir) if args.state_dir else None,
         dry_run=bool(args.dry_run),
+        ci_rerun_client=GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

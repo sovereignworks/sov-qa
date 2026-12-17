@@ -6,234 +6,114 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
+from typing import Any
 
-from sov_qa.http_util import AgentClient, AgileClient, GitHubClient, HttpClientError
+from sov_qa.http_util import HttpClientError
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.review_direct import review_direct_pr
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr
+from tests._fixtures import QueuedAgent, StubAgile, StubGitHub
 
 SHA_HEAD = "3" * 40
 SHA_MERGE = "4" * 40
 
 
+def _approve_ans(summary: str) -> str:
+    return json.dumps({"verdict": "APPROVE", "summary": summary, "findings": []})
+
+
 class Sprint2FailureInjectionTests(unittest.TestCase):
     def test_mid_review_oauth_outage_and_429_failover_to_next_non_author_family(self) -> None:
         enrolled = {"owner": "sovereignworks", "direct_review_repos": ("sov-pub-kit",)}
-        gh = mock.Mock(spec=GitHubClient)
-        gh.get_pr.return_value = {
-            "number": 21,
-            "title": "Release integrity",
-            "body": "Body",
-            "state": "open",
-            "draft": False,
-            "user": {"login": "sovworks-builder[bot]"},
-            "base": {"sha": "0" * 40},
-            "head": {"sha": SHA_HEAD, "ref": "fix/release-integrity"},
-        }
-        gh.list_pr_file_patches.return_value = [
-            {"filename": "sov_pub_kit/sov_validate.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}
-        ]
-        # Seat 1 (anthropic) fails with revoked OAuth; fallback seat (openai) approves cleanly!
-        agent = mock.Mock(spec=AgentClient)
-        agent.call_and_wait.side_effect = [
-            {"id": "c-auth-fail", "state": "failed", "family": "anthropic", "error": "OAuth token revoked"},
-            {
-                "id": "c-openai-ok",
-                "state": "done",
-                "family": "openai",
-                "answer": json.dumps({"verdict": "APPROVE", "summary": "Verified via failover", "findings": []}),
-            },
-        ]
+        std_patch = [{"filename": "sov_pub_kit/sov_validate.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}]
+        auth_patch = [{"filename": "codex_app/api/auth.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}]
+
+        def _mk_gh(patches: list[dict[str, Any]]) -> StubGitHub:
+            return StubGitHub(head_sha=SHA_HEAD, base_sha="0" * 40, head_ref="fix/release-integrity", title="Release integrity", body="Body", patches=patches)
+
         with tempfile.TemporaryDirectory() as td:
-            res = review_direct_pr(
-                repo_slug="sovereignworks/sov-pub-kit",
-                pr_number=21,
-                enrolled=enrolled,
-                gh=gh,
-                agent=agent,
-                author_family="google",
-                ledger_path=Path(td) / "ledger.json",
-                mirror_root=Path(td) / "no-mirrors",
-            )
+            nm = Path(td) / "no-mirrors"
+            # 1. Seat 1 (anthropic) fails with revoked OAuth; fallback seat (openai) approves cleanly.
+            gh1 = _mk_gh(std_patch)
+            ag1 = QueuedAgent([
+                {"id": "c-auth-fail", "state": "failed", "family": "anthropic", "error": "OAuth token revoked"},
+                {"id": "c-openai-ok", "state": "done", "family": "openai", "answer": _approve_ans("Verified via failover")},
+            ])
+            res = review_direct_pr(repo_slug="sovereignworks/sov-pub-kit", pr_number=21, enrolled=enrolled, gh=gh1, agent=ag1, author_family="google", ledger_path=Path(td) / "l1.json", mirror_root=nm)  # type: ignore[arg-type]
             self.assertTrue(res["approved"], res)
             self.assertEqual(res["reviewer_families"], ["openai"])
-            self.assertEqual(agent.call_and_wait.call_count, 2)
-            self.assertEqual(agent.call_and_wait.call_args_list[1].args[0]["select"]["family"], "openai")
-            gh.create_check_run.assert_called_once()
+            self.assertEqual(len(ag1.dispatches), 2)
+            self.assertEqual(ag1.dispatches[1]["select"]["family"], "openai")
+            self.assertEqual(len(gh1.checks), 1)
 
-            # When ALL non-author families fail (429 / timeout / revoked), return retryable infra error without bogus fail check
-            gh.reset_mock()
-            agent_all_down = mock.Mock(spec=AgentClient)
-            agent_all_down.call_and_wait.return_value = {
-                "id": "c-429",
-                "state": "failed",
-                "family": "anthropic",
-                "error": "429 rate limited",
-            }
-            res_down = review_direct_pr(
-                repo_slug="sovereignworks/sov-pub-kit",
-                pr_number=21,
-                enrolled=enrolled,
-                gh=gh,
-                agent=agent_all_down,
-                author_family="google",
-                candidate_families=("anthropic", "openai"),
-                ledger_path=Path(td) / "ledger2.json",
-                mirror_root=Path(td) / "no-mirrors",
-            )
-            self.assertFalse(res_down["approved"])
-            self.assertTrue(res_down["retryable"])
-            self.assertEqual(res_down["reason"], "reviewer_infra_failure")
-            gh.create_check_run.assert_not_called()
+            # 2. When ALL non-author families fail (429 / timeout / revoked), return retryable infra error without bogus fail check.
+            gh2 = _mk_gh(std_patch)
+            ag2 = QueuedAgent([
+                {"id": "c-429-1", "state": "failed", "family": "anthropic", "error": "429 rate limited"},
+                {"id": "c-429-2", "state": "failed", "family": "anthropic", "error": "429 rate limited"},
+                {"id": "c-429-3", "state": "failed", "family": "openai", "error": "429 rate limited"},
+            ])
+            res_down = review_direct_pr(repo_slug="sovereignworks/sov-pub-kit", pr_number=21, enrolled=enrolled, gh=gh2, agent=ag2, author_family="google", candidate_families=("anthropic", "openai"), ledger_path=Path(td) / "l2.json", mirror_root=nm, retry_backoff_s=0.0)  # type: ignore[arg-type]
+            self.assertEqual((res_down["approved"], res_down["retryable"], res_down["reason"], gh2.checks), (False, True, "reviewer_infra_failure", []))
 
-            # Real HttpClientError(429) and TimeoutError exceptions also fail over cleanly!
-            gh.reset_mock()
-            agent_exc = mock.Mock(spec=AgentClient)
-            agent_exc.call_and_wait.side_effect = [
+            # 3. Real HttpClientError(429) fails over once to next healthy family cleanly.
+            gh3 = _mk_gh(std_patch)
+            ag3 = QueuedAgent([
                 HttpClientError(429, "rate_limited"),
-                TimeoutError("agent poll timed out"),
-                {
-                    "id": "c-xai-ok",
-                    "state": "done",
-                    "family": "xai",
-                    "answer": json.dumps({"verdict": "APPROVE", "summary": "OK after 429+timeout", "findings": []}),
-                },
-            ]
-            res_exc = review_direct_pr(
-                repo_slug="sovereignworks/sov-pub-kit",
-                pr_number=21,
-                enrolled=enrolled,
-                gh=gh,
-                agent=agent_exc,
-                author_family="google",
-                candidate_families=("Anthropic", "OpenAI", "xai"),
-                ledger_path=Path(td) / "ledger3.json",
-                mirror_root=Path(td) / "no-mirrors",
-            )
+                {"id": "c-openai-429-ok", "state": "done", "family": "openai", "answer": _approve_ans("OK after 429")},
+            ])
+            res_exc = review_direct_pr(repo_slug="sovereignworks/sov-pub-kit", pr_number=21, enrolled=enrolled, gh=gh3, agent=ag3, author_family="google", candidate_families=("Anthropic", "OpenAI", "xai"), ledger_path=Path(td) / "l3.json", mirror_root=nm, retry_backoff_s=0.0)  # type: ignore[arg-type]
             self.assertTrue(res_exc["approved"], res_exc)
-            self.assertEqual(res_exc["reviewer_families"], ["xai"])
+            self.assertEqual(res_exc["reviewer_families"], ["openai"])
 
-            # 2-seat review where Seat 1 fails over and exhausts remaining families returns retryable infra_error (not RuntimeError!)
-            gh.reset_mock()
-            gh.list_pr_file_patches.return_value = [
-                {"filename": "codex_app/api/auth.py", "status": "modified", "patch": "@@ -1 +1 @@\n+x = 1"}
-            ]
-            agent_2seat = mock.Mock(spec=AgentClient)
-            agent_2seat.call_and_wait.side_effect = [
+            # 4. 2-seat review where Seat 1 fails over and exhausts remaining families returns retryable infra_error (not RuntimeError).
+            gh4 = _mk_gh(auth_patch)
+            ag4 = QueuedAgent([
                 {"id": "c-a-down", "state": "failed", "family": "anthropic", "error": "OAuth revoked"},
-                {
-                    "id": "c-o-ok",
-                    "state": "done",
-                    "family": "openai",
-                    "answer": json.dumps({"verdict": "APPROVE", "summary": "Seat 1 OK", "findings": []}),
-                },
-            ]
-            res_2seat = review_direct_pr(
-                repo_slug="sovereignworks/sov-pub-kit",
-                pr_number=21,
-                enrolled=enrolled,
-                gh=gh,
-                agent=agent_2seat,
-                author_family="google",
-                candidate_families=("anthropic", "openai"),
-                ledger_path=Path(td) / "ledger4.json",
-                mirror_root=Path(td) / "no-mirrors",
-            )
-            self.assertFalse(res_2seat["approved"])
-            self.assertTrue(res_2seat["retryable"])
-            self.assertEqual(res_2seat["reason"], "reviewer_infra_failure")
-            gh.create_check_run.assert_not_called()
+                {"id": "c-o-ok", "state": "done", "family": "openai", "answer": _approve_ans("Seat 1 OK")},
+            ])
+            res_2seat = review_direct_pr(repo_slug="sovereignworks/sov-pub-kit", pr_number=21, enrolled=enrolled, gh=gh4, agent=ag4, author_family="google", candidate_families=("anthropic", "openai"), ledger_path=Path(td) / "l4.json", mirror_root=nm, retry_backoff_s=0.0)  # type: ignore[arg-type]
+            self.assertEqual((res_2seat["approved"], res_2seat["retryable"], res_2seat["reason"], gh4.checks), (False, True, "reviewer_infra_failure", []))
 
     def test_post_merge_crash_and_deploy_smoke_failure_injection_boundaries(self) -> None:
         enrolled = {"owner": "sovereignworks", "external_product_repos": ("sov-canary",)}
-        merged_pr = {
-            "number": 88,
-            "state": "closed",
-            "merged": True,
-            "merge_commit_sha": SHA_MERGE,
-            "head": {"ref": "story/st-88", "sha": SHA_HEAD, "repo": {"full_name": "sovereignworks/sov-canary"}},
-            "body": "Sov-Story-Id: st-88",
-        }
-        gh = mock.Mock(spec=GitHubClient)
-        gh.get_pr.return_value = merged_pr
-        gh.list_pr_files.return_value = ["app.py"]
-        gh.list_check_runs.return_value = [
+        checks = {SHA_HEAD: [
             {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "app_id": GITHUB_ACTIONS_APP_ID},
             {"id": 2, "name": REVIEW_CHECK_NAME, "status": "completed", "conclusion": "success", "app_id": 6105695},
-        ]
-        gh.merge_pr.side_effect = AssertionError("merge_pr must never be called on already-merged PR")
+        ]}
+        gh = StubGitHub(
+            head_sha=SHA_HEAD, head_ref="story/st-88", head_repo="sovereignworks/sov-canary", base_repo="sovereignworks/sov-canary",
+            state="closed", merged=True, merge_commit_sha=SHA_MERGE, body="Sov-Story-Id: st-88",
+            patches=[{"filename": "app.py", "patch": "@@ -1 +1 @@"}], checks_by_sha=checks,
+            merge_error=HttpClientError(409, "merge_pr must never be called on already-merged PR"),
+        )
+        req = {"test": {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {6105695}}
 
-        # 1. Inject deploy failure -> fails closed, zero record_delivery, clear diagnostic
-        agile_fail = mock.Mock(spec=AgileClient)
+        def _deploy_cfg(deploy_py: str, smoke_py: str) -> dict[str, Any]:
+            return {
+                "deploy_cmd": [sys.executable, "-c", deploy_py],
+                "smoke_cmd": [sys.executable, "-c", smoke_py],
+                "deploy_timeout_s": 10.0,
+                "smoke_timeout_s": 10.0,
+                "environment": "uat",
+                "idempotent_deploy": True,
+            }
+
         with tempfile.TemporaryDirectory() as td:
-            res_deploy_fail = ship_pr(
-                repo_slug="sov-canary",
-                pr_number=88,
-                enrolled=enrolled,
-                gh=gh,
-                mirror_dir=td,
-                required_checks={"test": {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {6105695}},
-                agile=agile_fail,
-                story_id="st-88",
-                review_id="rev-88",
-                deploy_config_override={
-                    "deploy_cmd": [sys.executable, "-c", "import sys; sys.exit(2)"],
-                    "smoke_cmd": [sys.executable, "-c", "print('ok')"],
-                    "deploy_timeout_s": 10.0,
-                    "smoke_timeout_s": 10.0,
-                    "environment": "uat",
-                    "idempotent_deploy": True,
-                },
-                provenance_dir=Path(td) / "prov",
-            )
-            self.assertFalse(res_deploy_fail["delivered"])
-            self.assertEqual(res_deploy_fail["reason"], "deploy_failed")
-            agile_fail.rpc.assert_not_called()
+            # 1. Inject deploy failure -> fails closed, zero record_delivery, clear diagnostic.
+            agile_fail = StubAgile()
+            res_fail = ship_pr(repo_slug="sov-canary", pr_number=88, enrolled=enrolled, gh=gh, mirror_dir=td, required_checks=req, agile=agile_fail, story_id="st-88", review_id="rev-88", deploy_config_override=_deploy_cfg("import sys; sys.exit(2)", "print('ok')"), provenance_dir=Path(td) / "prov")  # type: ignore[arg-type]
+            self.assertEqual((res_fail["delivered"], res_fail["reason"], agile_fail.calls, gh.merge_calls), (False, "deploy_failed", [], []))
 
-            # 2. Inject post-deploy review-merge HTTP 409 conflict on retry -> idempotent success!
-            calls: list[str] = []
+            # 2. Inject post-deploy review-merge HTTP 409 conflict on retry -> idempotent success.
+            def _conflict_409(_kw: dict[str, Any]) -> Any:
+                raise HttpClientError(409, "already_recorded")
 
-            class IdempotentAgile(AgileClient):
-                def __init__(self) -> None:
-                    super().__init__("http://127.0.0.1:1", "tok")
-
-                def rpc(self, method: str, **params):
-                    calls.append(method)
-                    if method == "record_evidence":
-                        return {"id": "ev-88"}
-                    if method == "record_delivery":
-                        return {"id": "del-88"}
-                    if method == "record_review_merge":
-                        raise HttpClientError(409, "already_recorded")
-                    return {"ok": True}
-
-            res_ok = ship_pr(
-                repo_slug="sov-canary",
-                pr_number=88,
-                enrolled=enrolled,
-                gh=gh,
-                mirror_dir=td,
-                required_checks={"test": {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {6105695}},
-                agile=IdempotentAgile(),
-                story_id="st-88",
-                review_id="rev-88",
-                deploy_config_override={
-                    "deploy_cmd": [sys.executable, "-c", "print('deploy ok')"],
-                    "smoke_cmd": [sys.executable, "-c", "print('smoke ok')"],
-                    "deploy_timeout_s": 10.0,
-                    "smoke_timeout_s": 10.0,
-                    "environment": "uat",
-                    "idempotent_deploy": True,
-                },
-                provenance_dir=Path(td) / "prov",
-            )
+            agile_ok = StubAgile({"record_evidence": {"id": "ev-88"}, "record_delivery": {"id": "del-88"}, "record_review_merge": _conflict_409})
+            res_ok = ship_pr(repo_slug="sov-canary", pr_number=88, enrolled=enrolled, gh=gh, mirror_dir=td, required_checks=req, agile=agile_ok, story_id="st-88", review_id="rev-88", deploy_config_override=_deploy_cfg("print('deploy ok')", "print('smoke ok')"), provenance_dir=Path(td) / "prov")  # type: ignore[arg-type]
             self.assertTrue(res_ok["delivered"], res_ok)
             self.assertTrue(res_ok["reconciled_merge"])
-            self.assertEqual(
-                calls,
-                ["record_evidence", "record_delivery", "record_review_merge", "record_observation"],
-            )
+            self.assertEqual([op for op, _ in agile_ok.calls], ["record_evidence", "record_delivery", "record_review_merge", "record_observation"])
 
 
 if __name__ == "__main__":
