@@ -831,6 +831,9 @@ def _record_merge_consumer_outcome(state_dir: Path, st: dict[str, Any], hid: str
     _save_merge_consumer_state(state_dir, st)
 
 
+_TERMINAL_MERGE_CONSUMER_ACTIONS = frozenset(("merged", "already_merged", "rejected"))
+
+
 def reconcile_merge_ready_handoff(
     handoff: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
     gh_read: GitHubClient, gh_merge: GitHubClient, agile: AgileClient | None = None, state_dir: Path,
@@ -852,9 +855,10 @@ def reconcile_merge_ready_handoff(
             res = {**_res(ok=False, action="rejected", reason="unassigned_or_revoked_target", repo=payload["repo"], pr_number=payload["pr_number"], head_sha=payload["head_sha"]), "handoff_id": hid, "reconciler_invoked": False}
         else:
             res = {**_verify_and_merge_wakeup(payload, target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, state_dir=state_dir, dry_run=dry_run), "handoff_id": hid, "reconciler_invoked": True}
-        if not dry_run:
+        terminal = str(res.get("action") or "") in _TERMINAL_MERGE_CONSUMER_ACTIONS
+        if not dry_run and terminal:
             _record_merge_consumer_outcome(state_dir, st, hid, res)
-        res["handoff_replied"] = _reply_merge_handoff(agile, hid, res, dry_run=dry_run)
+        res["handoff_replied"] = _reply_merge_handoff(agile, hid, res, dry_run=dry_run) if terminal else False
         return res
 
 

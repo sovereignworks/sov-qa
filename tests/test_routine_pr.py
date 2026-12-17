@@ -284,8 +284,8 @@ class TestRoutinePRReconciler(unittest.TestCase):
             gh.head_sha = SHA2
             r_stale = rp.reconcile_merge_ready_handoff({**h1, "id": "h-stale"}, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=None, state_dir=mrg_sd)
             gh.head_sha, gh.checks_by_sha[SHA1] = SHA1, [_ci_check("test", "success")]
-            r_norev = rp.reconcile_merge_ready_handoff({**h1, "id": "h-norev"}, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=None, state_dir=mrg_sd)
-            self.assertEqual((r_spoof["reason"], r_revoked["reason"], r_stale["reason"], r_norev["reason"], len(gh.merge_calls)), ("untrusted_handoff_sender:evil", "unassigned_or_revoked_target", "stale_head_sha", "review_check_missing_after_run", 0))
+            r_norev = rp.reconcile_merge_ready_handoff(h1, assignments=load_routine_assignments(apath), enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=agile, state_dir=mrg_sd)
+            self.assertEqual((r_spoof["reason"], r_revoked["reason"], r_stale["reason"], r_norev["reason"], r_norev["handoff_replied"], store["h-1"]["status"], len(gh.merge_calls)), ("untrusted_handoff_sender:evil", "unassigned_or_revoked_target", "stale_head_sha", "review_check_missing_after_run", False, "open", 0))
             gh.checks_by_sha[SHA1] = [_ci_check("test", "success", cid=11), _rev_check("success", cid=22)]
             c1 = rp.consume_merge_ready_handoffs(assignments_path=apath, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=agile, state_dir=mrg_sd, handoff_id="h-1")
             c2 = rp.consume_merge_ready_handoffs(assignments_path=apath, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, agile=agile, state_dir=mrg_sd, handoff_id="h-1")
