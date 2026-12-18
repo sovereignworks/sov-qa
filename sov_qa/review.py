@@ -902,12 +902,14 @@ def _build_round_ledger_entry(
     dissent_history: list[dict],
     all_findings: list[str],
     all_fps: set[str],
+    extra_fields: dict | None = None,
 ) -> dict:
     base = {
         "task_key": task_key, "pr_key": pr_key, "attempts": round_number, "rounds_completed": round_number,
         "max_rounds": max_rounds, "last_reviewed_sha": head_sha,
         "base_sha": str(base_sha or prev.get("base_sha") or ""),
         "dissent_history": dissent_history, "architect_decision": decision,
+        **(extra_fields or {}),
     }
     if approved:
         return {**base, "approved_sha": head_sha, "status": "approved"}
@@ -935,6 +937,7 @@ def _finalize_round_outcome(
     all_findings: list[str],
     out_of_scope_critical: list[str],
     conflicting_findings: list[str] | None = None,
+    extra_fields: dict | None = None,
 ) -> dict:
     """Persist durable round state, detect conflicts / repeated disputes / R2 cap, and preserve dissent."""
     conflicts = list(conflicting_findings or [])
@@ -966,6 +969,7 @@ def _finalize_round_outcome(
         task_key=task_key, pr_key=pr_key, prev=prev, head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha,
         round_number=round_number, max_rounds=max_rounds, approved=approved, must_stop=must_stop,
         decision=decision, dissent_history=dissent_history, all_findings=all_findings, all_fps=prior_fps | cur_fps,
+        extra_fields=extra_fields,
     )
     _write_round_ledger(ledger_file, task_key, pr_key, entry)
     return {
