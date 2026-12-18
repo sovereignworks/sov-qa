@@ -316,17 +316,15 @@ class CanonicalFactoryBatchRunner:
 
         def _reconcile() -> dict[str, Any]:
             rec_fn = getattr(self.ops, "reconcile_author_attempt", None)
-            if callable(rec_fn):
-                rec_out = rec_fn(
-                    story_id=sid,
-                    branch=entry["branch"],
-                    receipt_path=auth_kw.get("callback_receipt_path", ""),
-                )
-                return rec_out if isinstance(rec_out, dict) else {"status": "unknown", "reason": "invalid_reconcile_result"}
-            existing_pr = self.ops.find_open_pr_for_branch(entry["branch"])
-            if existing_pr and existing_pr.get("number"):
-                return {"status": "completed", "result": {"ok": True, "pr_number": existing_pr["number"], "commit_sha": (existing_pr.get("head") or {}).get("sha"), "changed_files": list(entry["allowed_files"])}}
-            return {"status": "unknown", "reason": "no_author_reconciler_configured"}
+            if not callable(rec_fn):
+                return {"status": "unknown", "reason": "no_author_reconciler_configured"}
+            rec_out = rec_fn(
+                story_id=sid,
+                branch=entry["branch"],
+                receipt_path=auth_kw.get("callback_receipt_path", ""),
+                previous_head_sha=str(entry.get("head_sha") or ""),
+            )
+            return rec_out if isinstance(rec_out, dict) else {"status": "unknown", "reason": "invalid_reconcile_result"}
 
         outcome = run_reconciled_transient_retry(
             _op,
@@ -369,9 +367,18 @@ class CanonicalFactoryBatchRunner:
             entry["error"] = "; ".join(scope_issues)
             self._save(state, active_story_id=sid, waiting_reason=entry["error"], emit_event=True)
             return False
-        entry["pr_number"] = int(auth["pr_number"])
+        pr_raw = auth.get("pr_number")
+        head_raw = auth.get("commit_sha")
+        head_sha = str(head_raw).strip() if isinstance(head_raw, str) else ""
+        if not pr_raw or not head_sha:
+            err = "missing_pr_or_commit_sha"
+            entry["status"] = "stopped_unknown"
+            entry["error"] = err
+            self._save(state, active_story_id=sid, waiting_reason=err, emit_event=True)
+            return False
+        entry["pr_number"] = int(pr_raw)
         entry["pr_url"] = auth.get("pr_url")
-        entry["head_sha"] = str(auth["commit_sha"])
+        entry["head_sha"] = head_sha
         if auth.get("review_id"):
             entry["review_id"] = auth["review_id"]
         entry["changed_files"] = list(auth.get("changed_files") or [])

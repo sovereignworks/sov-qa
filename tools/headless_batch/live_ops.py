@@ -164,6 +164,74 @@ class LiveFactoryOps:
                 return pr
         return prs[0] if prs else None
 
+    def _read_author_receipt(self, receipt_path: str) -> dict[str, Any]:
+        code = (
+            "import json, sys\nfrom pathlib import Path\n"
+            "req = json.loads(sys.stdin.read())\n"
+            "p = Path(req['receipt_path'])\n"
+            "if not p.is_file():\n"
+            "    print(json.dumps({'exists': False}))\n"
+            "else:\n"
+            "    print(json.dumps({'exists': True, 'receipt': json.loads(p.read_text(encoding='utf-8'))}))\n"
+        )
+        return self._run_as_user("sovworks-author", code, {"receipt_path": receipt_path}, timeout_s=20.0)
+
+    def _validate_done_receipt(self, receipt: Any, *, story_id: str) -> tuple[list[str], str] | str:
+        if not isinstance(receipt, dict):
+            return "malformed_receipt"
+        binding = receipt.get("binding")
+        if not isinstance(binding, dict) or str(binding.get("story_id") or "") != story_id:
+            return "receipt_binding_story_mismatch"
+        if receipt.get("status") != "returned" or receipt.get("state") != "done" or not receipt.get("call_id"):
+            return "ambiguous_receipt_state"
+        changed = receipt.get("changed_files")
+        if not isinstance(changed, list):
+            return "receipt_missing_changed_files"
+        return [str(f) for f in changed], str(receipt["call_id"])
+
+    def _extract_pr_identity(self, branch: str) -> tuple[int | None, str]:
+        existing_pr = self.find_open_pr_for_branch(branch)
+        if not isinstance(existing_pr, dict):
+            return None, ""
+        pr_num_raw = existing_pr.get("number")
+        head = existing_pr.get("head")
+        pr_head_raw = head.get("sha") if isinstance(head, dict) else None
+        pr_head = pr_head_raw.strip() if isinstance(pr_head_raw, str) else ""
+        return (int(pr_num_raw) if pr_num_raw else None), pr_head
+
+    def reconcile_author_attempt(
+        self,
+        *,
+        story_id: str,
+        branch: str,
+        receipt_path: str,
+        previous_head_sha: str = "",
+    ) -> dict[str, Any]:
+        """Reconcile a timed-out author attempt from receipt + live PR without fabricating fields."""
+        if not receipt_path:
+            return {"status": "unknown", "reason": "missing_receipt_path"}
+        try:
+            doc = self._read_author_receipt(receipt_path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"status": "unknown", "reason": f"receipt_read_failed:{type(exc).__name__}"}
+        pr_num, pr_head = self._extract_pr_identity(branch)
+        if not doc.get("exists"):
+            if pr_num and (not previous_head_sha or pr_head != previous_head_sha):
+                return {"status": "unknown", "reason": f"pr_changed_without_receipt:{story_id}"}
+            return {"status": "safe_to_retry", "reason": "no_receipt_dispatched"}
+        parsed = self._validate_done_receipt(doc.get("receipt"), story_id=story_id)
+        if isinstance(parsed, str):
+            return {"status": "unknown", "reason": parsed}
+        changed_files, call_id = parsed
+        if not pr_num or not pr_head:
+            return {"status": "safe_to_retry", "reason": "done_receipt_without_pr_replay_safe"}
+        if previous_head_sha and pr_head == previous_head_sha:
+            return {"status": "unknown", "reason": "pr_head_unchanged_after_fix_attempt"}
+        return {
+            "status": "completed",
+            "result": {"ok": True, "pr_number": pr_num, "commit_sha": pr_head, "changed_files": changed_files, "call_id": call_id, "reconciled": True},
+        }
+
     def get_pr(self, pr_number: int) -> dict[str, Any]:
         return self.gh_merge.get_pr(self.owner, self.short, pr_number)
 

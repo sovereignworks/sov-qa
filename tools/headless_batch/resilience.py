@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Callable
 from typing import Any
 
@@ -18,6 +19,8 @@ _UNKNOWN_MARKERS = (
 
 _TRANSIENT_MARKERS = (
     "timeouterror",
+    "timeoutexpired",
+    "timed out after",
     "connectionerror",
     "connection reset",
     "temporarily unavailable",
@@ -35,7 +38,7 @@ _TRANSIENT_MARKERS = (
 
 def classify_failure_kind(error: BaseException | str) -> str:
     """Classify a failure as ``unknown_stop``, ``transient_safe``, or ``hard_fail``."""
-    if isinstance(error, (TimeoutError, ConnectionError)):
+    if isinstance(error, (TimeoutError, ConnectionError, subprocess.TimeoutExpired)):
         return "transient_safe"
     text = f"{type(error).__name__}: {error}".lower() if isinstance(error, BaseException) else str(error).lower()
     if any(tok in text for tok in _UNKNOWN_MARKERS):

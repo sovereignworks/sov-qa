@@ -53,7 +53,7 @@ class _ReconcilingOps:
     def delete_remote_branch(self, branch: str) -> bool:
         return True
 
-    def reconcile_author_attempt(self, *, story_id: str, branch: str, receipt_path: str) -> dict[str, Any]:
+    def reconcile_author_attempt(self, *, story_id: str, branch: str, receipt_path: str, previous_head_sha: str = "") -> dict[str, Any]:
         if not self.reconcile_responses:
             return {"status": "unknown", "reason": "no_reconcile_response"}
         return self.reconcile_responses.pop(0)
@@ -80,11 +80,97 @@ class _ReconcilingOps:
 
 class TestHeadlessBatchResilience(unittest.TestCase):
     def test_classify_failure_kind(self) -> None:
+        import subprocess
+
         self.assertEqual(classify_failure_kind(TimeoutError("broker timeout")), "transient_safe")
+        self.assertEqual(classify_failure_kind(subprocess.TimeoutExpired(["cmd"], 10)), "transient_safe")
         self.assertEqual(classify_failure_kind("HTTP 503 Service Unavailable"), "transient_safe")
         self.assertEqual(classify_failure_kind("ambiguous_author_receipt_reconcile_required"), "unknown_stop")
         self.assertEqual(classify_failure_kind("author_receipt_binding_mismatch_reconcile_required"), "unknown_stop")
         self.assertEqual(classify_failure_kind("out_of_scope_files:secret.py"), "hard_fail")
+
+    def test_no_reconciler_fails_closed_even_when_pr_already_exists_and_rejects_none_sha(self) -> None:
+        class _NoReconcileOps(_ReconcilingOps):
+            reconcile_author_attempt = None  # type: ignore[assignment]
+
+            def run_review(self, **kw: Any) -> dict[str, Any]:
+                self.review_calls += 1
+                return {"ok": True, "approved": False, "seats": [{"verdict": "CHANGES_REQUESTED", "findings": ["fix bug"]}]}
+
+        with tempfile.TemporaryDirectory() as td:
+            ops = _NoReconcileOps()
+            sid = "22223333444455556666777788889999"
+            ops.author_behaviors = [
+                {"ok": True, "pr_number": 55, "commit_sha": "oldhead", "changed_files": ["a.py"]},
+                TimeoutError("fix pass timed out"),
+            ]
+            runner = CanonicalFactoryBatchRunner(
+                {
+                    "batch_id": "res-no-rec-1",
+                    "repo": "sovereignworks/sov-canary",
+                    "run_dir": td,
+                    "max_transient_retries": 1,
+                    "max_qa_fix_rounds": 1,
+                    "stories": [{"story_id": sid, "slug": "nr1", "allowed_files": ["a.py"]}],
+                },
+                ops=ops,
+            )
+            state = runner.run()
+            self.assertEqual(state["stories"][sid]["status"], "stopped_unknown")
+            self.assertEqual(ops.review_calls, 1)
+            self.assertIn("no_author_reconciler_configured", state["stories"][sid]["error"])
+
+        with tempfile.TemporaryDirectory() as td:
+            ops2 = _ReconcilingOps()
+            sid2 = "33334444555566667777888899990000"
+            ops2.author_behaviors = [{"ok": True, "pr_number": 56, "commit_sha": None, "changed_files": ["a.py"]}]
+            runner2 = CanonicalFactoryBatchRunner(
+                {
+                    "batch_id": "res-none-sha-1",
+                    "repo": "sovereignworks/sov-canary",
+                    "run_dir": td,
+                    "stories": [{"story_id": sid2, "slug": "ns1", "allowed_files": ["a.py"]}],
+                },
+                ops=ops2,
+            )
+            state2 = runner2.run()
+            self.assertEqual(state2["stories"][sid2]["status"], "stopped_unknown")
+            self.assertNotEqual(state2["stories"][sid2].get("head_sha"), "None")
+
+    def test_live_ops_reconcile_author_attempt_strict_cases(self) -> None:
+        from tools.headless_batch.live_ops import LiveFactoryOps
+
+        ops = object.__new__(LiveFactoryOps)
+        receipt_doc: dict[str, Any] = {"exists": False}
+        live_pr: dict[str, Any] | None = None
+        ops._read_author_receipt = lambda _p: receipt_doc  # type: ignore[method-assign]
+        ops.find_open_pr_for_branch = lambda _b: live_pr  # type: ignore[method-assign]
+
+        self.assertEqual(
+            ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json")["status"],
+            "safe_to_retry",
+        )
+        receipt_doc = {"exists": True, "receipt": {"binding": {"story_id": "s1"}, "status": "reserved", "state": "reserved", "call_id": ""}}
+        self.assertEqual(
+            ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json")["status"],
+            "unknown",
+        )
+        receipt_doc = {"exists": True, "receipt": {"binding": {"story_id": "wrong"}, "status": "returned", "state": "done", "call_id": "c1", "changed_files": ["real.py"]}}
+        self.assertEqual(
+            ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json")["reason"],
+            "receipt_binding_story_mismatch",
+        )
+        receipt_doc = {"exists": True, "receipt": {"binding": {"story_id": "s1"}, "status": "returned", "state": "done", "call_id": "c1", "changed_files": ["real.py"]}}
+        live_pr = {"number": 8, "head": {"sha": "oldsha"}}
+        self.assertEqual(
+            ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json", previous_head_sha="oldsha")["status"],
+            "unknown",
+        )
+        live_pr = {"number": 8, "head": {"sha": "newsha"}}
+        done = ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json", previous_head_sha="oldsha")
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["result"]["changed_files"], ["real.py"])
+        self.assertEqual(done["result"]["commit_sha"], "newsha")
 
     def test_transient_retry_only_after_safe_reconcile_and_stops_at_bound(self) -> None:
         events: list[dict[str, Any]] = []
