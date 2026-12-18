@@ -149,16 +149,42 @@ class LiveFactoryOps:
         assert isinstance(data, dict)
         return str(((data.get("object") or {}).get("sha")) or "").strip()
 
-    def sync_mirror_for_sha(self, sha: str, *, timeout_s: float = 180.0) -> bool:
-        subprocess.run(["sudo", "-n", "/usr/local/sbin/sov-mirror-sync"], capture_output=True, check=False, timeout=90)
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            proc = subprocess.run(["git", "-c", "safe.directory=*", "-C", self.mirror_dir, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True, check=False)
+    def sync_mirror_for_sha(
+        self,
+        sha: str,
+        *,
+        timeout_s: float = 180.0,
+        poll_interval_s: float = 5.0,
+        run_fn: Any = subprocess.run,
+        sleep_fn: Any = time.sleep,
+        clock_fn: Any = time.monotonic,
+    ) -> bool:
+        """Check mirror first, run bounded sync only when missing, and recheck within total deadline."""
+        deadline = clock_fn() + timeout_s
+        while True:
+            proc = run_fn(
+                ["git", "-c", "safe.directory=*", "-C", self.mirror_dir, "cat-file", "-e", f"{sha}^{{commit}}"],
+                capture_output=True,
+                check=False,
+            )
             if proc.returncode == 0:
                 return True
-            time.sleep(5.0)
-            subprocess.run(["sudo", "-n", "/usr/local/sbin/sov-mirror-sync"], capture_output=True, check=False, timeout=90)
-        return False
+            remaining = deadline - clock_fn()
+            if remaining <= 0:
+                return False
+            sync_timeout = min(90.0, remaining)
+            try:
+                run_fn(["sudo", "-n", "/usr/local/sbin/sov-mirror-sync"], capture_output=True, check=False, timeout=sync_timeout)
+            except subprocess.TimeoutExpired:
+                pass
+            if clock_fn() >= deadline:
+                recheck = run_fn(
+                    ["git", "-c", "safe.directory=*", "-C", self.mirror_dir, "cat-file", "-e", f"{sha}^{{commit}}"],
+                    capture_output=True,
+                    check=False,
+                )
+                return recheck.returncode == 0
+            sleep_fn(min(poll_interval_s, max(0.0, deadline - clock_fn())))
 
     def find_open_pr_for_branch(self, branch: str) -> dict[str, Any] | None:
         prs = self.gh_merge.list_prs_for_head(self.owner, self.short, f"{self.owner}:{branch}")
