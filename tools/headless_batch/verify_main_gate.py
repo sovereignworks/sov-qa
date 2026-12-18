@@ -10,12 +10,38 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-from sov_qa.author import _run_local_tests
-from sov_qa.http_util import load_token_file
-from sov_qa.quality_gate import check_quality_gate, split_gate_violations
+from typing import Any
 
 DEFAULT_TEST_CMD = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"]
+
+
+def ensure_sov_qa_importable(sov_qa_root: str = "") -> str | None:
+    """Ensure ``sov_qa`` is importable even under stripped smoke_cmd environments."""
+    try:
+        __import__("sov_qa")
+    except ModuleNotFoundError:
+        candidates = [
+            sov_qa_root,
+            os.environ.get("SOV_QA_ROOT", ""),
+            str(Path(__file__).resolve().parents[2]),
+        ]
+        for raw in candidates:
+            if not raw:
+                continue
+            cand = str(Path(raw).resolve())
+            if (Path(cand) / "sov_qa").is_dir() and cand not in sys.path:
+                sys.path.insert(0, cand)
+                return cand
+        return None
+    return ""
+
+
+def _load_sov_qa() -> tuple[Any, Any, Any, Any]:
+    from sov_qa.author import _run_local_tests
+    from sov_qa.http_util import load_token_file
+    from sov_qa.quality_gate import check_quality_gate, split_gate_violations
+
+    return _run_local_tests, load_token_file, check_quality_gate, split_gate_violations
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,7 +51,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--github-token-file", required=True)
     ap.add_argument("--base-branch", default="main")
     ap.add_argument("--python-bin", default="")
+    ap.add_argument("--sov-qa-root", default="")
     args = ap.parse_args(argv)
+
+    ensure_sov_qa_importable(args.sov_qa_root)
+    _run_local_tests, load_token_file, check_quality_gate, split_gate_violations = _load_sov_qa()
 
     tok = load_token_file(args.github_token_file)
     auth = base64.b64encode(f"x-access-token:{tok}".encode()).decode("ascii")

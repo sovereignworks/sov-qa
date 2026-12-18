@@ -16,6 +16,7 @@ from tools.headless_batch.agile_closure import (
     _reconcile_review_merge,
     close_story_in_agile,
 )
+from tools.headless_batch.receipt_reader import read_receipt_file
 from tools.headless_batch.receipts import (
     AuthorCallbackAgent,
     atomic_write_json,
@@ -85,6 +86,7 @@ class LiveFactoryOps:
         review_candidate_families: tuple[str, ...] = ("google", "xai", "meta"),
         runtime_path_env: str = "/usr/local/bin:/usr/bin:/bin",
         python_bin: str = "",
+        sov_qa_root: str = "/opt/sovworks/sov-qa/current",
     ) -> None:
         self.owner, self.short = repo.split("/", 1)
         self.full_repo = f"{self.owner}/{self.short}"
@@ -96,6 +98,7 @@ class LiveFactoryOps:
         self.review_candidate_families = tuple(review_candidate_families)
         self.runtime_path_env = runtime_path_env
         self.python_bin = python_bin
+        self.sov_qa_root = sov_qa_root
         self.gh_merge = GitHubClient(load_token_file("/etc/sovworks/github_token_merge"))
         self.agile_po = AgileClient(load_token_file("/etc/sovworks/agile_token_neon"))
 
@@ -165,14 +168,11 @@ class LiveFactoryOps:
         return prs[0] if prs else None
 
     def _read_author_receipt(self, receipt_path: str) -> dict[str, Any]:
+        reader_src = inspect.getsource(read_receipt_file)
         code = (
-            "import json, sys\nfrom pathlib import Path\n"
-            "req = json.loads(sys.stdin.read())\n"
-            "p = Path(req['receipt_path'])\n"
-            "if not p.is_file():\n"
-            "    print(json.dumps({'exists': False}))\n"
-            "else:\n"
-            "    print(json.dumps({'exists': True, 'receipt': json.loads(p.read_text(encoding='utf-8'))}))\n"
+            "import json, sys\nfrom pathlib import Path\nfrom typing import Any\n"
+            + reader_src
+            + "\nprint(json.dumps(read_receipt_file(str(json.loads(sys.stdin.read())['receipt_path']))))\n"
         )
         return self._run_as_user("sovworks-author", code, {"receipt_path": receipt_path}, timeout_s=20.0)
 
@@ -274,7 +274,16 @@ class LiveFactoryOps:
         payload = {"repo": self.full_repo, "mirror_dir": self.mirror_dir, "push_url": self.push_url, **kwargs}
         return self._run_as_user("sovworks-author", code, payload, timeout_s=1500.0, path_env=self.runtime_path_env)
 
-    def run_review(self, *, pr_number: int, review_id: str | None, story_id: str, expected_head_sha: str) -> dict[str, Any]:
+    def run_review(
+        self,
+        *,
+        pr_number: int,
+        review_id: str | None,
+        story_id: str,
+        expected_head_sha: str,
+        candidate_families_override: tuple[str, ...] | None = None,
+        default_top_family_override: str | None = None,
+    ) -> dict[str, Any]:
         fwd_src = inspect.getsource(TopSeatFamilyForwardingAgentClient)
         code = (
             "import json, sys\nfrom typing import Any\n"
@@ -302,7 +311,8 @@ class LiveFactoryOps:
             {
                 "repo": self.full_repo, "pr_number": pr_number, "review_id": review_id, "story_id": story_id,
                 "ledger_path": self.review_ledger_path, "task_key": f"story:{story_id}", "expected_head_sha": expected_head_sha,
-                "default_top_family": self.review_default_top_family, "candidate_families": list(self.review_candidate_families),
+                "default_top_family": default_top_family_override if default_top_family_override is not None else self.review_default_top_family,
+                "candidate_families": list(candidate_families_override if candidate_families_override is not None else self.review_candidate_families),
             },
             timeout_s=900.0,
             path_env=self.runtime_path_env,
@@ -310,7 +320,12 @@ class LiveFactoryOps:
 
     def run_ship_and_verify_main(self, *, pr_number: int, story_id: str, review_id: str | None, head_sha: str = "") -> dict[str, Any]:
         verify_script = str(Path(__file__).resolve().parent / "verify_main_gate.py")
-        smoke_cmd = ["/usr/bin/python3", verify_script, "--repo", self.full_repo, "--sha", "{sha}", "--github-token-file", "/etc/sovworks/github_token_merge"]
+        smoke_cmd = [
+            "/usr/bin/python3", verify_script,
+            "--repo", self.full_repo, "--sha", "{sha}",
+            "--github-token-file", "/etc/sovworks/github_token_merge",
+            "--sov-qa-root", self.sov_qa_root,
+        ]
         if self.python_bin:
             smoke_cmd.extend(["--python-bin", self.python_bin])
         res = ship_pr(
