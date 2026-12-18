@@ -144,6 +144,7 @@ class CanonicalFactoryBatchRunner:
             "slug": item["slug"],
             "branch": branch,
             "allowed_files": list(item["allowed_files"]),
+            "required_files": list(item.get("required_files") or []),
             "stage": "queued",
             "status": "pending",
             "started_at": utc_now(),
@@ -365,7 +366,11 @@ class CanonicalFactoryBatchRunner:
             entry["error"] = err
             self._save(state, active_story_id=sid, waiting_reason=err, emit_event=True)
             return False
-        scope_ok, scope_issues = check_allowed_story_files(list(auth.get("changed_files") or []), entry["allowed_files"])
+        scope_ok, scope_issues = check_allowed_story_files(
+            list(auth.get("changed_files") or []),
+            entry["allowed_files"],
+            required_files=list(entry.get("required_files") or []),
+        )
         if not scope_ok:
             entry["status"] = "failed_file_scope"
             entry["error"] = "; ".join(scope_issues)

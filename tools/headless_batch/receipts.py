@@ -66,16 +66,22 @@ def classify_advisory_size_violations(
     return classifier(list(violations), execution_mode="architect_direct")
 
 
-def check_allowed_story_files(changed_files: list[str], allowed_files: list[str]) -> tuple[bool, list[str]]:
+def check_allowed_story_files(
+    changed_files: list[str],
+    allowed_files: list[str],
+    *,
+    required_files: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Enforce allowed_files as a ceiling and optional required_files as an explicit subset."""
     allowed = set(allowed_files)
     seen = set(changed_files)
     extra = sorted(f for f in changed_files if f not in allowed)
-    missing = sorted(f for f in allowed_files if f not in seen)
+    missing = sorted(f for f in (required_files or []) if f not in seen)
     issues: list[str] = []
     if extra:
         issues.append(f"out_of_scope_files:{','.join(extra)}")
     if missing:
-        issues.append(f"missing_expected_files:{','.join(missing)}")
+        issues.append(f"missing_required_files:{','.join(missing)}")
     return (not issues), issues
 
 
