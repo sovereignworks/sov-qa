@@ -12,6 +12,15 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from .base_revalidation import (
+    DEFAULT_APPROVED_DESTINATION_REF,
+    SOVWORKS_REVIEWER_APP_ID,
+    build_revalidated_ledger_entry,
+    evaluate_base_revalidation,
+    format_revalidation_check,
+    should_attempt_base_revalidation,
+    verify_live_pr_unchanged,
+)
 from .http_util import (
     AgentClient,
     GitHubClient,
@@ -45,7 +54,9 @@ from .review import (
     _escalation_block,
     _extract_prior_scope_lines,
     _finalize_round_outcome,
+    _load_ledger,
     _load_strict_r2_delta,
+    _load_task_entry,
     _max_rounds_for_profile,
     _persist_escalation,
     _persist_seat_recovery,
@@ -55,8 +66,11 @@ from .review import (
     _resolve_task_key,
     _restore_unstarted_round,
     _retryable_result,
+    _review_file_lock,
     _review_scope_locks,
+    _save_ledger,
     _scope_r2_seats,
+    _store_aliased_entry,
     parse_verdict_json,
 )
 
@@ -552,6 +566,8 @@ def _record_check_and_ledger(
     out_of_scope_critical: list[str],
     conflicting_findings: list[str],
     advisory_budget_lines: list[str] | None = None,
+    base_ref: str = "",
+    policy_paths: list[str] | None = None,
 ) -> dict:
     summary_lines = [
         f"Direct PR review (author family: `{clean_author}`, round `{round_number}/{max_rounds}`, workspace: `{'bwrap-mirror' if has_workspace else 'pr-diff'}`)",
@@ -574,6 +590,7 @@ def _record_check_and_ledger(
         head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, round_number=round_number,
         max_rounds=max_rounds, approved=approved, seats=seats, all_findings=all_findings,
         out_of_scope_critical=out_of_scope_critical, conflicting_findings=conflicting_findings,
+        extra_fields={"author_family": clean_author, "base_ref": base_ref, "policy_paths": sorted(set(policy_paths or []))},
     )
 
 
@@ -901,6 +918,212 @@ def _begin_round_recovery(
     return binding, resuming_rec
 
 
+_RETRYABLE_REVAL_REASONS = frozenset({
+    "mirror_unavailable", "mirror_commit_missing", "base_revalidation_transient_error",
+    "live_pr_ref_changed", "live_pr_not_open_or_draft", "live_pr_hold_label_present", "live_pr_cross_repo_mismatch",
+})
+
+
+def _read_ledger_entry_readonly(ledger_file: Path, task_key: str, pr_key: str) -> dict:
+    with _review_file_lock(ledger_file):
+        return _load_task_entry(_load_ledger(ledger_file), task_key, pr_key)
+
+
+def _write_revalidated_entry(ledger_file: Path, task_key: str, pr_key: str, prev: dict, proof: dict, head_sha: str, base_sha: str, check_id: int) -> None:
+    with _review_file_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        entry = build_revalidated_ledger_entry(prev, proof, head_sha=head_sha, base_sha=base_sha, check_id=check_id)
+        _store_aliased_entry(ledger, task_key, pr_key, entry)
+        _save_ledger(ledger_file, ledger)
+
+
+def _fail_base_revalidation(
+    ledger_file: Path, task_key: str, pr_key: str, prev: dict, *,
+    reason: str, full_repo: str, pr_number: int, head_sha: str, clean_author: str, max_rounds: int,
+) -> dict:
+    if reason in _RETRYABLE_REVAL_REASONS:
+        return _retryable_result(reason, full_repo, pr_number, head_sha, clean_author, [])
+    approved_sha = str(prev.get("approved_sha") or "") or None
+    round_num = int(prev.get("rounds_completed") or prev.get("attempts") or 0) + 1
+    existing_dec = prev.get("architect_decision") if isinstance(prev.get("architect_decision"), dict) else None
+    preserve_existing = existing_dec is not None and (reason.startswith(("ledger_hold_ineligible:", "ledger_status_ineligible:")) or reason == "stale_head_evidence")
+    esc = _escalation_block(
+        reason, task_key=task_key, pr_key=pr_key, head_sha=head_sha, prior_sha=approved_sha,
+        round_number=round_num, max_rounds=max_rounds, prev=prev,
+        existing_dec=existing_dec if preserve_existing else None,
+        extra={"base_revalidation_attempted": True, "base_revalidation_reason": reason},
+    )
+    if not preserve_existing and reason != "stale_head_evidence":
+        _persist_escalation(ledger_file, task_key, pr_key, prev, esc["architect_decision"])
+    return esc
+
+
+def _stamp_revalidation_check(
+    gh: GitHubClient, owner: str, short: str, proof: dict, *,
+    clean_author: str, head_sha: str, base_sha: str, needed: int, advisory_budget_lines: list[str],
+) -> tuple[int, bool]:
+    if proof.get("existing_check_id"):
+        return int(proof["existing_check_id"]), True
+    title, summary = format_revalidation_check(
+        proof, author_family=clean_author, head_sha=head_sha, base_sha=base_sha,
+        needed=needed, advisory_budget_lines=advisory_budget_lines,
+    )
+    posted = gh.create_check_run(
+        owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha,
+        conclusion="success", title=title, summary=summary,
+    )
+    return int((posted or {}).get("id") or 0), False
+
+
+def _try_base_only_revalidation(
+    *, gh: GitHubClient, owner: str, short: str, full_repo: str, pr_number: int, pr: dict,
+    ledger_file: Path, task_key: str, pr_key: str, clean_author: str, head_sha: str, base_sha: str,
+    max_rounds: int, expected_head_sha: str | None, policy_paths: list[str], mirror_root: Path | None,
+    advisory_budget_lines: list[str], budget_telemetry: dict | None, advisory_budget_edit: bool,
+    review_app_id: int, approved_destination_ref: str,
+) -> dict | None:
+    prev = _read_ledger_entry_readonly(ledger_file, task_key, pr_key)
+    if not should_attempt_base_revalidation(prev, head_sha, base_sha):
+        return None
+    mirror_ok = mirror_root is not None and (mirror_root / f"{short}.git").is_dir()
+    if not mirror_ok and prev.get("status") == "approved":
+        return None
+    needed = max(1, required_reviewer_families(policy_paths))
+    try:
+        orig_checks = gh.list_check_runs(owner, short, str(prev["approved_sha"]).strip().lower())
+        new_checks = gh.list_check_runs(owner, short, head_sha)
+    except (HttpClientError, TimeoutError, OSError):
+        return _retryable_result("base_revalidation_transient_error", full_repo, pr_number, head_sha, clean_author, [])
+    proof, reval_err = evaluate_base_revalidation(
+        prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
+        author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
+        expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
+        orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
+        review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
+    )
+    if proof is None:
+        return _fail_base_revalidation(
+            ledger_file, task_key, pr_key, prev, reason=reval_err, full_repo=full_repo,
+            pr_number=pr_number, head_sha=head_sha, clean_author=clean_author, max_rounds=max_rounds,
+        )
+    try:
+        live_pr = gh.get_pr(owner, short, pr_number)
+    except (HttpClientError, TimeoutError, OSError):
+        return _retryable_result("base_revalidation_transient_error", full_repo, pr_number, head_sha, clean_author, [])
+    if (live_err := verify_live_pr_unchanged(live_pr, full_repo=full_repo, head_sha=head_sha, base_sha=base_sha, base_ref=proof["new_base_ref"])):
+        return _retryable_result(live_err, full_repo, pr_number, head_sha, clean_author, [])
+    try:
+        check_id, idempotent = _stamp_revalidation_check(
+            gh, owner, short, proof, clean_author=clean_author, head_sha=head_sha,
+            base_sha=base_sha, needed=needed, advisory_budget_lines=advisory_budget_lines,
+        )
+    except (HttpClientError, TimeoutError, OSError):
+        return _retryable_result("base_revalidation_transient_error", full_repo, pr_number, head_sha, clean_author, [])
+    _write_revalidated_entry(ledger_file, task_key, pr_key, prev, proof, head_sha, base_sha, check_id)
+    telemetry = budget_telemetry or {}
+    return {
+        "ok": True, "approved": True, "repo": full_repo, "pr_number": pr_number,
+        "head_sha": head_sha, "base_sha": base_sha, "base_ref": proof["new_base_ref"],
+        "approved_sha": proof["approved_sha"], "old_base_sha": proof["old_base_sha"],
+        "author_family": clean_author, "reviewer_families": proof["reviewer_families"],
+        "required_families": needed, "has_workspace": True, "seats": proof["seats"],
+        "round_number": proof["rounds_completed"], "max_rounds": proof["max_rounds"],
+        "task_key": task_key, "model_calls": 0, "deterministic_revalidation": True,
+        "mode": proof["mode"], "check_run_id": check_id, "orig_check_id": proof["orig_check_id"],
+        "idempotent_retry": idempotent, "proof_sha256": proof["proof_sha256"],
+        "contribution_sha256": proof["contribution_sha256"],
+        "changed_file_count": proof["changed_file_count"],
+        "advisory_budget_edit": advisory_budget_edit,
+        "advisory_warnings": telemetry.get("advisory_warnings", []),
+        "statement_growth": telemetry.get("statement_growth"),
+        "stop_automatic_calls": False, "escalate_to_architect": False, "next_owner": None,
+    }
+
+
+def _run_direct_pr_round(
+    *, gh: GitHubClient, agent: AgentClient, owner: str, short: str, full_repo: str, pr_number: int, pr: dict,
+    files: list[str], policy_paths: list[str], patches: list[dict], ledger_file: Path,
+    resolved_task_key: str, pr_key: str, clean_author: str, head_sha: str, base_sha: str,
+    max_rounds: int, review_profile: str, alias: str | None, candidate_families: tuple[str, ...],
+    expected_head_sha: str | None, mirror_root: Path | None, advisory_budget_lines: list[str],
+    budget_telemetry: dict | None, advisory_budget_edit: bool, retry_backoff_s: float,
+    sleep_fn: Callable[[float], None], review_app_id: int, approved_destination_ref: str,
+) -> dict:
+    if (reval := _try_base_only_revalidation(
+        gh=gh, owner=owner, short=short, full_repo=full_repo, pr_number=pr_number, pr=pr,
+        ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, clean_author=clean_author,
+        head_sha=head_sha, base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+        policy_paths=policy_paths, mirror_root=mirror_root, advisory_budget_lines=advisory_budget_lines,
+        budget_telemetry=budget_telemetry, advisory_budget_edit=advisory_budget_edit,
+        review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
+    )) is not None:
+        return reval
+    prev, pre_err, round_number = _check_direct_round_gate(
+        ledger_file, resolved_task_key, pr_key, head_sha=head_sha, base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+    )
+    if pre_err is not None:
+        return pre_err
+    needed = max(1, required_reviewer_families(policy_paths))
+    prior_sha, prior_findings, changed_lines, prior_lines, delta_diff, delta_err = _prepare_rereview_scope(gh, owner, short, head_sha, prev, round_number)
+    if delta_err or ((round_number >= 2 or prior_sha) and changed_lines is None):
+        return _r2_missing_delta_response(ledger_file, resolved_task_key, pr_key, prev, reason=delta_err, head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prior_findings=prior_findings)
+    has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
+    diff_text, unseen = _select_direct_diff(has_workspace, prior_sha, delta_diff, patches)
+    if unseen:
+        _restore_unstarted_round(ledger_file, resolved_task_key, pr_key, prev)
+        return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
+    binding, resuming_rec = _begin_round_recovery(
+        resolved_task_key, pr_key, prev, full_repo=full_repo, round_number=round_number,
+        base_sha=base_sha, head_sha=head_sha, review_profile=review_profile,
+        prior_sha=prior_sha, policy_paths=policy_paths, needed=needed, author_family=clean_author,
+    )
+    seats, seat_status, pending_ids = _run_review_seats_durable(
+        agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
+        prompt=_direct_prompt(
+            full_repo, pr, files, load_required_skill(SKILLS_DIR / "review.md"),
+            has_workspace=has_workspace, diff_text=diff_text, prior_sha=prior_sha, prior_findings=prior_findings,
+            incremental_files=sorted(changed_lines) if changed_lines is not None else None,
+            advisory_budget_lines=advisory_budget_lines,
+        ),
+        author_family=clean_author, needed=needed, has_workspace=has_workspace,
+        primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
+        binding=binding, existing_recovery=resuming_rec,
+        persist_recovery=lambda rec, st="in_progress": _persist_seat_recovery(
+            ledger_file, resolved_task_key, pr_key, prev, head_sha=head_sha, base_sha=base_sha,
+            prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, seat_recovery=rec, status=st,
+        ),
+        retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+    )
+    if (rec_early := _handle_seat_recovery_outcome(
+        seat_status, ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
+        full_repo=full_repo, pr_number=pr_number, head_sha=head_sha, prior_sha=prior_sha,
+        round_number=round_number, max_rounds=max_rounds, clean_author=clean_author, seats=seats, pending_ids=pending_ids,
+    )) is not None:
+        return rec_early
+    retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=False, changed_lines=changed_lines, prior_lines=prior_lines)
+    if retry_reason is not None:
+        return _record_retryable(ledger_file, resolved_task_key, pr_key, prev, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
+    reviewer_families, approved = _direct_verdict_approved(seats, clean_author, needed, conflicts)
+    conv = _record_check_and_ledger(
+        gh=gh, owner=owner, short=short, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
+        head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, round_number=round_number,
+        max_rounds=max_rounds, clean_author=clean_author, needed=needed, has_workspace=has_workspace,
+        seats=seats, approved=approved, reviewer_families=reviewer_families, ledger_file=ledger_file,
+        out_of_scope_critical=oos_crit, conflicting_findings=conflicts, advisory_budget_lines=advisory_budget_lines,
+        base_ref=str((pr.get("base") or {}).get("ref") or "").strip(), policy_paths=policy_paths,
+    )
+    telemetry = budget_telemetry or {}
+    return {
+        "ok": True, "approved": approved, "repo": full_repo, "pr_number": pr_number,
+        "head_sha": head_sha, "author_family": clean_author, "reviewer_families": reviewer_families,
+        "required_families": needed, "has_workspace": has_workspace, "seats": seats,
+        "advisory_budget_edit": advisory_budget_edit,
+        "advisory_warnings": telemetry.get("advisory_warnings", []),
+        "statement_growth": telemetry.get("statement_growth"),
+        **conv,
+    }
+
+
 def review_direct_pr(
     *,
     repo_slug: str,
@@ -918,6 +1141,8 @@ def review_direct_pr(
     expected_head_sha: str | None = None,
     retry_backoff_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
+    approved_destination_ref: str = DEFAULT_APPROVED_DESTINATION_REF,
 ) -> dict:
     """Run a read-only bounded two-round cross-family review of a direct PR and stamp sov-qa/review."""
     clean_author = author_family.strip().lower()
@@ -947,72 +1172,16 @@ def review_direct_pr(
     with _review_scope_locks(ledger_file, resolved_task_key, pr_key) as acquired:
         if not acquired:
             return {"ok": False, "approved": False, "reason": "duplicate_concurrent_review", "task_key": resolved_task_key, "head_sha": head_sha, "stop_automatic_calls": True, "seats": []}
-        prev, pre_err, round_number = _check_direct_round_gate(
-            ledger_file, resolved_task_key, pr_key, head_sha=head_sha, base_sha=base_sha, max_rounds=max_rounds, expected_head_sha=expected_head_sha,
+        return _run_direct_pr_round(
+            gh=gh, agent=agent, owner=owner, short=short, full_repo=full_repo, pr_number=pr_number, pr=pr,
+            files=files, policy_paths=policy_paths, patches=patches, ledger_file=ledger_file,
+            resolved_task_key=resolved_task_key, pr_key=pr_key, clean_author=clean_author, head_sha=head_sha,
+            base_sha=base_sha, max_rounds=max_rounds, review_profile=review_profile, alias=alias,
+            candidate_families=candidate_families, expected_head_sha=expected_head_sha, mirror_root=mirror_root,
+            advisory_budget_lines=advisory_budget_lines, budget_telemetry=budget_telemetry,
+            advisory_budget_edit=advisory_budget_edit, retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+            review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
         )
-        if pre_err is not None:
-            return pre_err
-
-        needed = max(1, required_reviewer_families(policy_paths))
-        prior_sha, prior_findings, changed_lines, prior_lines, delta_diff, delta_err = _prepare_rereview_scope(gh, owner, short, head_sha, prev, round_number)
-        if delta_err or ((round_number >= 2 or prior_sha) and changed_lines is None):
-            return _r2_missing_delta_response(ledger_file, resolved_task_key, pr_key, prev, reason=delta_err, head_sha=head_sha, prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, prior_findings=prior_findings)
-        has_workspace = _mirror_has_commit(mirror_root, short, head_sha)
-        diff_text, unseen = _select_direct_diff(has_workspace, prior_sha, delta_diff, patches)
-        if unseen:
-            _restore_unstarted_round(ledger_file, resolved_task_key, pr_key, prev)
-            return {"ok": False, "approved": False, "reason": "diff_incomplete_requires_mirror", "head_sha": head_sha, "unseen_files": unseen[:50]}
-
-        binding, resuming_rec = _begin_round_recovery(
-            resolved_task_key, pr_key, prev, full_repo=full_repo, round_number=round_number,
-            base_sha=base_sha, head_sha=head_sha, review_profile=review_profile,
-            prior_sha=prior_sha, policy_paths=policy_paths, needed=needed, author_family=clean_author,
-        )
-        seats, seat_status, pending_ids = _run_review_seats_durable(
-            agent=agent, full_repo=full_repo, short=short, head_sha=head_sha,
-            prompt=_direct_prompt(
-                full_repo, pr, files, load_required_skill(SKILLS_DIR / "review.md"),
-                has_workspace=has_workspace, diff_text=diff_text, prior_sha=prior_sha, prior_findings=prior_findings,
-                incremental_files=sorted(changed_lines) if changed_lines is not None else None,
-                advisory_budget_lines=advisory_budget_lines,
-            ),
-            author_family=clean_author, needed=needed, has_workspace=has_workspace,
-            primary_alias=_resolve_alias(alias, needed), candidate_families=candidate_families,
-            binding=binding, existing_recovery=resuming_rec,
-            persist_recovery=lambda rec, st="in_progress": _persist_seat_recovery(
-                ledger_file, resolved_task_key, pr_key, prev, head_sha=head_sha, base_sha=base_sha,
-                prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, seat_recovery=rec, status=st,
-            ),
-            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
-        )
-        if (rec_early := _handle_seat_recovery_outcome(
-            seat_status, ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
-            full_repo=full_repo, pr_number=pr_number, head_sha=head_sha, prior_sha=prior_sha,
-            round_number=round_number, max_rounds=max_rounds, clean_author=clean_author, seats=seats, pending_ids=pending_ids,
-        )) is not None:
-            return rec_early
-        retry_reason, oos_crit, conflicts = _retryable_reason(seats, infra_error=False, changed_lines=changed_lines, prior_lines=prior_lines)
-        if retry_reason is not None:
-            return _record_retryable(ledger_file, resolved_task_key, pr_key, prev, head_sha, retry_reason, full_repo, pr_number, clean_author, seats)
-
-        reviewer_families, approved = _direct_verdict_approved(seats, clean_author, needed, conflicts)
-        conv = _record_check_and_ledger(
-            gh=gh, owner=owner, short=short, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
-            head_sha=head_sha, base_sha=base_sha, prior_sha=prior_sha, round_number=round_number,
-            max_rounds=max_rounds, clean_author=clean_author, needed=needed, has_workspace=has_workspace,
-            seats=seats, approved=approved, reviewer_families=reviewer_families, ledger_file=ledger_file,
-            out_of_scope_critical=oos_crit, conflicting_findings=conflicts, advisory_budget_lines=advisory_budget_lines,
-        )
-        telemetry = budget_telemetry or {}
-        return {
-            "ok": True, "approved": approved, "repo": full_repo, "pr_number": pr_number,
-            "head_sha": head_sha, "author_family": clean_author, "reviewer_families": reviewer_families,
-            "required_families": needed, "has_workspace": has_workspace, "seats": seats,
-            "advisory_budget_edit": advisory_budget_edit,
-            "advisory_warnings": telemetry.get("advisory_warnings", []),
-            "statement_growth": telemetry.get("statement_growth"),
-            **conv,
-        }
 
 
 def main(argv: list[str] | None = None) -> int:

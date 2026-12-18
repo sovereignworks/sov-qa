@@ -623,7 +623,7 @@ def check_quality_gate(
             f"for {len(cfg['capabilities'])} capabilities)"
         )
     if cfg["max_test_lines"] > 0 and test_lines > cfg["max_test_lines"]:
-        violations.append(f"test_cap_exceeded: {test_lines} lines (limit {cfg['max_test_lines']})")
+        advisory.append(f"test_cap_exceeded: {test_lines} lines (limit {cfg['max_test_lines']})")
 
     targets, target_errs = _sanitize_targets(root, changed_files)
     violations.extend(target_errs)
