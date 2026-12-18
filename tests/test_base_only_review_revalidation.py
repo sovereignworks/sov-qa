@@ -20,13 +20,16 @@ TASK_112 = "sov-qa:pr112:durable-batch-runner"
 PR_112 = f"{REPO}#112"
 
 
-def _git(cwd: Path, *args: str) -> str:
-    env = {
+def _git_env() -> dict[str, str]:
+    return {
         **os.environ,
         "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.invalid",
         "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.invalid",
     }
-    proc = subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=env)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=_git_env())
     return proc.stdout.strip()
 
 
@@ -108,7 +111,12 @@ def _build_base_repo(td: Path) -> tuple[Path, Path, dict[str, str]]:
     _git(work, "checkout", "-b", "feat/main-mod-core", shas["old_base"])
     shas["main_mod_base"] = _commit(work, {"core.py": ("x = 10\n", 0o644)}, "main mods core")
     _git(work, "checkout", "-b", "feat/mod-merged", shas["mod_approved"])
-    subprocess.run(["git", "-C", str(work), "merge", "--no-ff", "--no-commit", shas["main_mod_base"]], check=False, capture_output=True)
+    merge_proc = subprocess.run(
+        ["git", "-C", str(work), "merge", "--no-ff", "--no-commit", shas["main_mod_base"]],
+        check=False, capture_output=True, text=True, env=_git_env(),
+    )
+    if merge_proc.returncode != 1:
+        raise AssertionError(f"expected conflict merge rc=1, got {merge_proc.returncode}: {merge_proc.stderr}")
     (work / "core.py").write_text("x = 2\n", encoding="utf-8")
     _git(work, "add", "-A")
     _git(work, "commit", "-m", "force keep PR content over changed base preimage")
