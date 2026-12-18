@@ -198,6 +198,41 @@ class TestReviewerFailoverAndPortableGate(unittest.TestCase):
         self.assertEqual(res["status"], "safe_to_retry")
         self.assertEqual(res["reason"], "done_receipt_without_pr_replay_safe")
 
+    def test_evaluate_repo_gate_selects_legacy_and_fails_closed_on_missing_config(self) -> None:
+        from sov_qa.quality_gate import split_gate_violations
+        from tools.headless_batch.verify_main_gate import evaluate_repo_gate
+
+        calls: list[str] = []
+
+        def _fake_qg(_d: Path) -> dict[str, Any]:
+            calls.append("quality_gate")
+            return {"violations": ["test_cap_exceeded: 5100 lines (limit 5000)", "bad_logic"], "advisory_warnings": []}
+
+        def _fake_sg(_d: Path) -> dict[str, Any]:
+            calls.append("legacy_size_gate")
+            return {"violations": ["file_cap_exceeded: a.py"], "advisory_warnings": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mode, blocking, _advisory, _ = evaluate_repo_gate(root, quality_gate_fn=_fake_qg, size_gate_fn=_fake_sg, split_fn=split_gate_violations)
+            self.assertEqual(mode, "missing_config")
+            self.assertEqual(blocking, ["missing_required_program_config"])
+            self.assertEqual(calls, [])
+
+            (root / "sov-program.toml").write_text("schema_version = 1\n", encoding="utf-8")
+            mode2, blocking2, advisory2, _ = evaluate_repo_gate(root, quality_gate_fn=_fake_qg, size_gate_fn=_fake_sg, split_fn=split_gate_violations)
+            self.assertEqual(mode2, "legacy_size_gate")
+            self.assertEqual(blocking2, [])
+            self.assertEqual(advisory2, ["file_cap_exceeded: a.py"])
+            self.assertEqual(calls, ["legacy_size_gate"])
+
+            (root / "sov_budget.toml").write_text("schema_version = 1\n", encoding="utf-8")
+            mode3, blocking3, advisory3, _ = evaluate_repo_gate(root, quality_gate_fn=_fake_qg, size_gate_fn=_fake_sg, split_fn=split_gate_violations)
+            self.assertEqual(mode3, "quality_gate")
+            self.assertEqual(blocking3, ["bad_logic"])
+            self.assertEqual(advisory3, ["test_cap_exceeded: 5100 lines (limit 5000)"])
+            self.assertEqual(calls, ["legacy_size_gate", "quality_gate"])
+
 
 if __name__ == "__main__":
     unittest.main()
