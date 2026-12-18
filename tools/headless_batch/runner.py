@@ -40,6 +40,10 @@ class CanonicalFactoryBatchRunner:
         self.max_author_rounds = int(spec.get("max_author_rounds", 2))
         self.max_qa_fix_rounds = int(spec.get("max_qa_fix_rounds", 1))
         self.max_transient_retries = max(0, int(spec.get("max_transient_retries", 1)))
+        self.max_reviewer_infra_retries = max(0, int(spec.get("max_reviewer_infra_retries", 1)))
+        self.review_fallback_families = [
+            str(f).strip() for f in (spec.get("review_fallback_families") or []) if str(f).strip()
+        ]
         self.owner = str(spec.get("owner") or "neon")
 
     def _load_or_init_state(self) -> dict[str, Any]:
@@ -386,6 +390,90 @@ class CanonicalFactoryBatchRunner:
         self._save(state, active_story_id=sid, next_action="run_review", emit_event=True)
         return True
 
+    def _select_fallback_review_family(self, rev: dict[str, Any], tried_families: set[str]) -> str | None:
+        if self._has_completed_review_decision(rev):
+            return None
+        if rev.get("retryable") is False:
+            return None
+        author_fam = str(rev.get("author_family") or self.author_select.get("family") or "").strip().lower()
+        for fam in self.review_fallback_families:
+            low = fam.lower()
+            if low and low != author_fam and low not in tried_families:
+                return fam
+        return None
+
+    def _has_completed_review_decision(self, rev: dict[str, Any]) -> bool:
+        return any(
+            str(s.get("verdict") or "").upper() in ("APPROVE", "CHANGES_REQUESTED")
+            for s in (rev.get("seats") or [])
+        )
+
+    def _try_review_infra_failover(
+        self,
+        state: dict[str, Any],
+        entry: dict[str, Any],
+        rev: dict[str, Any],
+        *,
+        tried_families: set[str],
+        override_family: str | None,
+        infra_retries: int,
+    ) -> str | None:
+        for seat in rev.get("seats") or []:
+            fam = str(seat.get("family") or "").strip().lower()
+            if fam:
+                tried_families.add(fam)
+        if override_family:
+            tried_families.add(override_family.lower())
+        if infra_retries >= self.max_reviewer_infra_retries:
+            return None
+        fallback = self._select_fallback_review_family(rev, tried_families)
+        if fallback is None:
+            return None
+        attempt_no = infra_retries + 1
+        entry.setdefault("review_failover_history", []).append({
+            "at": utc_now(),
+            "attempt": attempt_no,
+            "failed_families": sorted(tried_families),
+            "fallback_family": fallback,
+            "reason": str(rev.get("reason") or "reviewer_infra_failure"),
+        })
+        entry["stage"] = "authored"
+        self._save(
+            state,
+            active_story_id=entry["story_id"],
+            waiting_reason=f"reviewer_infra_failover:{fallback}",
+            attempt=attempt_no + 1,
+            next_action=f"retry_review_{fallback}",
+            emit_event=True,
+        )
+        return fallback
+
+    def _invoke_review_step(
+        self,
+        state: dict[str, Any],
+        entry: dict[str, Any],
+        override_family: str | None,
+    ) -> dict[str, Any]:
+        sid = entry["story_id"]
+        t_sync = time.monotonic()
+        if not self.ops.sync_mirror_for_sha(entry["head_sha"]):
+            raise RuntimeError(f"mirror_sync_timeout_head:{entry['head_sha']}")
+        entry["waits_s"][f"review_mirror_sync_{len(entry['review_runs']) + 1}"] = round(time.monotonic() - t_sync, 2)
+        entry["stage"] = "reviewing"
+        self._save(state, active_story_id=sid, next_action="await_review")
+        rev_kw: dict[str, Any] = {
+            "pr_number": entry["pr_number"],
+            "review_id": entry.get("review_id"),
+            "story_id": sid,
+            "expected_head_sha": entry["head_sha"],
+        }
+        if override_family is not None:
+            rev_kw["candidate_families_override"] = (override_family,)
+            rev_kw["default_top_family_override"] = override_family
+        rev = self.ops.run_review(**rev_kw)
+        entry["review_runs"].append(rev)
+        return rev
+
     def _stage_review(
         self,
         state: dict[str, Any],
@@ -395,30 +483,29 @@ class CanonicalFactoryBatchRunner:
     ) -> bool:
         sid = entry["story_id"]
         fix_passes = 0
+        infra_retries = 0
+        tried_families: set[str] = set()
+        override_family: str | None = None
         while entry["stage"] in ("authored", "reviewing"):
-            t_sync = time.monotonic()
-            if not self.ops.sync_mirror_for_sha(entry["head_sha"]):
-                raise RuntimeError(f"mirror_sync_timeout_head:{entry['head_sha']}")
-            entry["waits_s"][f"review_mirror_sync_{len(entry['review_runs']) + 1}"] = round(time.monotonic() - t_sync, 2)
-            entry["stage"] = "reviewing"
-            self._save(state, active_story_id=sid, next_action="await_review")
-            rev = self.ops.run_review(
-                pr_number=entry["pr_number"],
-                review_id=entry.get("review_id"),
-                story_id=sid,
-                expected_head_sha=entry["head_sha"],
-            )
-            entry["review_runs"].append(rev)
+            rev = self._invoke_review_step(state, entry, override_family)
             if rev.get("approved") is True:
                 entry["stage"] = "approved"
                 self._save(state, active_story_id=sid, next_action="ship_and_verify", emit_event=True)
                 return True
             if self._is_review_infra(rev):
+                fallback = self._try_review_infra_failover(
+                    state, entry, rev, tried_families=tried_families, override_family=override_family, infra_retries=infra_retries
+                )
+                if fallback is not None:
+                    infra_retries += 1
+                    override_family = fallback
+                    continue
                 entry["status"] = "failed_review_infra"
                 entry["error"] = rev.get("reason") or "reviewer_infra_failure"
                 entry["stage"] = "review_infra_blocked"
                 self._save(state, active_story_id=sid, waiting_reason=entry["error"], emit_event=True)
                 return False
+            override_family = None
             if not self._can_run_fix_pass(rev, fix_passes):
                 entry["status"] = "failed_review"
                 entry["error"] = rev.get("reason") or "review_not_approved"
