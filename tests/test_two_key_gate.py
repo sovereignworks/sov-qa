@@ -65,20 +65,31 @@ class TestTwoKeyGate(unittest.TestCase):
         ]
         # Distinct non-author pair passes immediately when not trust root.
         ok, msg = verify_two_key_approval(
-            rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
+            trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(minutes=15),
         )
         self.assertEqual((ok, msg), (True, "ok:sovworks_architect+hq"))
 
-        # Author cannot supply primary or secondary key.
+        # Author cannot supply primary or secondary key (including casefold match).
         ok_auth, msg_auth = verify_two_key_approval(
-            rows, repo_slug=REPO, pr_number=PR, pr_author_id="hq",
+            rows, repo_slug=REPO, pr_number=PR, pr_author_id="markcromwell",
+            trusted_origin_author="HQ",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(minutes=15),
         )
         self.assertFalse(ok_auth)
         self.assertIn("author_cannot_approve:hq", msg_auth)
+
+        # Without trusted_origin_author, markcromwell and unmapped logins fail closed.
+        for login in ("markcromwell", "random-human"):
+            ok_un, msg_un = verify_two_key_approval(
+                rows, repo_slug=REPO, pr_number=PR, pr_author_id=login,
+                head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+                is_trust_root=False, now_utc=T0 + timedelta(minutes=15),
+            )
+            self.assertEqual((ok_un, msg_un), (False, "missing_or_bot_pr_author_id"))
 
         # Same identity cannot act as both primary and secondary even if allowed in both sets.
         dup_rows = [
@@ -86,7 +97,8 @@ class TestTwoKeyGate(unittest.TestCase):
             _row("sovworks_architect", "secondary", signed_at=T0 + timedelta(minutes=1)),
         ]
         ok_dup, _ = verify_two_key_approval(
-            dup_rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            dup_rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
+            trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(minutes=15),
             allowed_secondary=frozenset({"sovworks_architect", "hq"}),
@@ -96,7 +108,8 @@ class TestTwoKeyGate(unittest.TestCase):
         # Untrusted sender rejected.
         bad_rows = [_row("neon", "primary"), _row("hq", "secondary")]
         ok_bad, _ = verify_two_key_approval(
-            bad_rows, repo_slug=REPO, pr_number=PR, pr_author_id="builder",
+            bad_rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
+            trusted_origin_author="builder",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(minutes=15),
         )
@@ -118,7 +131,7 @@ class TestTwoKeyGate(unittest.TestCase):
             _row("helm", "secondary", signed_at=t_later),
         ]
         ok_early, msg_early = verify_two_key_approval(
-            rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=25, minutes=59),
         )
@@ -126,7 +139,7 @@ class TestTwoKeyGate(unittest.TestCase):
         self.assertEqual(msg_early, "cooling_off_active:60s")
 
         ok_due, msg_due = verify_two_key_approval(
-            rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=26),
         )
@@ -140,7 +153,7 @@ class TestTwoKeyGate(unittest.TestCase):
             _row("helm", "secondary", head_sha=HEAD_2, digest=DIG_2, signed_at=t_rev_s),
         ]
         ok_rev_early, msg_rev_early = verify_two_key_approval(
-            rev_rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            rev_rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_2, base_sha=BASE_1, protected_blob_digest=DIG_2,
             is_trust_root=True, now_utc=T0 + timedelta(hours=34),
         )
@@ -148,7 +161,7 @@ class TestTwoKeyGate(unittest.TestCase):
         self.assertEqual(msg_rev_early, "cooling_off_active:3600s")
 
         ok_rev_due, _ = verify_two_key_approval(
-            rev_rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            rev_rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_2, base_sha=BASE_1, protected_blob_digest=DIG_2,
             is_trust_root=True, now_utc=T0 + timedelta(hours=35),
         )
@@ -161,17 +174,18 @@ class TestTwoKeyGate(unittest.TestCase):
         ]
         # Stale base fails closed.
         ok_stale, msg_stale = verify_two_key_approval(
-            rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_2, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(hours=1),
         )
         self.assertFalse(ok_stale)
         self.assertIn("stale_base_sha", msg_stale)
 
-        # Authenticated revocation blocks merge even after cooling-off.
-        revoked = rows + [_row("hq", "secondary", decision="REVOKE", signed_at=T0 + timedelta(hours=2))]
+        # Authenticated revocation (even naming another revision) blocks merge until re-approved.
+        revoked = rows + [_row("hq", "secondary", decision="REVOKE", head_sha=HEAD_2, base_sha=BASE_2, digest=DIG_2, signed_at=T0 + timedelta(hours=2))]
         ok_rev, msg_rev = verify_two_key_approval(
-            revoked, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            revoked, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
+            trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=48),
         )
@@ -180,7 +194,7 @@ class TestTwoKeyGate(unittest.TestCase):
         # Untrusted revocation is ignored (cannot DoS valid approvals).
         fake_revoke = rows + [_row("random_user", "secondary", decision="REVOKE", signed_at=T0 + timedelta(hours=2))]
         ok_fake, _ = verify_two_key_approval(
-            fake_revoke, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            fake_revoke, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(hours=3),
         )
@@ -235,7 +249,7 @@ class TestTwoKeyGate(unittest.TestCase):
         t_base = 'source_roots = ["."]\n[[modules]]\npath = "a"\ndepends_on = []\n'
         t_head = t_base + '[[modules]]\npath = "b"\ndepends_on = []\n'
         res_a = evaluate_v3_policy_gate(
-            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["tach.toml"], fetch_base_file=lambda _: t_base, fetch_head_file=lambda _: t_head,
             fetch_handoffs=None, now_utc=T0,
         )
@@ -246,7 +260,7 @@ class TestTwoKeyGate(unittest.TestCase):
         doc_base = {"docs/a.md": "v1"}
         doc_head = {"docs/a.md": "v2"}
         res_b_miss = evaluate_v3_policy_gate(
-            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
             fetch_handoffs=lambda _: [], now_utc=T0,
         )
@@ -263,14 +277,14 @@ class TestTwoKeyGate(unittest.TestCase):
             }, separators=(",", ":")),
         }
         res_b_ok = evaluate_v3_policy_gate(
-            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
             fetch_handoffs=lambda _: [b_row], now_utc=T0,
         )
         self.assertTrue(res_b_ok["ok"])
         b_rev = {**b_row, "body": b_row["body"].replace('"APPROVE"', '"REVOKE"')}
         res_b_rev = evaluate_v3_policy_gate(
-            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
             fetch_handoffs=lambda _: [b_row, b_rev], now_utc=T0,
         )
@@ -300,7 +314,7 @@ class TestTwoKeyGate(unittest.TestCase):
             _row("hq", "secondary", signed_at=T0 - timedelta(hours=48), server_created_at=T0 + timedelta(hours=2)),
         ]
         ok_bd, msg_bd = verify_two_key_approval(
-            backdated, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            backdated, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=25),
         )
@@ -309,7 +323,7 @@ class TestTwoKeyGate(unittest.TestCase):
         # Missing / implausible server created_at fails closed.
         missing_ts = [{k: v for k, v in r.items() if k != "created_at"} for r in backdated]
         self.assertFalse(verify_two_key_approval(
-            missing_ts, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            missing_ts, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(hours=3),
         )[0])
@@ -317,21 +331,21 @@ class TestTwoKeyGate(unittest.TestCase):
         # Same-timestamp tie: REVOKE wins; strictly later server re-APPROVE restarts 24h clock.
         tie_rows = backdated + [_row("hq", "secondary", decision="REVOKE", server_created_at=T0 + timedelta(hours=2))]
         self.assertFalse(verify_two_key_approval(
-            tie_rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            tie_rows, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=48),
         )[0])
         reapproved = tie_rows + [_row("hq", "secondary", decision="APPROVE", server_created_at=T0 + timedelta(hours=4))]
         self.assertEqual(
             verify_two_key_approval(
-                reapproved, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+                reapproved, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
                 head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
                 is_trust_root=True, now_utc=T0 + timedelta(hours=27),
             ),
             (False, "cooling_off_active:3600s"),
         )
         self.assertTrue(verify_two_key_approval(
-            reapproved, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            reapproved, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=28),
         )[0])
@@ -401,7 +415,7 @@ class TestTwoKeyGate(unittest.TestCase):
         )[0])
         self.assertFalse(verify_two_key_approval(
             [_row("Sovworks_Architect", "primary"), _row("hq", "secondary")],
-            repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(hours=1),
         )[0])
@@ -409,7 +423,7 @@ class TestTwoKeyGate(unittest.TestCase):
         # Finding 4: truncation guard fails closed at limit=200.
         many = [_row("hq", "secondary") for _ in range(AGILE_HANDOFF_FETCH_LIMIT)]
         res_trunc = evaluate_v3_policy_gate(
-            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["sov_qa/two_key_gate.py"],
             fetch_base_file=lambda _: "", fetch_head_file=lambda _: "x",
             fetch_handoffs=lambda _: many, now_utc=T0 + timedelta(hours=48), policy=pol,
@@ -422,7 +436,7 @@ class TestTwoKeyGate(unittest.TestCase):
         x_digest = _blob_digest_for_paths(["sov_qa/two_key_gate.py"], lambda _: "x")
         weak_pol = {**pol, "two_key": {"primary_deciders": ["neon"], "secondary_deciders": ["neon"], "cooling_off_hours": -5}}
         res_weak = evaluate_v3_policy_gate(
-            repo_slug=REPO, pr_number=PR, pr_author_id="builder", head_sha=HEAD_1, base_sha=BASE_1,
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="builder", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["sov_qa/two_key_gate.py"],
             fetch_base_file=lambda _: "", fetch_head_file=lambda _: "x",
             fetch_handoffs=lambda _: [_row("sovworks_architect", "primary", digest=x_digest, server_created_at=T0), _row("hq", "secondary", digest=x_digest, server_created_at=T0)],
@@ -452,6 +466,13 @@ class TestTwoKeyGate(unittest.TestCase):
             fetch_handoffs=lambda _: [b_row], now_utc=T0, policy=pol,
         )
         self.assertEqual((res_b_self["ok"], res_b_self["reason"]), (False, "author_cannot_approve_class_b:sovworks_architect"))
+        # SHOULD #11: Class B fails closed when author is empty/unmapped (e.g. markcromwell without origin_author).
+        res_b_empty = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="markcromwell", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["docs/a.md"], fetch_base_file=lambda _: "v1", fetch_head_file=lambda _: "v2",
+            fetch_handoffs=lambda _: [b_row], now_utc=T0, policy=pol,
+        )
+        self.assertEqual((res_b_empty["ok"], res_b_empty["reason"]), (False, "missing_or_unmapped_pr_author_id"))
 
 
 if __name__ == "__main__":

@@ -26,7 +26,6 @@ BOT_SUBMITTER_LOGINS = frozenset({
 GITHUB_LOGIN_TO_PRINCIPAL = {
     "sovworks-architect": "sovworks_architect",
     "sovworks_architect": "sovworks_architect",
-    "markcromwell": "markcromwell",
 }
 
 
@@ -90,16 +89,16 @@ def _check_envelope(row: dict[str, Any], repo_slug: str, pr_number: int) -> tupl
 
 
 def resolve_actual_author_principal(github_login: str, *, trusted_origin_author: str = "") -> str:
-    """Resolve real non-bot author principal; bot submissions fail closed without trusted assignment origin."""
+    """Resolve real non-bot author principal; without trusted origin, fail closed for markcromwell and unmapped logins."""
     origin = str(trusted_origin_author or "").strip()
     if origin:
         if origin.lower() in BOT_SUBMITTER_LOGINS:
             return ""
         return GITHUB_LOGIN_TO_PRINCIPAL.get(origin.lower(), origin)
-    login = str(github_login or "").strip()
-    if not login or login.lower() in BOT_SUBMITTER_LOGINS:
+    login = str(github_login or "").strip().lower()
+    if not login or login in BOT_SUBMITTER_LOGINS:
         return ""
-    return GITHUB_LOGIN_TO_PRINCIPAL.get(login.lower(), login)
+    return GITHUB_LOGIN_TO_PRINCIPAL.get(login, "")
 
 
 def _parse_server_created_at(row: dict[str, Any], now_utc: datetime) -> datetime | None:
@@ -238,7 +237,7 @@ def _extract_valid_approvals(
         if bind_err is not None:
             rejections.append(bind_err)
             continue
-        if sender == pr_author:
+        if sender.casefold() == pr_author.casefold():
             rejections.append(f"author_cannot_approve:{sender}")
             continue
         role_err = _record_role_approval(

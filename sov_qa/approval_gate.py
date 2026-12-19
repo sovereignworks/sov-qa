@@ -369,6 +369,8 @@ def _verify_class_b_rows(
     )) is not None:
         return False, rev, ""
     actual_author = resolve_actual_author_principal(pr_author_id, trusted_origin_author=trusted_origin_author)
+    if not actual_author:
+        return False, "missing_or_unmapped_pr_author_id", ""
     last_err = "policy_receipt_missing"
     for row in row_list:
         ok, err = verify_policy_approval_receipt(
@@ -377,7 +379,7 @@ def _verify_class_b_rows(
         )
         if ok:
             sender = str(row.get("sender_id") or "")
-            if actual_author and sender == actual_author:
+            if sender.casefold() == actual_author.casefold():
                 last_err = f"author_cannot_approve_class_b:{sender}"
                 continue
             return True, "policy_v3_architect_approved", sender
