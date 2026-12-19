@@ -15,6 +15,7 @@ from .http_util import (
     GitHubClient,
     HttpClientError,
     load_token_file,
+    scrub_secrets,
     validate_sha,
 )
 from .policy import DEFAULT_ENROLLED_REPOS_PATH, is_protected_path
@@ -551,6 +552,22 @@ def _load_enrolled_repos(path: str | Path) -> dict[str, Any]:
     raise ValueError("invalid_enrolled_repos")
 
 
+def _format_cli_summary(res: dict[str, Any], secrets: tuple[str, ...]) -> str:
+    safe_out = {
+        "ok": bool(res.get("ok")),
+        "approved": bool(res.get("approved")),
+        "idempotent_retry": bool(res.get("idempotent_retry")),
+        "repo": str(res.get("repo") or ""),
+        "pr_number": int(res.get("pr_number") or 0),
+        "head_sha": str(res.get("head_sha") or ""),
+        "handoff_id": str(res.get("handoff_id") or ""),
+        "check_run_id": int(res.get("check_run_id") or 0),
+        "model_calls": int(res.get("model_calls") or 0),
+        "reason": str(res.get("reason") or ""),
+    }
+    return scrub_secrets(json.dumps(safe_out, indent=2), secrets)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-adjudicate")
     parser.add_argument("--repo", required=True)
@@ -566,14 +583,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-key", default=None)
     args = parser.parse_args(argv)
     disp = json.loads(Path(args.disposition_file).read_text(encoding="utf-8"))
+    gh_tok = load_token_file(args.github_token_file)
+    agile_tok = load_token_file(args.agile_token_file)
     res = adjudicate_pr_round_cap(
         repo_slug=args.repo, pr_number=args.pr, disposition=disp,
         enrolled=_load_enrolled_repos(args.enrolled_repos),
-        gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
-        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url),
+        gh=GitHubClient(gh_tok, api_base=args.github_api),
+        agile=AgileClient(agile_tok, base_url=args.agile_url),
         ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root), task_key=args.task_key,
     )
-    print(json.dumps(res, indent=2))
+    print(_format_cli_summary(res, (gh_tok, agile_tok)))
     return 0 if res.get("ok") and res.get("approved") else 1
 
 
