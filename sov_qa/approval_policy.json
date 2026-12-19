@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "class_a_max_raise_ratio": 0.25,
+  "legacy_ceilings": {
+    "sovereignworks/sov-canary": {
+      "max_src_lines": 1000,
+      "max_test_lines": 4000
+    },
+    "sovereignworks/sov-agent": {
+      "max_src_lines": 3800,
+      "max_test_lines": 2500
+    }
+  },
+  "approval_labels": {
+    "A": "auto_pass",
+    "B": "architect",
+    "C": "owner"
+  },
+  "notes": [
+    "Self-protected: edits to approval_policy.json or approval_gate.py are always Class C (owner).",
+    "No rolling cap inflation: ceilings are fixed per repo until owner approves a new ceiling.",
+    "Strictest change across all protected files in a PR wins (C > B > A)."
+  ]
+}
