@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
+import importlib.util
 import json
 import re
 import subprocess
-import sys
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +13,6 @@ from typing import Any
 
 DEFAULT_WORKFLOW_MEMORY_MIRROR = "/var/lib/sovworks/mirrors/sov-workflow.git"
 DEFAULT_MEMORY_MODULE_PATH = "sov_workflow/specialist_memory.py"
-DEFAULT_MEMORY_MODULE_NAME = "sov_workflow.specialist_memory"
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -33,12 +31,14 @@ def _parse_utc_iso(raw: object, *, field: str) -> datetime:
 
 
 def validate_marker_not_expired(cfg: dict[str, Any], *, now_utc: datetime | None = None) -> tuple[str, str]:
-    """Require explicit timezone-aware marker_expires_at strictly in the future."""
-    now_dt = now_utc or (_parse_utc_iso(cfg["now_utc"], field="now_utc") if cfg.get("now_utc") else datetime.now(UTC))
+    """Require explicit timezone-aware marker_expires_at strictly after both wall clock and any cfg now_utc."""
+    wall_now = now_utc or datetime.now(UTC)
+    cfg_now = _parse_utc_iso(cfg["now_utc"], field="now_utc") if cfg.get("now_utc") else wall_now
+    effective_now = max(wall_now, cfg_now)
     exp_dt = _parse_utc_iso(cfg.get("marker_expires_at"), field="marker_expires_at")
-    if exp_dt <= now_dt:
+    if exp_dt <= effective_now:
         raise ValueError(f"memory_marker_expired:{exp_dt.isoformat()}")
-    return now_dt.isoformat(), exp_dt.isoformat()
+    return effective_now.isoformat(), exp_dt.isoformat()
 
 
 def resolve_memory_source(
@@ -107,6 +107,11 @@ def validate_author_memory_config(
     raw_records = raw_doc.get("records") if isinstance(raw_doc, dict) else raw_doc
     if not isinstance(raw_records, list):
         raise TypeError("invalid_memory_records_format")
+    for idx, rec in enumerate(raw_records):
+        if not isinstance(rec, dict):
+            raise TypeError(f"invalid_memory_record_entry:{idx}")
+        if rec.get("scope") is not None and not isinstance(rec.get("scope"), dict):
+            raise TypeError(f"invalid_memory_record_scope:{idx}")
     if not str(cfg.get("program") or "").strip():
         raise ValueError("missing_memory_program")
     now_iso, exp_iso = validate_marker_not_expired(cfg)
@@ -208,7 +213,6 @@ def _render_with_pinned_module(
     module_rel: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     rel = module_rel or str(cfg.get("memory_module_path") or DEFAULT_MEMORY_MODULE_PATH)
-    module_name = str(cfg.get("memory_module_name") or DEFAULT_MEMORY_MODULE_NAME)
     with tempfile.TemporaryDirectory() as td:
         proc = subprocess.Popen(
             ["git", "-c", f"safe.directory={mirror_dir}", "--git-dir", mirror_dir, "archive", base_sha, rel],
@@ -226,19 +230,21 @@ def _render_with_pinned_module(
             raise RuntimeError(f"specialist_memory_archive_failed:{base_sha}:{git_err[:200]}")
         if tar_proc.returncode != 0:
             raise RuntimeError(f"specialist_memory_extract_failed:{base_sha}:{(tar_proc.stderr or '').strip()[:200]}")
-        sys.path.insert(0, td)
-        importlib.invalidate_caches()
-        try:
-            sm = importlib.reload(importlib.import_module(module_name))
-            bundle = sm.build_gated_memory_context(
-                records,
-                target_scope=target_scope,
-                now_utc=now_utc,
-                max_entries=int(cfg.get("max_entries") or 8),
-                max_chars=int(cfg.get("max_chars") or 1600),
-            )
-            block = sm.render_gated_memory_block(bundle)
-        finally:
-            if td in sys.path:
-                sys.path.remove(td)
+        mod_path = (Path(td) / rel).resolve()
+        root_resolved = Path(td).resolve()
+        if not mod_path.is_relative_to(root_resolved) or not mod_path.is_file() or mod_path.is_symlink():
+            raise RuntimeError(f"specialist_memory_invalid_extracted_file:{rel}")
+        spec = importlib.util.spec_from_file_location(f"_pinned_specialist_memory_{base_sha[:12]}", mod_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"specialist_memory_spec_failed:{rel}")
+        sm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sm)
+        bundle = sm.build_gated_memory_context(
+            records,
+            target_scope=target_scope,
+            now_utc=now_utc,
+            max_entries=int(cfg.get("max_entries") or 8),
+            max_chars=int(cfg.get("max_chars") or 1600),
+        )
+        block = sm.render_gated_memory_block(bundle)
     return bundle, block

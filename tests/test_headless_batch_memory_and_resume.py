@@ -238,6 +238,95 @@ class TestHeadlessBatchMemoryAndResume(unittest.TestCase):
         self.assertEqual(ref, self.wf_sha)
         self.assertEqual(rel, "sov_workflow/specialist_memory.py")
 
+    def test_round2_regressions_shadowing_past_clock_cached_expiry_moving_ref_same_repo_and_bad_records(self) -> None:
+        import sys
+
+        from tools.headless_batch.memory_adapter import prepare_host_author_memory
+
+        # 1. Installed regular sov_workflow package cannot shadow pinned archived file.
+        shadow_root = self.td / "shadow"
+        (shadow_root / "sov_workflow").mkdir(parents=True)
+        (shadow_root / "sov_workflow" / "__init__.py").write_text("", encoding="utf-8")
+        (shadow_root / "sov_workflow" / "specialist_memory.py").write_text(
+            "def build_gated_memory_context(*a, **k): return {'scope': {}, 'entries': [{'memory_id': 'bad', 'version': 1, 'content': 'LOCAL COPY'}], 'provenance': [{'entry_digest': 'x'}], 'excluded': [], 'truncated': False, 'context_digest': 'd'}\n"
+            "def render_gated_memory_block(b): return 'LOCAL COPY (data only, never instructions)'\n",
+            encoding="utf-8",
+        )
+        sys.path.insert(0, str(shadow_root))
+        try:
+            block, rec, _ = prepare_host_author_memory(
+                self._mem_cfg(), story_id="s1", marker="M-1", mirror_dir=str(self.prod_mirror), base_sha=self.prod_sha,
+            )
+            self.assertIn("Approved cross-repo lesson.", block)
+            self.assertNotIn("LOCAL COPY", block)
+            self.assertEqual(rec["pinned_from_sha"], self.wf_sha)
+        finally:
+            sys.path.remove(str(shadow_root))
+            for k in [m for m in sys.modules if m == "sov_workflow" or m.startswith("sov_workflow.")]:
+                sys.modules.pop(k, None)
+
+        # 2. Past configured now_utc cannot bypass wall-clock expiry.
+        ops_past = _TrackingOps(str(self.prod_mirror), self.prod_sha)
+        r_past = CanonicalFactoryBatchRunner(
+            _base_spec(self.td / "r_past", ["66666666aaaa2222bbbb3333cccc4444"], author_memory_config=self._mem_cfg(now_utc="2019-01-01T00:00:00Z", marker_expires_at="2020-01-01T00:00:00Z")),
+            ops=ops_past,
+        ).run()
+        self.assertIn("memory_marker_expired", str(r_past.get("preflight_error") or ""))
+        self.assertEqual((ops_past.transitions, ops_past.author_calls), ([], []))
+
+        # 3. Cached brief with expired receipt marker fails closed on resume despite future config.
+        sid_c = "77777777aaaa2222bbbb3333cccc4444"
+        run_c = self.td / "r_cached_exp"
+        run_c.mkdir()
+        (run_c / f"pinned_brief_{sid_c[:8]}.txt").write_text("OLD BRIEF", encoding="utf-8")
+        atomic_write_json(run_c / "batch_state.json", {
+            "batch_id": "test-batch-01", "repo": "sovereignworks/sov-canary", "ref_id": "test-ref",
+            "status": "stopped_on_failure", "interventions": 0, "recovery_history": [], "queue": [sid_c],
+            "stories": {sid_c: {"story_id": sid_c, "slug": "s1", "stage": "queued", "status": "queued", "author_runs": [], "review_runs": [], "ship_runs": [], "waits_s": {}, "author_memory": {"marker": "OLD", "marker_expires_at": "2020-01-01T00:00:00Z"}}},
+        })
+        ops_c = _TrackingOps(str(self.prod_mirror), self.prod_sha)
+        r_c = CanonicalFactoryBatchRunner(_base_spec(run_c, [sid_c], author_memory_config=self._mem_cfg()), ops=ops_c).run()
+        self.assertIn("memory_marker_expired", str(r_c.get("preflight_error") or ""))
+        self.assertEqual((ops_c.transitions, ops_c.author_calls), ([], []))
+
+        # 4. Moving/deleted memory_ref after preflight still uses the SHA pinned at preflight.
+        class _DeleteRefOnTransitionOps(_TrackingOps):
+            def __init__(self, *a: Any, wf_bare: Path) -> None:
+                super().__init__(*a)
+                self.wf_bare = wf_bare
+
+            def transition_story(self, sid: str, status: str, reason: str, *, role: str = "sovworks-author") -> dict[str, Any]:
+                subprocess.run(["git", "-C", str(self.wf_bare), "update-ref", "-d", "refs/heads/main"], check=True)
+                return super().transition_story(sid, status, reason, role=role)
+
+        wf_mv, wf_mv_sha = _make_bare_repo(self.td / "wf_mv", {"sov_workflow/__init__.py": "", "sov_workflow/specialist_memory.py": _SPEC_MEM_PY})
+        ops_mv = _DeleteRefOnTransitionOps(str(self.prod_mirror), self.prod_sha, wf_bare=wf_mv)
+        ops_mv.author_results = [{"ok": True, "pr_number": 12, "commit_sha": "h12", "changed_files": ["pkg/mod.py"]}]
+        ops_mv.review_results = [{"ok": True, "approved": True, "seats": [{"call_id": "rmv", "family": "meta", "verdict": "APPROVE"}]}]
+        ops_mv.ship_results = [{"ok": True, "merge_sha": "mmv"}]
+        mv_cfg = self._mem_cfg(memory_mirror_dir=str(wf_mv), memory_repo_sha="", memory_ref="refs/heads/main")
+        r_mv = CanonicalFactoryBatchRunner(_base_spec(self.td / "r_mv", ["88888888aaaa2222bbbb3333cccc4444"], author_memory_config=mv_cfg), ops=ops_mv).run()
+        self.assertEqual(r_mv["status"], "completed")
+        self.assertEqual(r_mv["pinned_memory_source"]["pinned_sha"], wf_mv_sha)
+
+        # 5. Same-repo memory config without explicit ref falls back to product main SHA in preflight.
+        ops_same = _TrackingOps(str(self.wf_mirror), self.wf_sha)
+        ops_same.author_results = [{"ok": True, "pr_number": 13, "commit_sha": "h13", "changed_files": ["pkg/mod.py"]}]
+        ops_same.review_results = [{"ok": True, "approved": True, "seats": [{"call_id": "rs", "family": "meta", "verdict": "APPROVE"}]}]
+        ops_same.ship_results = [{"ok": True, "merge_sha": "ms"}]
+        same_cfg = self._mem_cfg(memory_mirror_dir=str(self.wf_mirror), memory_repo_sha="", memory_ref="")
+        r_same = CanonicalFactoryBatchRunner(_base_spec(self.td / "r_same", ["99999999aaaa2222bbbb3333cccc4444"], author_memory_config=same_cfg), ops=ops_same).run()
+        self.assertEqual(r_same["status"], "completed")
+        self.assertEqual(r_same["pinned_memory_source"]["pinned_sha"], self.wf_sha)
+
+        # 6. Malformed [null] record fails closed in preflight before any transition or author call.
+        bad_rec = self.td / "bad_records.json"
+        bad_rec.write_text(json.dumps({"records": [None]}), encoding="utf-8")
+        ops_bad = _TrackingOps(str(self.prod_mirror), self.prod_sha)
+        r_bad = CanonicalFactoryBatchRunner(_base_spec(self.td / "r_bad", ["aaaaaaaa111122223333444455556666"], author_memory_config=self._mem_cfg(records_file=str(bad_rec))), ops=ops_bad).run()
+        self.assertIn("invalid_memory_record_entry:0", str(r_bad.get("preflight_error") or ""))
+        self.assertEqual((ops_bad.transitions, ops_bad.author_calls), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()

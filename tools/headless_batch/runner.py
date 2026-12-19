@@ -176,21 +176,45 @@ class CanonicalFactoryBatchRunner:
             entry["status"] = "queued"
         return entry
 
+    def _effective_memory_cfg(self, mem_cfg: dict[str, Any], saved_pin: Any) -> dict[str, Any]:
+        effective = dict(mem_cfg)
+        if isinstance(saved_pin, dict) and saved_pin.get("pinned_sha"):
+            effective["memory_mirror_dir"] = saved_pin["mirror_dir"]
+            effective["memory_repo_sha"] = saved_pin["pinned_sha"]
+            effective["memory_module_path"] = saved_pin["module_rel"]
+        return effective
+
     def _preflight_batch(self, state: dict[str, Any]) -> None:
         for item in self.spec["stories"]:
             self._normalize_story_entry(state, item)
         mem_cfg = self.spec.get("author_memory_config")
         if not mem_cfg:
             return
-        needs_fresh = any(
-            (st := state["stories"][item["story_id"]]).get("status") != "done"
-            and not (st.get("author_memory") and (self.run_dir / f"pinned_brief_{item['story_id'][:8]}.txt").is_file())
-            for item in self.spec["stories"]
-        )
-        if needs_fresh:
-            validate_author_memory_config(mem_cfg, product_mirror_dir=self.ops.mirror_dir, product_base_sha="")
-        elif any(state["stories"][item["story_id"]].get("status") != "done" for item in self.spec["stories"]):
-            validate_marker_not_expired(mem_cfg)
+        pending = [item for item in self.spec["stories"] if state["stories"][item["story_id"]].get("status") != "done"]
+        if not pending:
+            return
+        needs_fresh = False
+        for item in pending:
+            st = state["stories"][item["story_id"]]
+            pinned_file = self.run_dir / f"pinned_brief_{item['story_id'][:8]}.txt"
+            if st.get("author_memory") and pinned_file.is_file():
+                validate_marker_not_expired({"marker_expires_at": st["author_memory"].get("marker_expires_at")})
+            else:
+                needs_fresh = True
+        if not needs_fresh:
+            return
+        effective_cfg = self._effective_memory_cfg(mem_cfg, state.get("pinned_memory_source"))
+        prod_base = ""
+        is_same_repo = str(effective_cfg.get("memory_mirror_dir") or "").strip() == str(self.ops.mirror_dir or "").strip()
+        if not effective_cfg.get("memory_repo_sha") and not effective_cfg.get("memory_ref") and is_same_repo:
+            prod_base = str(self.ops.get_main_sha("main") or "")
+        pre = validate_author_memory_config(effective_cfg, product_mirror_dir=self.ops.mirror_dir, product_base_sha=prod_base)
+        state["pinned_memory_source"] = {
+            "mirror_dir": pre["mirror_dir"],
+            "pinned_sha": pre["pinned_sha"],
+            "module_rel": pre["module_rel"],
+        }
+        self._pinned_memory_source = dict(state["pinned_memory_source"])
 
     def _reconcile_story_entry(self, state: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
         entry = self._normalize_story_entry(state, item)
@@ -267,7 +291,7 @@ class CanonicalFactoryBatchRunner:
         )
         pinned_file = self.run_dir / f"pinned_brief_{sid[:8]}.txt"
         if entry.get("author_memory") and pinned_file.is_file():
-            validate_marker_not_expired(mem_cfg)
+            validate_marker_not_expired({"marker_expires_at": entry["author_memory"].get("marker_expires_at")})
             brief = pinned_file.read_text(encoding="utf-8")
             probe = {
                 "marker": str(entry["author_memory"]["marker"]),
@@ -279,8 +303,14 @@ class CanonicalFactoryBatchRunner:
             return "", None
         digest = hashlib.sha256(f"{self.spec['batch_id']}:{sid}".encode()).hexdigest()[:4].upper()
         marker = f"MEMREF-{sid[:6].upper()}-{digest}"
+        effective_cfg = dict(mem_cfg)
+        pinned_src = getattr(self, "_pinned_memory_source", None)
+        if isinstance(pinned_src, dict) and pinned_src.get("pinned_sha"):
+            effective_cfg["memory_mirror_dir"] = pinned_src["mirror_dir"]
+            effective_cfg["memory_repo_sha"] = pinned_src["pinned_sha"]
+            effective_cfg["memory_module_path"] = pinned_src["module_rel"]
         brief, mem_receipt, probe = prepare_host_author_memory(
-            mem_cfg,
+            effective_cfg,
             story_id=sid,
             marker=marker,
             mirror_dir=self.ops.mirror_dir,
