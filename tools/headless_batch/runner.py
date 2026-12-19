@@ -9,7 +9,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from tools.headless_batch.memory_adapter import prepare_host_author_memory
+from tools.headless_batch.memory_adapter import (
+    prepare_host_author_memory,
+    validate_author_memory_config,
+    validate_marker_not_expired,
+)
 from tools.headless_batch.receipts import (
     atomic_write_json,
     check_allowed_story_files,
@@ -136,26 +140,63 @@ class CanonicalFactoryBatchRunner:
                 state["progress_emit_error"] = f"{type(exc).__name__}: {exc}"
                 return
 
-    def _reconcile_story_entry(self, state: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    def _default_story_entry(self, item: dict[str, Any]) -> dict[str, Any]:
         sid = item["story_id"]
-        branch = f"story/{sid[:12]}"
-        entry = state["stories"].setdefault(sid, {
+        return {
             "story_id": sid,
             "slug": item["slug"],
-            "branch": branch,
+            "branch": f"story/{sid[:12]}",
             "allowed_files": list(item["allowed_files"]),
             "required_files": list(item.get("required_files") or []),
             "stage": "queued",
-            "status": "pending",
+            "status": "queued",
             "started_at": utc_now(),
             "author_runs": [],
             "review_runs": [],
             "ship_runs": [],
             "waits_s": {},
-        })
+        }
+
+    def _normalize_story_entry(self, state: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+        sid = item["story_id"]
+        entry = state["stories"].setdefault(sid, self._default_story_entry(item))
+        entry.setdefault("story_id", sid)
+        entry.setdefault("slug", item["slug"])
+        entry.setdefault("branch", f"story/{sid[:12]}")
+        entry.setdefault("allowed_files", list(item["allowed_files"]))
+        entry.setdefault("required_files", list(item.get("required_files") or []))
+        entry.setdefault("author_runs", [])
+        entry.setdefault("review_runs", [])
+        entry.setdefault("ship_runs", [])
+        if not isinstance(entry.get("waits_s"), dict):
+            entry["waits_s"] = {}
+        if entry.get("stage") in ("", None, "pending"):
+            entry["stage"] = "queued"
+        if entry.get("status") in ("", None, "pending"):
+            entry["status"] = "queued"
+        return entry
+
+    def _preflight_batch(self, state: dict[str, Any]) -> None:
+        for item in self.spec["stories"]:
+            self._normalize_story_entry(state, item)
+        mem_cfg = self.spec.get("author_memory_config")
+        if not mem_cfg:
+            return
+        needs_fresh = any(
+            (st := state["stories"][item["story_id"]]).get("status") != "done"
+            and not (st.get("author_memory") and (self.run_dir / f"pinned_brief_{item['story_id'][:8]}.txt").is_file())
+            for item in self.spec["stories"]
+        )
+        if needs_fresh:
+            validate_author_memory_config(mem_cfg, product_mirror_dir=self.ops.mirror_dir, product_base_sha="")
+        elif any(state["stories"][item["story_id"]].get("status") != "done" for item in self.spec["stories"]):
+            validate_marker_not_expired(mem_cfg)
+
+    def _reconcile_story_entry(self, state: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+        entry = self._normalize_story_entry(state, item)
         if entry.get("status") == "done":
             return entry
-        self._reconcile_pr_state(entry, branch)
+        self._reconcile_pr_state(entry, entry["branch"])
         self._reconcile_review_state(entry)
         self._reconcile_merge_state(entry)
         return entry
@@ -226,6 +267,7 @@ class CanonicalFactoryBatchRunner:
         )
         pinned_file = self.run_dir / f"pinned_brief_{sid[:8]}.txt"
         if entry.get("author_memory") and pinned_file.is_file():
+            validate_marker_not_expired(mem_cfg)
             brief = pinned_file.read_text(encoding="utf-8")
             probe = {
                 "marker": str(entry["author_memory"]["marker"]),
@@ -600,6 +642,14 @@ class CanonicalFactoryBatchRunner:
 
     def run(self) -> dict[str, Any]:
         state = self._load_or_init_state()
+        try:
+            self._preflight_batch(state)
+        except Exception as exc:  # noqa: BLE001 - fail closed before any story transition or model call
+            state["status"] = "stopped_on_failure"
+            state["preflight_error"] = f"{type(exc).__name__}: {exc}"
+            state["finished_at"] = utc_now()
+            self._save(state, waiting_reason=state["preflight_error"], emit_event=True)
+            return state
         self._save(state)
         all_ok = True
         for item in self.spec["stories"]:
