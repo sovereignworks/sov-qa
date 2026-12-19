@@ -1169,6 +1169,29 @@ def _run_direct_pr_round(
     }
 
 
+MAX_STALE_HEAD_REREADS = 3
+
+
+def _fetch_pr_with_head_reread(
+    gh: GitHubClient, owner: str, short: str, pr_number: int,
+    *, expected_head_sha: str | None, retry_backoff_s: float, sleep_fn: Callable[[float], None],
+) -> tuple[dict, str]:
+    """Read PR metadata with bounded rereads when GitHub momentarily serves a stale pre-push head."""
+    pr = gh.get_pr(owner, short, pr_number)
+    head_sha = validate_sha(str(pr["head"]["sha"]))
+    if not expected_head_sha:
+        return pr, head_sha
+    target = validate_sha(expected_head_sha)
+    delay = max(0.0, min(float(retry_backoff_s), 2.0))
+    for _ in range(MAX_STALE_HEAD_REREADS):
+        if head_sha == target:
+            break
+        sleep_fn(delay)
+        pr = gh.get_pr(owner, short, pr_number)
+        head_sha = validate_sha(str(pr["head"]["sha"]))
+    return pr, head_sha
+
+
 def review_direct_pr(
     *,
     repo_slug: str,
@@ -1198,9 +1221,19 @@ def review_direct_pr(
     max_rounds = _max_rounds_for_profile(review_profile)
     owner, short = assert_direct_review_repo(repo_slug, enrolled)
     full_repo = f"{owner}/{short}"
-    pr = gh.get_pr(owner, short, pr_number)
+    pr, head_sha = _fetch_pr_with_head_reread(
+        gh, owner, short, pr_number, expected_head_sha=expected_head_sha,
+        retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+    )
     _assert_direct_pr_eligible(pr)
-    head_sha = validate_sha(str(pr["head"]["sha"]))
+    if expected_head_sha and validate_sha(expected_head_sha) != head_sha:
+        resolved_tk, _pr_k = _resolve_task_key(full_repo, pr_number, task_key=task_key)
+        return {
+            "ok": False, "approved": False, "reason": "stale_head_evidence",
+            "repo": full_repo, "pr_number": pr_number, "task_key": resolved_tk,
+            "head_sha": head_sha, "expected_head_sha": validate_sha(expected_head_sha),
+            "retryable": True, "stop_automatic_calls": False, "model_calls": 0, "seats": [],
+        }
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     patches = gh.list_pr_file_patches(owner, short, pr_number)
     files, policy_paths = _collect_policy_paths(patches)
