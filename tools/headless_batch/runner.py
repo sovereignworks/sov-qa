@@ -12,6 +12,7 @@ from typing import Any
 from tools.headless_batch.memory_adapter import (
     prepare_host_author_memory,
     validate_author_memory_config,
+    validate_cached_and_configured_expiry,
     validate_marker_not_expired,
 )
 from tools.headless_batch.receipts import (
@@ -194,21 +195,22 @@ class CanonicalFactoryBatchRunner:
         if not pending:
             return
         needs_fresh = False
+        validate_marker_not_expired(mem_cfg)
         for item in pending:
             st = state["stories"][item["story_id"]]
             pinned_file = self.run_dir / f"pinned_brief_{item['story_id'][:8]}.txt"
             if st.get("author_memory") and pinned_file.is_file():
-                validate_marker_not_expired({"marker_expires_at": st["author_memory"].get("marker_expires_at")})
+                validate_cached_and_configured_expiry(mem_cfg, st["author_memory"])
             else:
                 needs_fresh = True
         if not needs_fresh:
             return
         effective_cfg = self._effective_memory_cfg(mem_cfg, state.get("pinned_memory_source"))
-        prod_base = ""
-        is_same_repo = str(effective_cfg.get("memory_mirror_dir") or "").strip() == str(self.ops.mirror_dir or "").strip()
-        if not effective_cfg.get("memory_repo_sha") and not effective_cfg.get("memory_ref") and is_same_repo:
-            prod_base = str(self.ops.get_main_sha("main") or "")
-        pre = validate_author_memory_config(effective_cfg, product_mirror_dir=self.ops.mirror_dir, product_base_sha=prod_base)
+        pre = validate_author_memory_config(
+            effective_cfg,
+            product_mirror_dir=str(self.ops.mirror_dir or ""),
+            product_base_sha_fn=lambda: str(self.ops.get_main_sha("main") or ""),
+        )
         state["pinned_memory_source"] = {
             "mirror_dir": pre["mirror_dir"],
             "pinned_sha": pre["pinned_sha"],
@@ -291,7 +293,7 @@ class CanonicalFactoryBatchRunner:
         )
         pinned_file = self.run_dir / f"pinned_brief_{sid[:8]}.txt"
         if entry.get("author_memory") and pinned_file.is_file():
-            validate_marker_not_expired({"marker_expires_at": entry["author_memory"].get("marker_expires_at")})
+            validate_cached_and_configured_expiry(mem_cfg, entry["author_memory"])
             brief = pinned_file.read_text(encoding="utf-8")
             probe = {
                 "marker": str(entry["author_memory"]["marker"]),

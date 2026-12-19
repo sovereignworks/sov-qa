@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,23 +42,49 @@ def validate_marker_not_expired(cfg: dict[str, Any], *, now_utc: datetime | None
     return effective_now.isoformat(), exp_dt.isoformat()
 
 
+def _nonblank_str(raw: object) -> bool:
+    return isinstance(raw, str) and bool(raw.strip())
+
+
+def validate_cached_and_configured_expiry(
+    cfg: dict[str, Any],
+    cached_mem: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[str, str]:
+    """Require both configured and cached marker_expires_at strictly after effective now."""
+    now_iso, cfg_exp = validate_marker_not_expired(cfg, now_utc=now_utc)
+    cached_cfg: dict[str, Any] = {"marker_expires_at": cached_mem.get("marker_expires_at")}
+    if cfg.get("now_utc"):
+        cached_cfg["now_utc"] = cfg["now_utc"]
+    validate_marker_not_expired(cached_cfg, now_utc=now_utc)
+    return now_iso, cfg_exp
+
+
+def _pick_memory_mirror(cfg: dict[str, Any], *, module_rel: str, prod_mirror: str, allow_same_repo: bool) -> str:
+    explicit_mirror = str(cfg.get("memory_mirror_dir") or "").strip()
+    if explicit_mirror:
+        return explicit_mirror
+    if module_rel.startswith("sov_workflow/"):
+        return DEFAULT_WORKFLOW_MEMORY_MIRROR
+    if allow_same_repo and prod_mirror:
+        return prod_mirror
+    raise ValueError("untrusted_memory_source:explicit_memory_mirror_required")
+
+
 def resolve_memory_source(
     cfg: dict[str, Any],
     *,
     product_mirror_dir: str,
-    product_base_sha: str,
+    product_base_sha: str = "",
+    product_base_sha_fn: Callable[[], str] | None = None,
 ) -> tuple[str, str, str]:
-    """Resolve (mirror_dir, ref_or_sha, module_rel) independent of the product repository."""
+    """Resolve (mirror_dir, ref_or_sha, module_rel); never implicitly execute product repo code."""
     module_rel = str(cfg.get("memory_module_path") or DEFAULT_MEMORY_MODULE_PATH).strip()
-    explicit_mirror = str(cfg.get("memory_mirror_dir") or "").strip()
-    if explicit_mirror:
-        mirror_dir = explicit_mirror
-    elif module_rel.startswith("sov_workflow/"):
-        mirror_dir = DEFAULT_WORKFLOW_MEMORY_MIRROR
-    else:
-        mirror_dir = str(product_mirror_dir or "").strip()
-    if not mirror_dir:
-        raise ValueError("missing_memory_mirror_dir")
+    explicit_mirror = bool(str(cfg.get("memory_mirror_dir") or "").strip())
+    allow_same_repo = bool(cfg.get("allow_product_repo_memory"))
+    prod_mirror = str(product_mirror_dir or "").strip()
+    mirror_dir = _pick_memory_mirror(cfg, module_rel=module_rel, prod_mirror=prod_mirror, allow_same_repo=allow_same_repo)
     pinned_sha = str(cfg.get("memory_repo_sha") or "").strip().lower()
     if pinned_sha:
         if not _SHA40_RE.fullmatch(pinned_sha):
@@ -66,8 +93,10 @@ def resolve_memory_source(
     mem_ref = str(cfg.get("memory_ref") or "").strip()
     if mem_ref:
         return mirror_dir, mem_ref, module_rel
-    if product_mirror_dir and mirror_dir == product_mirror_dir and product_base_sha:
-        return mirror_dir, product_base_sha, module_rel
+    if prod_mirror and mirror_dir == prod_mirror and (explicit_mirror or allow_same_repo):
+        resolved_base = (product_base_sha or (product_base_sha_fn() if product_base_sha_fn is not None else "")).strip()
+        if resolved_base:
+            return mirror_dir, resolved_base, module_rel
     raise ValueError("memory_ref_required_for_external_memory_mirror")
 
 
@@ -93,11 +122,41 @@ def _assert_module_in_commit(mirror_dir: str, sha: str, module_rel: str) -> None
         raise FileNotFoundError(f"specialist_memory_missing:{sha}:{module_rel}")
 
 
+def _validate_approved_record(idx: int, rec: dict[str, Any], scope: Any) -> None:
+    allowed_scope_keys = {"program", "role_id", "caller"}
+    if not _nonblank_str(rec.get("memory_id")):
+        raise ValueError(f"invalid_memory_record_id:{idx}")
+    ver = rec.get("version")
+    if type(ver) is not int or ver <= 0:
+        raise ValueError(f"invalid_memory_record_version:{idx}")
+    if (
+        not isinstance(scope, dict)
+        or set(scope) - allowed_scope_keys
+        or not {"program", "role_id"} <= scope.keys()
+        or not all(_nonblank_str(v) for v in scope.values())
+    ):
+        raise ValueError(f"invalid_memory_record_scope:{idx}")
+    if not _nonblank_str(rec.get("content")):
+        raise ValueError(f"invalid_memory_record_content:{idx}")
+
+
+def _validate_records_schema(raw_records: list[Any]) -> None:
+    for idx, rec in enumerate(raw_records):
+        if not isinstance(rec, dict):
+            raise TypeError(f"invalid_memory_record_entry:{idx}")
+        scope = rec.get("scope")
+        if scope is not None and not isinstance(scope, dict):
+            raise TypeError(f"invalid_memory_record_scope:{idx}")
+        if rec.get("status") == "approved":
+            _validate_approved_record(idx, rec, scope)
+
+
 def validate_author_memory_config(
     cfg: dict[str, Any],
     *,
     product_mirror_dir: str = "",
     product_base_sha: str = "",
+    product_base_sha_fn: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed preflight for records_file, explicit non-expired marker_expires_at, and memory source."""
     records_path = Path(str(cfg.get("records_file") or ""))
@@ -107,16 +166,15 @@ def validate_author_memory_config(
     raw_records = raw_doc.get("records") if isinstance(raw_doc, dict) else raw_doc
     if not isinstance(raw_records, list):
         raise TypeError("invalid_memory_records_format")
-    for idx, rec in enumerate(raw_records):
-        if not isinstance(rec, dict):
-            raise TypeError(f"invalid_memory_record_entry:{idx}")
-        if rec.get("scope") is not None and not isinstance(rec.get("scope"), dict):
-            raise TypeError(f"invalid_memory_record_scope:{idx}")
+    _validate_records_schema(raw_records)
     if not str(cfg.get("program") or "").strip():
         raise ValueError("missing_memory_program")
     now_iso, exp_iso = validate_marker_not_expired(cfg)
     mirror_dir, ref_or_sha, module_rel = resolve_memory_source(
-        cfg, product_mirror_dir=product_mirror_dir, product_base_sha=product_base_sha,
+        cfg,
+        product_mirror_dir=product_mirror_dir,
+        product_base_sha=product_base_sha,
+        product_base_sha_fn=product_base_sha_fn,
     )
     pinned_sha = _resolve_mirror_commit(mirror_dir, ref_or_sha)
     _assert_module_in_commit(mirror_dir, pinned_sha, module_rel)

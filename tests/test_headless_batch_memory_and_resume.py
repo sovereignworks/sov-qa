@@ -327,6 +327,81 @@ class TestHeadlessBatchMemoryAndResume(unittest.TestCase):
         self.assertIn("invalid_memory_record_entry:0", str(r_bad.get("preflight_error") or ""))
         self.assertEqual((ops_bad.transitions, ops_bad.author_calls), ([], []))
 
+    def test_r2_adjudication_fixes_configured_expiry_trusted_same_repo_and_approved_fields(self) -> None:
+        # 1. Cached future brief (2099) cannot bypass expired current config (2020) before ready/dispatch.
+        sid_cfg = "bbbbbbbb111122223333444455556666"
+        run_cfg = self.td / "r_cfg_exp_over_cached"
+        run_cfg.mkdir()
+        (run_cfg / f"pinned_brief_{sid_cfg[:8]}.txt").write_text("CACHED FUTURE BRIEF", encoding="utf-8")
+        atomic_write_json(run_cfg / "batch_state.json", {
+            "batch_id": "test-batch-01", "repo": "sovereignworks/sov-canary", "ref_id": "test-ref",
+            "status": "stopped_on_failure", "interventions": 0, "recovery_history": [], "queue": [sid_cfg],
+            "stories": {sid_cfg: {"story_id": sid_cfg, "slug": "s1", "stage": "queued", "status": "queued", "author_runs": [], "review_runs": [], "ship_runs": [], "waits_s": {}, "author_memory": {"marker": "OLD", "marker_expires_at": "2099-01-01T00:00:00Z"}}},
+        })
+        ops_cfg = _TrackingOps(str(self.prod_mirror), self.prod_sha)
+        r_cfg = CanonicalFactoryBatchRunner(
+            _base_spec(run_cfg, [sid_cfg], author_memory_config=self._mem_cfg(marker_expires_at="2020-01-01T00:00:00Z")),
+            ops=ops_cfg,
+        ).run()
+        self.assertIn("memory_marker_expired", str(r_cfg.get("preflight_error") or ""))
+        self.assertEqual((ops_cfg.transitions, ops_cfg.author_calls), ([], []))
+
+        # 2a. Arbitrary custom/memory.py without explicit mirror or trust opt-in is rejected before ready/dispatch.
+        custom_mirror, custom_sha = _make_bare_repo(self.td / "custom_prod", {"custom/memory.py": _SPEC_MEM_PY})
+        ops_untrusted = _TrackingOps(str(custom_mirror), custom_sha)
+        untrusted_cfg = self._mem_cfg(memory_mirror_dir="", memory_repo_sha="", memory_ref="", memory_module_path="custom/memory.py")
+        r_untrusted = CanonicalFactoryBatchRunner(
+            _base_spec(self.td / "r_untrusted", ["cccccccc111122223333444455556666"], author_memory_config=untrusted_cfg),
+            ops=ops_untrusted,
+        ).run()
+        self.assertIn("untrusted_memory_source", str(r_untrusted.get("preflight_error") or ""))
+        self.assertEqual((ops_untrusted.transitions, ops_untrusted.author_calls), ([], []))
+
+        # 2b. Explicit allow_product_repo_memory=True resolves via the single resolver to product base SHA.
+        ops_trusted = _TrackingOps(str(custom_mirror), custom_sha)
+        ops_trusted.author_results = [{"ok": True, "pr_number": 21, "commit_sha": "ht1", "changed_files": ["pkg/mod.py"]}]
+        ops_trusted.review_results = [{"ok": True, "approved": True, "seats": [{"call_id": "rt1", "family": "meta", "verdict": "APPROVE"}]}]
+        ops_trusted.ship_results = [{"ok": True, "merge_sha": "mt1"}]
+        trusted_cfg = self._mem_cfg(
+            memory_mirror_dir="", memory_repo_sha="", memory_ref="",
+            memory_module_path="custom/memory.py", allow_product_repo_memory=True,
+        )
+        r_trusted = CanonicalFactoryBatchRunner(
+            _base_spec(self.td / "r_trusted", ["dddddddd111122223333444455556666"], author_memory_config=trusted_cfg),
+            ops=ops_trusted,
+        ).run()
+        self.assertEqual(r_trusted["status"], "completed")
+        self.assertEqual(r_trusted["pinned_memory_source"]["pinned_sha"], custom_sha)
+
+        # 3. Approved records missing required fields (e.g., version) fail closed before ready/dispatch.
+        base_ok = {
+            "memory_id": "mem-ok", "version": 1, "status": "approved",
+            "scope": {"program": "CROMWELL_HQ", "role_id": "author", "caller": "sovworks-author"},
+            "content": "Valid lesson.",
+        }
+        for label, bad_fields, needle in (
+            ("missing_version", {"version": None}, "invalid_memory_record_version:0"),
+            ("bool_version", {"version": True}, "invalid_memory_record_version:0"),
+            ("missing_id", {"memory_id": " "}, "invalid_memory_record_id:0"),
+            ("missing_scope", {"scope": {"program": "CROMWELL_HQ"}}, "invalid_memory_record_scope:0"),
+            ("missing_content", {"content": ""}, "invalid_memory_record_content:0"),
+        ):
+            with self.subTest(case=label):
+                rec = dict(base_ok)
+                if bad_fields.get("version", "keep") is None:
+                    rec.pop("version", None)
+                else:
+                    rec.update(bad_fields)
+                p = self.td / f"bad_{label}.json"
+                p.write_text(json.dumps({"records": [rec]}), encoding="utf-8")
+                ops_v = _TrackingOps(str(self.prod_mirror), self.prod_sha)
+                res_v = CanonicalFactoryBatchRunner(
+                    _base_spec(self.td / f"r_{label}", ["eeeeeeee111122223333444455556666"], author_memory_config=self._mem_cfg(records_file=str(p))),
+                    ops=ops_v,
+                ).run()
+                self.assertIn(needle, str(res_v.get("preflight_error") or ""))
+                self.assertEqual((ops_v.transitions, ops_v.author_calls), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()
