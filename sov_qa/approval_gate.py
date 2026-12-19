@@ -205,6 +205,19 @@ def classify_protected_pr(
     return {"class": worst, "approval_required": APPROVAL_MAP[worst], "reasons": reasons, "file_results": file_results, "strictest_file": strictest_file}
 
 
+def exact_mirror_safe_directory_env(repo_slug: str, mirror_root: str | Path = "/var/lib/sovworks/mirrors") -> dict[str, str]:
+    """Return exact single-mirror safe.directory git env (no wildcard)."""
+    short = str(repo_slug or "").strip().split("/")[-1]
+    if not short or short in (".", "..") or any(c in short for c in ("/", "\\", "*", "\0")):
+        raise ValueError(f"invalid_repo_name:{repo_slug!r}")
+    mirror = (Path(mirror_root) / f"{short}.git").resolve()
+    return {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": str(mirror),
+    }
+
+
 def compute_protected_blob_digest(entries: list[tuple[str, str, str]]) -> str:
     """Compute canonical digest of (path, mode, blob_sha) tuples for content-bound reuse."""
     ordered = sorted((str(p), str(m), str(b).lower()) for p, m, b in entries)
