@@ -4,13 +4,20 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .base_revalidation import SOVWORKS_REVIEWER_APP_ID
-from .http_util import GitHubClient, HttpClientError, load_token_file, validate_sha
+from .http_util import (
+    AgileClient,
+    GitHubClient,
+    HttpClientError,
+    load_token_file,
+    validate_sha,
+)
 from .policy import DEFAULT_ENROLLED_REPOS_PATH, is_protected_path
 from .review import (
     DEFAULT_REVIEW_LEDGER_PATH,
@@ -26,6 +33,12 @@ from .review import (
 ALLOWED_ADJUDICATORS = frozenset({"sovworks_architect"})
 HOLD_LABELS = frozenset({"hold", "do-not-merge", "wip", "needs-human-decision", "blocked"})
 DISPOSITION_SCHEMA_VERSION = 1
+TRUSTED_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
+    "sovereignworks/sov-qa": ("gate-guard", "test"),
+    "sovereignworks/sov-workflow": ("test",),
+    "sovereignworks/sov-agent": ("test-pg17",),
+    "sovereignworks/sov-canary": ("test",),
+}
 
 
 def _norm_finding(text: str) -> str:
@@ -89,19 +102,65 @@ def _validate_disposition_shape(disp: Any) -> tuple[dict[str, Any] | None, str |
         return None, sha_err or "invalid_or_missing_sha"
     if not _valid_test_evidence(disp.get("test_evidence"), shas["head_sha"]):
         return None, "missing_or_invalid_test_evidence"
-    req_checks = disp.get("ci_required_checks")
-    if not isinstance(req_checks, list) or not req_checks:
-        return None, "missing_ci_evidence"
     resolved = disp.get("resolved_findings")
     if not isinstance(resolved, list):
         return None, "missing_resolved_findings"
+    req_checks = disp.get("ci_required_checks")
     return {
         "handoff_id": handoff_id, "adjudicator": adjudicator,
         "repo": str(disp.get("repo") or "").strip(), "pr_number": int(disp.get("pr_number") or 0),
         "task_key": str(disp.get("task_key") or "").strip(), **shas,
         "resolved_findings": resolved, "test_evidence": dict(disp["test_evidence"]),
-        "ci_required_checks": list(req_checks),
+        "ci_required_checks": list(req_checks) if isinstance(req_checks, list) else [],
     }, None
+
+
+def _verify_handoff_body_refs(body: str, full_repo: str, pr_number: int, parsed: dict[str, Any]) -> str | None:
+    if not re.search(r"\bAPPROVE\b", body):
+        return "handoff_missing_approve_verdict"
+    if not re.search(rf"{re.escape(full_repo)}\s+#?{pr_number}\b", body):
+        return "handoff_body_target_mismatch"
+    low = body.lower()
+    for field in ("head_sha", "tree_sha", "base_sha", "parent_sha"):
+        if not re.search(rf"\b{re.escape(parsed[field])}\b", low):
+            return f"handoff_body_ref_mismatch:{field}"
+    return None
+
+
+def _verify_handoff_provenance(
+    agile: AgileClient | None, full_repo: str, pr_number: int, parsed: dict[str, Any],
+) -> tuple[str, str | None]:
+    """Fetch handoff directly from authenticated sov-agile and bind sender, verdict, target, and exact SHAs."""
+    if agile is None:
+        return "", "disposition_provenance_unverified"
+    try:
+        rows = agile.rpc("list_handoffs", limit=200)
+    except Exception:  # noqa: BLE001 - fail closed when authenticated source cannot be queried
+        return "", "disposition_provenance_unavailable"
+    if not isinstance(rows, list):
+        return "", "disposition_provenance_unverified"
+    match = next((r for r in rows if isinstance(r, dict) and str(r.get("id") or "") == parsed["handoff_id"]), None)
+    if match is None:
+        return "", "disposition_handoff_not_found"
+    sender = str(match.get("sender_id") or "").strip()
+    if sender not in ALLOWED_ADJUDICATORS or sender != parsed["adjudicator"]:
+        return "", f"untrusted_handoff_sender:{sender or 'missing'}"
+    body = str(match.get("body") or "")
+    if (ref_err := _verify_handoff_body_refs(body, full_repo, pr_number, parsed)) is not None:
+        return "", ref_err
+    return hashlib.sha256(body.encode("utf-8")).hexdigest(), None
+
+
+def _trusted_required_checks(full_repo: str, enrolled: dict[str, Any]) -> tuple[str, ...]:
+    entry = enrolled.get(full_repo) if isinstance(enrolled, dict) else None
+    cfg_checks = entry.get("required_checks") if isinstance(entry, dict) else None
+    base = list(TRUSTED_REQUIRED_CHECKS.get(full_repo) or ())
+    if isinstance(cfg_checks, list):
+        for name in cfg_checks:
+            clean = str(name or "").strip()
+            if clean and clean not in base:
+                base.append(clean)
+    return tuple(base)
 
 
 def _verify_git_refs(mirror_dir: Path, parsed: dict[str, Any]) -> str | None:
@@ -120,26 +179,31 @@ def _verify_git_refs(mirror_dir: Path, parsed: dict[str, Any]) -> str | None:
     return None
 
 
-def _check_one_required(req: Any, green: dict[str, dict[str, Any]]) -> str | None:
-    if not isinstance(req, dict):
-        return "required_ci_check_not_green:unnamed"
-    name = str(req.get("name") or "").strip()
+def _check_one_required(name: str, req_id: Any, green: dict[str, dict[str, Any]]) -> str | None:
     if not name or name not in green:
         return f"required_ci_check_not_green:{name or 'unnamed'}"
-    req_id = req.get("id")
     if req_id is not None and int(green[name].get("id") or 0) != int(req_id):
         return f"required_ci_check_id_mismatch:{name}"
     return None
 
 
-def _verify_required_checks(checks: list[dict[str, Any]], required: list[Any]) -> str | None:
+def _verify_required_checks(
+    checks: list[dict[str, Any]], trusted_names: tuple[str, ...], caller_pins: list[Any],
+) -> str | None:
+    if not trusted_names:
+        return "trusted_required_checks_missing"
     green = {
         str(chk.get("name") or ""): chk
         for chk in checks
         if isinstance(chk, dict) and chk.get("status") == "completed" and chk.get("conclusion") == "success"
     }
-    for req in required:
-        if (err := _check_one_required(req, green)) is not None:
+    pin_ids = {
+        str(r.get("name") or "").strip(): r.get("id")
+        for r in caller_pins
+        if isinstance(r, dict) and str(r.get("name") or "").strip()
+    }
+    for name in trusted_names:
+        if (err := _check_one_required(name, pin_ids.get(name), green)) is not None:
             return err
     return None
 
@@ -158,7 +222,8 @@ def _check_pr_header(pr: dict[str, Any], parsed: dict[str, Any]) -> str | None:
 
 
 def _verify_live_pr_and_checks(
-    gh: GitHubClient, owner: str, short: str, pr_number: int, parsed: dict[str, Any],
+    gh: GitHubClient, owner: str, short: str, pr_number: int,
+    parsed: dict[str, Any], trusted_names: tuple[str, ...],
 ) -> tuple[list[dict[str, Any]], list[str], str | None]:
     pr = gh.get_pr(owner, short, pr_number)
     if (hdr_err := _check_pr_header(pr, parsed)) is not None:
@@ -168,7 +233,7 @@ def _verify_live_pr_and_checks(
     if not files:
         return [], [], "pr_files_empty"
     checks = gh.list_check_runs(owner, short, parsed["head_sha"])
-    if (chk_err := _verify_required_checks(checks, parsed["ci_required_checks"])) is not None:
+    if (chk_err := _verify_required_checks(checks, trusted_names, parsed["ci_required_checks"])) is not None:
         return [], [], chk_err
     return checks, files, None
 
@@ -227,15 +292,18 @@ def _verify_findings_resolved(prev: dict[str, Any], resolved_items: list[Any]) -
     return ([], f"unresolved_findings:{len(missing)}") if missing else (expected, None)
 
 
-def _compute_proof_sha256(parsed: dict[str, Any], full_repo: str, pr_number: int, resolved_fps: list[str]) -> str:
+def _compute_proof_sha256(
+    parsed: dict[str, Any], full_repo: str, pr_number: int,
+    resolved_fps: list[str], handoff_body_sha256: str, trusted_names: tuple[str, ...],
+) -> str:
     payload = {
-        "handoff_id": parsed["handoff_id"], "adjudicator": parsed["adjudicator"],
-        "repo": full_repo, "pr_number": pr_number, "task_key": parsed["task_key"],
-        "head_sha": parsed["head_sha"], "tree_sha": parsed["tree_sha"],
+        "handoff_id": parsed["handoff_id"], "handoff_body_sha256": handoff_body_sha256,
+        "adjudicator": parsed["adjudicator"], "repo": full_repo, "pr_number": pr_number,
+        "task_key": parsed["task_key"], "head_sha": parsed["head_sha"], "tree_sha": parsed["tree_sha"],
         "base_sha": parsed["base_sha"], "parent_sha": parsed["parent_sha"],
         "expected_prior_round_sha": parsed["expected_prior_round_sha"],
-        "resolved_fingerprints": resolved_fps,
-        "test_evidence": parsed["test_evidence"], "ci_required_checks": parsed["ci_required_checks"],
+        "resolved_fingerprints": resolved_fps, "test_evidence": parsed["test_evidence"],
+        "trusted_required_checks": list(trusted_names),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -278,7 +346,8 @@ def _check_replay_or_hold(prev: dict[str, Any], parsed: dict[str, Any]) -> tuple
 
 def _publish_check_idempotent(
     gh: GitHubClient, owner: str, short: str, checks: list[dict[str, Any]],
-    parsed: dict[str, Any], proof_sha: str, resolved_count: int, review_app_id: int,
+    parsed: dict[str, Any], proof_sha: str, handoff_body_sha: str,
+    resolved_count: int, review_app_id: int,
 ) -> tuple[int, bool]:
     for chk in checks:
         ok_meta = (
@@ -290,7 +359,8 @@ def _publish_check_idempotent(
             return int(chk.get("id") or 0), True
     summary = (
         f"Trusted post-R2 Architect adjudication approved corrections on `{parsed['head_sha']}`.\n\n"
-        f"- Handoff: `{parsed['handoff_id']}`\n- Adjudicator: `{parsed['adjudicator']}`\n"
+        f"- Handoff: `{parsed['handoff_id']}` (body SHA-256 `{handoff_body_sha}`)\n"
+        f"- Adjudicator: `{parsed['adjudicator']}`\n"
         f"- Tree: `{parsed['tree_sha']}`\n- Parent: `{parsed['parent_sha']}`\n- Base: `{parsed['base_sha']}`\n"
         f"- Resolved findings: `{resolved_count}`\n"
         f"- Test evidence: `{parsed['test_evidence']['passed']} passed, 0 failed` (`{parsed['test_evidence']['command']}`)\n"
@@ -330,16 +400,16 @@ def _preflight_target(
 def _persist_adjudication(
     ledger_file: Path, ledger: dict[str, Any], prev: dict[str, Any], *,
     resolved_tk: str, pr_key: str, parsed: dict[str, Any],
-    resolved_fps: list[str], proof_sha: str, check_id: int,
+    resolved_fps: list[str], proof_sha: str, handoff_body_sha: str, check_id: int,
 ) -> None:
     now = datetime.now(UTC).isoformat()
     record = {
-        "handoff_id": parsed["handoff_id"], "adjudicator": parsed["adjudicator"], "adjudicated_at": now,
+        "handoff_id": parsed["handoff_id"], "handoff_body_sha256": handoff_body_sha,
+        "adjudicator": parsed["adjudicator"], "adjudicated_at": now,
         "head_sha": parsed["head_sha"], "tree_sha": parsed["tree_sha"], "base_sha": parsed["base_sha"],
         "parent_sha": parsed["parent_sha"], "expected_prior_round_sha": parsed["expected_prior_round_sha"],
         "resolved_fingerprints": resolved_fps, "test_evidence": parsed["test_evidence"],
-        "ci_required_checks": parsed["ci_required_checks"], "proof_sha256": proof_sha,
-        "check_run_id": check_id, "model_calls": 0,
+        "proof_sha256": proof_sha, "check_run_id": check_id, "model_calls": 0,
     }
     archived = list(prev.get("archived_architect_decisions") or [])
     prior_dec = prev.get("architect_decision")
@@ -357,6 +427,28 @@ def _persist_adjudication(
     _save_ledger(ledger_file, ledger)
 
 
+def _run_external_checks(
+    gh: GitHubClient, agile: AgileClient | None, owner: str, short: str, pr_number: int,
+    parsed: dict[str, Any], enrolled: dict[str, Any], mirror_root: Path | None,
+) -> tuple[str, tuple[str, ...], list[dict[str, Any]], str | None, bool]:
+    full_repo = f"{owner}/{short}"
+    handoff_sha, prov_err = _verify_handoff_provenance(agile, full_repo, pr_number, parsed)
+    if prov_err is not None:
+        return "", (), [], prov_err, False
+    trusted_names = _trusted_required_checks(full_repo, enrolled)
+    if (git_err := _verify_git_refs((mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git", parsed)) is not None:
+        return "", (), [], git_err, False
+    try:
+        checks, files, live_err = _verify_live_pr_and_checks(gh, owner, short, pr_number, parsed, trusted_names)
+    except (HttpClientError, TimeoutError, OSError):
+        return "", (), [], "adjudication_github_transient_error", True
+    if live_err is not None:
+        return "", (), [], live_err, False
+    if (prot_err := _verify_protected_approvals(gh, owner, short, pr_number, files, parsed["head_sha"])) is not None:
+        return "", (), [], prot_err, False
+    return handoff_sha, trusted_names, checks, None, False
+
+
 def adjudicate_pr_round_cap(
     *,
     repo_slug: str,
@@ -364,28 +456,22 @@ def adjudicate_pr_round_cap(
     disposition: dict[str, Any],
     enrolled: dict[str, Any],
     gh: GitHubClient,
+    agile: AgileClient | None = None,
     ledger_path: str | Path = DEFAULT_REVIEW_LEDGER_PATH,
     mirror_root: Path | None = None,
     task_key: str | None = None,
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
 ) -> dict[str, Any]:
-    """Mechanically verify an attributed post-R2 Architect approval and publish sov-qa/review idempotently."""
+    """Verify an authenticated Architect handoff against exact refs/CI/ledger and publish sov-qa/review idempotently."""
     parsed, shape_err = _validate_disposition_shape(disposition)
     if shape_err is not None or parsed is None:
         return _fail(shape_err or "invalid_disposition")
     owner, short, resolved_tk, pr_key, tgt_err = _preflight_target(repo_slug, pr_number, parsed, enrolled, task_key)
     if tgt_err is not None:
         return _fail(tgt_err)
-    if (git_err := _verify_git_refs((mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git", parsed)) is not None:
-        return _fail(git_err)
-    try:
-        checks, files, live_err = _verify_live_pr_and_checks(gh, owner, short, pr_number, parsed)
-    except (HttpClientError, TimeoutError, OSError):
-        return _fail("adjudication_github_transient_error", retryable=True)
-    if live_err is not None:
-        return _fail(live_err)
-    if (prot_err := _verify_protected_approvals(gh, owner, short, pr_number, files, parsed["head_sha"])) is not None:
-        return _fail(prot_err)
+    handoff_sha, trusted_names, checks, ext_err, retryable = _run_external_checks(gh, agile, owner, short, pr_number, parsed, enrolled, mirror_root)
+    if ext_err is not None:
+        return _fail(ext_err, retryable=retryable)
     ledger_file = Path(ledger_path)
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
@@ -398,16 +484,16 @@ def adjudicate_pr_round_cap(
         resolved_fps, find_err = _verify_findings_resolved(prev, parsed["resolved_findings"])
         if find_err is not None:
             return _fail(find_err)
-        proof_sha = _compute_proof_sha256(parsed, f"{owner}/{short}", pr_number, resolved_fps)
-        check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, len(resolved_fps), review_app_id)
-        _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, check_id=check_id)
+        proof_sha = _compute_proof_sha256(parsed, f"{owner}/{short}", pr_number, resolved_fps, handoff_sha, trusted_names)
+        check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id)
+        _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id)
     return {
         "ok": True, "approved": True, "idempotent_retry": idempotent, "repo": f"{owner}/{short}",
         "pr_number": pr_number, "task_key": resolved_tk, "head_sha": parsed["head_sha"],
         "tree_sha": parsed["tree_sha"], "base_sha": parsed["base_sha"], "parent_sha": parsed["parent_sha"],
-        "handoff_id": parsed["handoff_id"], "adjudicator": parsed["adjudicator"],
-        "check_run_id": check_id, "proof_sha256": proof_sha,
-        "resolved_findings_count": len(resolved_fps), "model_calls": 0,
+        "handoff_id": parsed["handoff_id"], "handoff_body_sha256": handoff_sha,
+        "adjudicator": parsed["adjudicator"], "check_run_id": check_id,
+        "proof_sha256": proof_sha, "resolved_findings_count": len(resolved_fps), "model_calls": 0,
     }
 
 
@@ -425,6 +511,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--disposition-file", required=True)
     parser.add_argument("--github-token-file", required=True)
     parser.add_argument("--github-api", default="https://api.github.com")
+    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
+    parser.add_argument("--agile-token-file", required=True)
     parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
     parser.add_argument("--ledger-file", default=str(DEFAULT_REVIEW_LEDGER_PATH))
     parser.add_argument("--mirror-root", default="/var/lib/sovworks/mirrors")
@@ -435,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_slug=args.repo, pr_number=args.pr, disposition=disp,
         enrolled=_load_enrolled_repos(args.enrolled_repos),
         gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api),
+        agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url),
         ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root), task_key=args.task_key,
     )
     print(json.dumps(res, indent=2))

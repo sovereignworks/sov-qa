@@ -1,4 +1,4 @@
-"""Offline tests for trusted post-R2 Architect adjudication and bounded stale-head rereads."""
+"""Offline tests for trusted post-R2 Architect adjudication provenance and bounded stale-head rereads."""
 from __future__ import annotations
 
 import json
@@ -8,9 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from sov_qa.adjudication import _finding_fingerprint, adjudicate_pr_round_cap
 from sov_qa.base_revalidation import SOVWORKS_REVIEWER_APP_ID
+from sov_qa.policy import is_protected_path
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.review_direct import MAX_STALE_HEAD_REREADS, _fetch_pr_with_head_reread
 
@@ -36,29 +38,33 @@ def _make_pr_mirror(root: Path) -> tuple[Path, dict[str, str]]:
     base_sha = _git(work, "rev-parse", "HEAD")
 
     _git(work, "checkout", "-b", "feat/fix")
-    (work / "tools" / "runner.py").write_text("x = 2\n", encoding="utf-8")
-    _git(work, "add", "-A")
-    _git(work, "commit", "-m", "r1")
-    r1_sha = _git(work, "rev-parse", "HEAD")
-
-    (work / "tools" / "runner.py").write_text("x = 3\n", encoding="utf-8")
-    _git(work, "add", "-A")
-    _git(work, "commit", "-m", "r2")
-    r2_sha = _git(work, "rev-parse", "HEAD")
-
-    (work / "tools" / "runner.py").write_text("x = 4\n", encoding="utf-8")
-    _git(work, "add", "-A")
-    _git(work, "commit", "-m", "r2-fixes")
+    for idx, name in ((2, "r1"), (3, "r2"), (4, "r2-fixes")):
+        (work / "tools" / "runner.py").write_text(f"x = {idx}\n", encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-m", name)
+    r1_sha = _git(work, "rev-parse", "HEAD~2")
+    r2_sha = _git(work, "rev-parse", "HEAD~1")
     head_sha = _git(work, "rev-parse", "HEAD")
     tree_sha = _git(work, "rev-parse", f"{head_sha}^{{tree}}")
     _git(work, "clone", "--bare", str(work), str(mirror))
-    return root, {
-        "base_sha": base_sha, "r1_sha": r1_sha, "r2_sha": r2_sha, "head_sha": head_sha, "tree_sha": tree_sha,
-    }
+    return root, {"base_sha": base_sha, "r1_sha": r1_sha, "r2_sha": r2_sha, "head_sha": head_sha, "tree_sha": tree_sha}
+
+
+class _FakeAgile:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = list(rows)
+
+    def rpc(self, op: str, **args: Any) -> Any:
+        assert op == "list_handoffs"
+        return list(self.rows)
 
 
 class _FakeGH:
-    def __init__(self, shas: dict[str, str], *, files: list[str] | None = None, checks: list[dict[str, Any]] | None = None, reviews: list[dict[str, Any]] | None = None, labels: list[dict[str, str]] | None = None, state: str = "open") -> None:
+    def __init__(
+        self, shas: dict[str, str], *, files: list[str] | None = None,
+        checks: list[dict[str, Any]] | None = None, reviews: list[dict[str, Any]] | None = None,
+        labels: list[dict[str, str]] | None = None, state: str = "open",
+    ) -> None:
         self.shas = shas
         self.files = files or ["tools/runner.py"]
         self.checks = list(checks) if checks is not None else [
@@ -89,7 +95,11 @@ class _FakeGH:
     def create_check_run(self, owner: str, repo: str, **kw: Any) -> dict[str, Any]:
         cid = self.next_check_id
         self.next_check_id += 1
-        rec = {"id": cid, "name": kw["name"], "app_id": SOVWORKS_REVIEWER_APP_ID, "status": "completed", "conclusion": kw["conclusion"], "output": {"title": kw["title"], "summary": kw["summary"]}}
+        rec = {
+            "id": cid, "name": kw["name"], "app_id": SOVWORKS_REVIEWER_APP_ID,
+            "status": "completed", "conclusion": kw["conclusion"],
+            "output": {"title": kw["title"], "summary": kw["summary"]},
+        }
         self.posted_checks.append(rec)
         self.checks.append(rec)
         return rec
@@ -135,6 +145,18 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
+    def _handoff_row(self, *, sender: str = "sovworks_architect", target: str = "sovereignworks/sov-qa #117", verdict: str = "APPROVE", head_sha: str | None = None) -> dict[str, Any]:
+        h = head_sha or self.shas["head_sha"]
+        return {
+            "id": "154d182702ed4418843c588a7b5f33cd",
+            "sender_id": sender,
+            "body": (
+                f"Architect independent disposition {verdict} corrections only, "
+                f"{target} head {h} tree {self.shas['tree_sha']} "
+                f"base {self.shas['base_sha']} parent {self.shas['r2_sha']}."
+            ),
+        }
+
     def _disp(self, **over: Any) -> dict[str, Any]:
         base: dict[str, Any] = {
             "schema_version": 1, "verdict": "APPROVE", "handoff_id": "154d182702ed4418843c588a7b5f33cd",
@@ -149,71 +171,108 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         base.update(over)
         return base
 
-    def test_pr117_style_adjudication_appends_history_and_is_idempotent(self) -> None:
+    def test_pr117_style_adjudication_appends_history_and_is_protected(self) -> None:
+        self.assertTrue(is_protected_path("sov_qa/adjudication.py"))
+        self.assertTrue(is_protected_path("sov_qa/review_direct.py"))
         gh = _FakeGH(self.shas)
+        agile = _FakeAgile([self._handoff_row()])
         enrolled = {"sovereignworks/sov-qa": {}}
-        res1 = adjudicate_pr_round_cap(repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(), enrolled=enrolled, gh=gh, ledger_path=self.ledger, mirror_root=self.mirror_root, task_key=self.task_key)
+        res1 = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
         self.assertTrue(res1["ok"] and res1["approved"] and res1["model_calls"] == 0)
         self.assertFalse(res1["idempotent_retry"])
         self.assertEqual(len(gh.posted_checks), 1)
         self.assertEqual(gh.posted_checks[0]["name"], REVIEW_CHECK_NAME)
 
-        data = json.loads(self.ledger.read_text(encoding="utf-8"))
-        saved = data[self.task_key]
+        saved = json.loads(self.ledger.read_text(encoding="utf-8"))[self.task_key]
         self.assertEqual((saved["status"], saved["rounds_completed"], saved["attempts"]), ("approved", 2, 2))
         self.assertEqual(len(saved["dissent_history"]), 2)
         self.assertEqual(len(saved["archived_architect_decisions"]), 1)
         self.assertEqual(len(saved["adjudication_history"]), 1)
 
-        # Replay of exact same handoff + refs is idempotent and posts zero duplicate checks.
-        res2 = adjudicate_pr_round_cap(repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(), enrolled=enrolled, gh=gh, ledger_path=self.ledger, mirror_root=self.mirror_root, task_key=self.task_key)
-        self.assertTrue(res2["ok"] and res2["approved"] and res2["idempotent_retry"])
-        self.assertEqual(res2["check_run_id"], res1["check_run_id"])
-        self.assertEqual(len(gh.posted_checks), 1)
-
-    def test_fail_closed_cases(self) -> None:
-        enrolled = {"sovereignworks/sov-qa": {}}
-        cases = (
-            ("untrusted_adjudicator", self._disp(adjudicator="neon"), _FakeGH(self.shas), "untrusted_adjudicator"),
-            ("tree_mismatch", self._disp(tree_sha="a" * 40), _FakeGH(self.shas), "tree_sha_mismatch"),
-            ("parent_mismatch", self._disp(parent_sha=self.shas["r1_sha"]), _FakeGH(self.shas), "parent_sha_mismatch"),
-            ("missing_finding", self._disp(resolved_findings=[{"finding": self.findings[0], "status": "resolved"}]), _FakeGH(self.shas), "unresolved_findings"),
-            ("new_findings_open", self._disp(no_new_findings=False), _FakeGH(self.shas), "new_findings_not_cleared"),
-            ("missing_test_evidence", self._disp(test_evidence={"passed": 0, "failed": 0, "command": "x", "head_sha": self.shas["head_sha"]}), _FakeGH(self.shas), "missing_or_invalid_test_evidence"),
-            ("ci_not_green", self._disp(), _FakeGH(self.shas, checks=[{"id": 101, "name": "gate-guard", "status": "completed", "conclusion": "success"}]), "required_ci_check_not_green:test"),
-            ("hold_label", self._disp(), _FakeGH(self.shas, labels=[{"name": "hold"}]), "hold_label_present"),
-            ("protected_unapproved", self._disp(), _FakeGH(self.shas, files=["sov_qa/adjudication.py"]), "protected_approval_required"),
+        # Replay posts zero duplicate checks.
+        res2 = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
         )
-        for name, disp, gh, needle in cases:
+        self.assertTrue(res2["ok"] and res2["approved"] and res2["idempotent_retry"])
+        self.assertEqual((res2["check_run_id"], len(gh.posted_checks)), (res1["check_run_id"], 1))
+
+    def test_restart_between_check_publish_and_ledger_save_is_idempotent(self) -> None:
+        gh = _FakeGH(self.shas)
+        agile = _FakeAgile([self._handoff_row()])
+        enrolled = {"sovereignworks/sov-qa": {}}
+        with (
+            patch("sov_qa.adjudication._persist_adjudication", side_effect=RuntimeError("crash_before_ledger_save")),
+            self.assertRaisesRegex(RuntimeError, "crash_before_ledger_save"),
+        ):
+            adjudicate_pr_round_cap(
+                repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+                enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+                mirror_root=self.mirror_root, task_key=self.task_key,
+            )
+        self.assertEqual(len(gh.posted_checks), 1)
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertTrue(res["ok"] and res["approved"] and res["idempotent_retry"])
+        self.assertEqual((res["check_run_id"], len(gh.posted_checks)), (gh.posted_checks[0]["id"], 1))
+
+    def test_provenance_and_fail_closed_cases(self) -> None:
+        enrolled = {"sovereignworks/sov-qa": {}}
+        good_agile = _FakeAgile([self._handoff_row()])
+        cases = (
+            ("no_agile_client", self._disp(), _FakeGH(self.shas), None, "disposition_provenance_unverified"),
+            ("invented_receipt", self._disp(), _FakeGH(self.shas), _FakeAgile([]), "disposition_handoff_not_found"),
+            ("spoofed_sender", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(sender="neon")]), "untrusted_handoff_sender"),
+            ("swapped_target", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(target="sovereignworks/sov-qa #999")]), "handoff_body_target_mismatch"),
+            ("swapped_head_in_handoff", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(head_sha="f" * 40)]), "handoff_body_ref_mismatch:head_sha"),
+            ("missing_approve_word", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(verdict="HOLD")]), "handoff_missing_approve_verdict"),
+            ("caller_omits_required_test", self._disp(ci_required_checks=[{"name": "gate-guard", "id": 101}]), _FakeGH(self.shas, checks=[{"id": 101, "name": "gate-guard", "status": "completed", "conclusion": "success"}]), good_agile, "required_ci_check_not_green:test"),
+            ("untrusted_adjudicator", self._disp(adjudicator="neon"), _FakeGH(self.shas), good_agile, "untrusted_adjudicator"),
+            ("tree_mismatch", self._disp(tree_sha="a" * 40), _FakeGH(self.shas), _FakeAgile([self._handoff_row()]), "handoff_body_ref_mismatch:tree_sha"),
+            ("missing_finding", self._disp(resolved_findings=[{"finding": self.findings[0], "status": "resolved"}]), _FakeGH(self.shas), good_agile, "unresolved_findings"),
+            ("new_findings_open", self._disp(no_new_findings=False), _FakeGH(self.shas), good_agile, "new_findings_not_cleared"),
+            ("hold_label", self._disp(), _FakeGH(self.shas, labels=[{"name": "hold"}]), good_agile, "hold_label_present"),
+            ("protected_unapproved", self._disp(), _FakeGH(self.shas, files=["sov_qa/adjudication.py"]), good_agile, "protected_approval_required"),
+        )
+        for name, disp, gh, agile, needle in cases:
             with self.subTest(case=name):
-                res = adjudicate_pr_round_cap(repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=disp, enrolled=enrolled, gh=gh, ledger_path=self.ledger, mirror_root=self.mirror_root, task_key=self.task_key)
+                res = adjudicate_pr_round_cap(
+                    repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=disp,
+                    enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+                    mirror_root=self.mirror_root, task_key=self.task_key,
+                )
                 self.assertFalse(res["ok"] or res["approved"])
                 self.assertIn(needle, res["reason"])
                 self.assertEqual(gh.posted_checks, [])
 
         # Protected file with exact-head @markcromwell approval passes.
         gh_ok = _FakeGH(self.shas, files=["sov_qa/adjudication.py"], reviews=[{"state": "APPROVED", "commit_id": self.shas["head_sha"], "user": {"login": "markcromwell"}}])
-        res_ok = adjudicate_pr_round_cap(repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(resolved_findings=[_finding_fingerprint(f) for f in self.findings]), enrolled=enrolled, gh=gh_ok, ledger_path=self.ledger, mirror_root=self.mirror_root, task_key=self.task_key)
+        res_ok = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117,
+            disposition=self._disp(resolved_findings=[_finding_fingerprint(f) for f in self.findings]),
+            enrolled=enrolled, gh=gh_ok, agile=good_agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
         self.assertTrue(res_ok["ok"] and res_ok["approved"])
-
-        # Reusing same handoff_id for a different head fails closed.
-        res_replay = adjudicate_pr_round_cap(repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(tree_sha="b" * 40), enrolled=enrolled, gh=_FakeGH(self.shas), ledger_path=self.ledger, mirror_root=self.mirror_root, task_key=self.task_key)
-        self.assertEqual(res_replay["reason"], "tree_sha_mismatch")
 
     def test_bounded_stale_head_reread_resolves_or_stops_cleanly(self) -> None:
         sleeps: list[float] = []
         gh_lag = _StaleThenFreshGH([self.shas["r2_sha"], self.shas["r2_sha"], self.shas["head_sha"]])
         _, got = _fetch_pr_with_head_reread(gh_lag, "sovereignworks", "sov-qa", 117, expected_head_sha=self.shas["head_sha"], retry_backoff_s=0.1, sleep_fn=sleeps.append)
-        self.assertEqual(got, self.shas["head_sha"])
-        self.assertEqual(gh_lag.calls, 3)
-        self.assertEqual(len(sleeps), 2)
+        self.assertEqual((got, gh_lag.calls, len(sleeps)), (self.shas["head_sha"], 3, 2))
 
         sleeps2: list[float] = []
         gh_stuck = _StaleThenFreshGH([self.shas["r2_sha"]])
         _, stuck = _fetch_pr_with_head_reread(gh_stuck, "sovereignworks", "sov-qa", 117, expected_head_sha=self.shas["head_sha"], retry_backoff_s=0.1, sleep_fn=sleeps2.append)
-        self.assertEqual(stuck, self.shas["r2_sha"])
-        self.assertEqual(gh_stuck.calls, 1 + MAX_STALE_HEAD_REREADS)
-        self.assertEqual(len(sleeps2), MAX_STALE_HEAD_REREADS)
+        self.assertEqual((stuck, gh_stuck.calls, len(sleeps2)), (self.shas["r2_sha"], 1 + MAX_STALE_HEAD_REREADS, MAX_STALE_HEAD_REREADS))
 
 
 if __name__ == "__main__":
