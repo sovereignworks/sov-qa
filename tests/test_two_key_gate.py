@@ -214,6 +214,78 @@ class TestTwoKeyGate(unittest.TestCase):
             (True, "ready"),
         )
 
+    def test_v3_end_to_end_gate_ci_check_and_workflow_acyclic(self) -> None:
+        from sov_qa.approval_gate import (
+            POLICY_CHECK_NAME,
+            SOVWORKS_REVIEWER_APP_ID,
+            evaluate_v3_policy_gate,
+            format_policy_gate_summary,
+            has_verified_policy_gate_check,
+            verify_ci_v3_gate,
+        )
+
+        # Class A additive tach.toml auto-passes without Agile receipts or owner click.
+        t_base = 'source_roots = ["."]\n[[modules]]\npath = "a"\ndepends_on = []\n'
+        t_head = t_base + '[[modules]]\npath = "b"\ndepends_on = []\n'
+        res_a = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["tach.toml"], fetch_base_file=lambda _: t_base, fetch_head_file=lambda _: t_head,
+            fetch_handoffs=None, now_utc=T0,
+        )
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(res_a["policy_class"], "A")
+
+        # Class B requires valid Architect receipt and fails closed on revocation.
+        doc_base = {"docs/a.md": "v1"}
+        doc_head = {"docs/a.md": "v2"}
+        res_b_miss = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
+            fetch_handoffs=lambda _: [], now_utc=T0,
+        )
+        self.assertFalse(res_b_miss["ok"])
+        self.assertEqual(res_b_miss["policy_class"], "B")
+        b_digest = res_b_miss["protected_blob_digest"]
+        b_row = {
+            "sender_id": "sovworks_architect", "recipient": "sovworks-review",
+            "ref_id": f"policy-approval:{REPO}#{PR}",
+            "body": json.dumps({
+                "schema": "sov-qa.policy-approval/1", "decision": "APPROVE", "policy_class": "B",
+                "repo": REPO, "pr_number": PR, "head_sha": HEAD_1, "base_sha": BASE_1,
+                "protected_blob_digest": b_digest, "reason": "ok",
+            }, separators=(",", ":")),
+        }
+        res_b_ok = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
+            fetch_handoffs=lambda _: [b_row], now_utc=T0,
+        )
+        self.assertTrue(res_b_ok["ok"])
+        b_rev = {**b_row, "body": b_row["body"].replace('"APPROVE"', '"REVOKE"')}
+        res_b_rev = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
+            fetch_handoffs=lambda _: [b_row, b_rev], now_utc=T0,
+        )
+        self.assertFalse(res_b_rev["ok"])
+        self.assertIn("revoked", res_b_rev["reason"])
+
+        # App 6105695 check-run verifier binds class, head, base, and digest.
+        summary = format_policy_gate_summary(
+            policy_class="B", head_sha=HEAD_1, base_sha=BASE_1, digest=b_digest,
+            reason="policy_v3_architect_approved", approved_by="sovworks_architect",
+        )
+        good_chk = {"id": 1, "name": POLICY_CHECK_NAME, "app_id": SOVWORKS_REVIEWER_APP_ID, "status": "completed", "conclusion": "success", "output": {"summary": summary}}
+        self.assertTrue(has_verified_policy_gate_check([good_chk], repo_class="B", head_sha=HEAD_1, base_sha=BASE_1, digest=b_digest)[0])
+        self.assertFalse(has_verified_policy_gate_check([{**good_chk, "app_id": 999}], repo_class="B", head_sha=HEAD_1, base_sha=BASE_1, digest=b_digest)[0])
+        self.assertFalse(has_verified_policy_gate_check([good_chk], repo_class="B", head_sha=HEAD_2, base_sha=BASE_1, digest=b_digest)[0])
+        ci_ok = verify_ci_v3_gate(
+            ".", BASE_1, HEAD_1, ["docs/a.md"], repo_slug=REPO,
+            fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
+            resolve_sha=lambda _p, r: r, checks_override=[good_chk],
+        )
+        self.assertTrue(ci_ok["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

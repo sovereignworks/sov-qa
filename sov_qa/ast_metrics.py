@@ -594,10 +594,27 @@ def _pyproject_gate_changed(root: Path, base_ref: str, head_ref: str) -> bool:
     return _load_git_pyproject_gates(root, cmp_base) != _load_git_pyproject_gates(root, head_ref)
 
 
+def _format_v3_gate_result(verdict: dict[str, Any], tampered: list[str], advisory_budget_edit: bool) -> dict[str, Any]:
+    ok_v3 = bool(verdict.get("ok"))
+    return {
+        "ok": ok_v3,
+        "reason": str(verdict.get("reason") or ("policy_v3_approved" if ok_v3 else "policy_v3_denied")),
+        "approved_by": verdict.get("approved_by") if ok_v3 else None,
+        "policy_class": verdict.get("policy_class"),
+        "tampered_files": sorted(set(tampered)),
+        "advisory_budget_edit": advisory_budget_edit,
+    }
+
+
 def check_gate_tamper(
-    repo_dir: str | Path, base_ref: str, head_ref: str = "HEAD", *, human_approved_by: str = "",
+    repo_dir: str | Path,
+    base_ref: str,
+    head_ref: str = "HEAD",
+    *,
+    human_approved_by: str = "",
+    v3_policy_verdict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Fail closed if git diff base_ref...head_ref modifies gate/budget/quality/CI config without human approval."""
+    """Fail closed if git diff base_ref...head_ref modifies gate/budget/quality/CI config without authorized approval."""
     root = Path(repo_dir).resolve()
     diff_rows = _git_diff_name_status_z(root, f"{base_ref}...{head_ref}")
     if diff_rows is None:
@@ -610,6 +627,8 @@ def check_gate_tamper(
     if tampered == ["sov_budget.toml"] and _is_git_advisory_budget_only_change(root, base_ref, head_ref, diff_rows):
         tampered = []
         advisory_budget_edit = True
+    if tampered and v3_policy_verdict is not None:
+        return _format_v3_gate_result(v3_policy_verdict, tampered, advisory_budget_edit)
     approver = human_approved_by.strip().lower()
     if tampered and approver not in HUMAN_GATE_APPROVERS and is_workflow_only_gate_edit(tampered):
         approver = github_pr_owner_workflow_actor(root, head_ref, tampered=tampered)

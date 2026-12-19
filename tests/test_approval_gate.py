@@ -75,19 +75,19 @@ class TestApprovalGate(unittest.TestCase):
             fetch_base_file=base.get, fetch_head_file=head.get, policy=self.policy,
         )
         self.assertEqual((res_ab["class"], res_ab["approval_required"]), ("B", "architect"))
-        # A + C (PR #118 shape: tach.toml + sov_qa/adjudication.py) -> C
+        # A + C (PR #118 shape: tach.toml + sov_qa/adjudication.py) -> C (v3 two_key)
         res_ac = classify_protected_pr(
             repo_slug="sovereignworks/sov-qa", protected_files=["tach.toml", "sov_qa/adjudication.py", "sov_qa/review_direct.py"],
             fetch_base_file=base.get, fetch_head_file=head.get, policy=self.policy,
         )
-        self.assertEqual((res_ac["class"], res_ac["approval_required"]), ("C", "owner"))
-        # Self-protection: policy & gate files always Class C.
-        for self_file in ("sov_qa/approval_policy.json", "sov_qa/approval_gate.py", ".github/workflows/ci.yml", "AGENTS.md"):
+        self.assertEqual((res_ac["class"], res_ac["approval_required"]), ("C", "two_key"))
+        # Self-protection: policy & gate files always Class C (v3 two_key).
+        for self_file in ("sov_qa/approval_policy.json", "sov_qa/approval_gate.py", "sov_qa/two_key_gate.py", ".github/workflows/ci.yml", "AGENTS.md"):
             r = classify_protected_pr(
                 repo_slug="sovereignworks/sov-qa", protected_files=[self_file],
                 fetch_base_file=base.get, fetch_head_file=head.get, policy=self.policy,
             )
-            self.assertEqual((r["class"], r["approval_required"]), ("C", "owner"))
+            self.assertEqual((r["class"], r["approval_required"]), ("C", "two_key"))
 
     def test_v2_non_gate_budget_capability_and_strict_policy_receipt(self) -> None:
         import json

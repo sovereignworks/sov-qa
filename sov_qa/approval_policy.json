@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "class_a_max_raise_ratio": 0.25,
   "signoff_transport": {
     "mode": "existing_reviewer_app_agile_receipt",
@@ -8,6 +8,19 @@
     "receipt_schema": "sov-qa.policy-approval/1",
     "recipient": "sovworks-review",
     "ref_id_prefix": "policy-approval:"
+  },
+  "two_key": {
+    "primary_deciders": [
+      "sovworks_architect"
+    ],
+    "secondary_deciders": [
+      "hq",
+      "helm"
+    ],
+    "cooling_off_hours": 24,
+    "receipt_schema": "sov-qa.two-key-approval/1",
+    "recipient": "sovworks-review",
+    "ref_id_prefix": "two-key:"
   },
   "legacy_ceilings": {
     "sovereignworks/sov-canary": {
@@ -41,7 +54,9 @@
     "AGENTS.md",
     "sov_qa/approval_policy.json",
     "sov_qa/approval_gate.py",
+    "sov_qa/two_key_gate.py",
     "sov_qa/policy.py",
+    "sov_qa/ast_metrics.py",
     "sov_qa/review.py",
     "sov_qa/review_direct.py",
     "sov_qa/adjudication.py",
@@ -58,12 +73,14 @@
   "approval_labels": {
     "A": "auto_pass",
     "B": "architect",
-    "C": "owner"
+    "C": "two_key"
   },
   "notes": [
-    "Self-protected: edits to approval_policy.json or approval_gate.py are always Class C (owner).",
-    "No broad exemptions for .github/workflows/*, AGENTS.md, or authority-altering adapters.",
-    "Content-hash approval reuse preserves unrevoked same-PR owner approvals on unchanged path/mode/blob + same base.",
+    "v3 policy (Mark direct decision 2026-12-19T19:06Z): routine Class A auto-passes with real CI + independent review.",
+    "Class B requires authenticated exact sovworks_architect receipt (sov-qa.policy-approval/1) bound to head/base/blob.",
+    "Class C requires two distinct non-author authenticated approvals (sovworks_architect + hq or helm), verified by App 6105695.",
+    "Trust-root changes enforce 24h cooling-off from the later verified receipt, reset by any revision or base change.",
+    "Revocations, base/head, distinct identity, CI, and policy are rechecked at merge time; no self-approval or bypasses.",
     "Strictest change across all protected files in a PR wins (C > B > A)."
   ]
 }

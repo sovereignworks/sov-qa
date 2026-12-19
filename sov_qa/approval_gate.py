@@ -4,13 +4,24 @@ from __future__ import annotations
 import hashlib
 import json
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .two_key_gate import (
+    DEFAULT_PRIMARY_DECIDERS,
+    DEFAULT_SECONDARY_DECIDERS,
+    is_trust_root_change,
+    verify_two_key_approval,
+)
+
 DEFAULT_POLICY_PATH = Path(__file__).with_name("approval_policy.json")
+POLICY_CHECK_NAME = "sov-qa/policy-gate"
+SOVWORKS_REVIEWER_APP_ID = 6105695
 CLASS_RANK = {"A": 1, "B": 2, "C": 3}
-APPROVAL_MAP = {"A": "auto_pass", "B": "architect", "C": "owner"}
+APPROVAL_MAP = {"A": "auto_pass", "B": "architect", "C": "two_key"}
+LEGACY_APPROVAL_MAP = {"A": "auto_pass", "B": "architect", "C": "owner"}
 ALLOWED_LEGACY_LIMIT_KEYS = ("max_src_lines", "max_test_lines")
 POLICY_RECEIPT_SCHEMA = "sov-qa.policy-approval/1"
 POLICY_RECEIPT_KEYS = frozenset({
@@ -23,7 +34,7 @@ ALLOWED_POLICY_DECIDERS = frozenset({"sovworks_architect"})
 def load_approval_policy(path: str | Path = DEFAULT_POLICY_PATH) -> dict[str, Any]:
     """Load and validate the machine-readable approval policy JSON."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("schema_version") not in (1, 2):
+    if not isinstance(raw, dict) or raw.get("schema_version") not in (1, 2, 3):
         raise ValueError("invalid_approval_policy_schema")
     ratio = raw.get("class_a_max_raise_ratio")
     if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0.0 < float(ratio) <= 1.0:
@@ -32,6 +43,13 @@ def load_approval_policy(path: str | Path = DEFAULT_POLICY_PATH) -> dict[str, An
     if not isinstance(ceilings, dict):
         raise TypeError("invalid_legacy_ceilings")
     return raw
+
+
+def _approval_label(cls: str, policy: dict[str, Any]) -> str:
+    labels = policy.get("approval_labels")
+    if isinstance(labels, dict) and isinstance(labels.get(cls), str) and labels[cls].strip():
+        return str(labels[cls]).strip()
+    return (APPROVAL_MAP if int(policy.get("schema_version") or 1) >= 3 else LEGACY_APPROVAL_MAP)[cls]
 
 
 def _parse_toml(raw: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -202,7 +220,7 @@ def classify_protected_pr(
         reasons.append(reason)
         if CLASS_RANK[cls] > CLASS_RANK[worst] or not strictest_file:
             worst, strictest_file = cls, rel
-    return {"class": worst, "approval_required": APPROVAL_MAP[worst], "reasons": reasons, "file_results": file_results, "strictest_file": strictest_file}
+    return {"class": worst, "approval_required": _approval_label(worst, pol), "reasons": reasons, "file_results": file_results, "strictest_file": strictest_file}
 
 
 def exact_mirror_safe_directory_env(repo_slug: str, mirror_root: str | Path = "/var/lib/sovworks/mirrors") -> dict[str, str]:
@@ -284,3 +302,229 @@ def verify_policy_approval_receipt(
     if (pay_err := _check_policy_payload(obj, repo_slug, pr_number, head_sha, base_sha, expected_class, protected_blob_digest)) is not None:
         return False, pay_err
     return True, "ok"
+
+
+def _parse_class_b_revoke(row: dict[str, Any], expected_ref: str) -> tuple[str, dict[str, Any]] | None:
+    sender = str(row.get("sender_id") or "").strip()
+    if sender not in ALLOWED_POLICY_DECIDERS:
+        return None
+    if str(row.get("recipient") or "").strip() != "sovworks-review" or str(row.get("ref_id") or "").strip() != expected_ref:
+        return None
+    body = str(row.get("body") or "")
+    if not (body.startswith("{") and body.endswith("}")):
+        return None
+    try:
+        obj = json.loads(body, object_pairs_hook=_no_dup_keys)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or set(obj) != POLICY_RECEIPT_KEYS:
+        return None
+    return (sender, obj) if obj.get("schema") == POLICY_RECEIPT_SCHEMA and obj.get("decision") == "REVOKE" else None
+
+
+def _is_class_b_revoked(
+    rows: Iterable[dict[str, Any]], *, repo_slug: str, pr_number: int,
+    head_sha: str, base_sha: str, protected_blob_digest: str,
+) -> str | None:
+    expected_ref = f"policy-approval:{repo_slug}#{pr_number}"
+    for row in rows:
+        parsed = _parse_class_b_revoke(row, expected_ref)
+        if parsed is None:
+            continue
+        sender, obj = parsed
+        if (
+            obj.get("head_sha") == head_sha
+            and obj.get("base_sha") == base_sha
+            and obj.get("protected_blob_digest") == protected_blob_digest
+        ):
+            return f"policy_receipt_revoked_by:{sender}"
+    return None
+
+
+def _verify_class_b_rows(
+    rows: Iterable[dict[str, Any]], *, repo_slug: str, pr_number: int,
+    head_sha: str, base_sha: str, protected_blob_digest: str,
+) -> tuple[bool, str, str]:
+    row_list = list(rows)
+    if (rev := _is_class_b_revoked(
+        row_list, repo_slug=repo_slug, pr_number=pr_number,
+        head_sha=head_sha, base_sha=base_sha, protected_blob_digest=protected_blob_digest,
+    )) is not None:
+        return False, rev, ""
+    last_err = "policy_receipt_missing"
+    for row in row_list:
+        ok, err = verify_policy_approval_receipt(
+            row, repo_slug=repo_slug, pr_number=pr_number, head_sha=head_sha,
+            base_sha=base_sha, expected_class="B", protected_blob_digest=protected_blob_digest,
+        )
+        if ok:
+            return True, "policy_v3_architect_approved", str(row.get("sender_id") or "sovworks_architect")
+        last_err = err
+    return False, last_err, ""
+
+
+def format_policy_gate_summary(*, policy_class: str, head_sha: str, base_sha: str, digest: str, reason: str, approved_by: str) -> str:
+    """Emit canonical machine-parseable summary binding App 6105695 policy-gate check to exact PR state."""
+    token = json.dumps({
+        "v": 3, "class": policy_class, "head_sha": head_sha,
+        "base_sha": base_sha, "digest": digest, "approved_by": approved_by, "reason": reason,
+    }, separators=(",", ":"))
+    return f"SOV_QA_POLICY_GATE_JSON:{token}"
+
+
+def _extract_policy_gate_meta(summary: str) -> dict[str, Any] | None:
+    marker = "SOV_QA_POLICY_GATE_JSON:"
+    if marker not in summary:
+        return None
+    try:
+        meta = json.loads(summary.split(marker, 1)[1].strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def has_verified_policy_gate_check(
+    checks: Iterable[dict[str, Any]], *, repo_class: str, head_sha: str, base_sha: str, digest: str,
+    app_id: int = SOVWORKS_REVIEWER_APP_ID, check_name: str = POLICY_CHECK_NAME,
+) -> tuple[bool, str]:
+    """Verify completed success sov-qa/policy-gate check run issued by trusted reviewer App 6105695."""
+    matching = [
+        c for c in checks
+        if isinstance(c, dict) and c.get("name") == check_name and int(c.get("app_id") or 0) == app_id
+    ]
+    if not matching:
+        return False, "policy_gate_check_missing"
+    latest = max(matching, key=lambda c: (int(c.get("id") or 0), str(c.get("completed_at") or "")))
+    if str(latest.get("status") or "").lower() != "completed" or str(latest.get("conclusion") or "").lower() != "success":
+        return False, f"policy_gate_check_not_success:{latest.get('conclusion') or latest.get('status') or 'unknown'}"
+    output = latest.get("output")
+    summary = str(output.get("summary") if isinstance(output, dict) else (latest.get("output_summary") or ""))
+    meta = _extract_policy_gate_meta(summary)
+    if meta is None:
+        return False, "policy_gate_binding_missing_or_invalid"
+    expected = {"v": 3, "class": repo_class, "head_sha": head_sha, "base_sha": base_sha, "digest": digest}
+    if any(meta.get(k) != v for k, v in expected.items()):
+        return False, "policy_gate_binding_mismatch"
+    return True, str(meta.get("reason") or "policy_v3_app_verified")
+
+
+def _blob_digest_for_paths(
+    protected_files: list[str], fetch_head_file: Callable[[str], str | None],
+) -> str:
+    entries: list[tuple[str, str, str]] = []
+    for rel in protected_files:
+        raw = fetch_head_file(rel)
+        blob = hashlib.sha256((raw or "").encode("utf-8")).hexdigest() if raw is not None else "deleted"
+        entries.append((rel, "100644" if raw is not None else "000000", blob))
+    return compute_protected_blob_digest(entries)
+
+
+def evaluate_v3_policy_gate(
+    *,
+    repo_slug: str,
+    pr_number: int,
+    pr_author_id: str,
+    head_sha: str,
+    base_sha: str,
+    protected_files: list[str],
+    fetch_base_file: Callable[[str], str | None],
+    fetch_head_file: Callable[[str], str | None],
+    fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
+    now_utc: datetime | None = None,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single canonical v3 fail-closed policy evaluator shared by reviewer, CI, and merge reconciler."""
+    pol = policy if policy is not None else load_approval_policy()
+    cls_rep = classify_protected_pr(
+        repo_slug=repo_slug, protected_files=protected_files,
+        fetch_base_file=fetch_base_file, fetch_head_file=fetch_head_file, policy=pol,
+    )
+    pclass = str(cls_rep["class"])
+    digest = _blob_digest_for_paths(protected_files, fetch_head_file)
+    base_out = {
+        "policy_class": pclass, "approval_required": cls_rep["approval_required"],
+        "protected_files": list(protected_files), "protected_blob_digest": digest,
+        "reasons": list(cls_rep["reasons"]), "trust_root": is_trust_root_change(protected_files),
+    }
+    if pclass == "A":
+        return {**base_out, "ok": True, "reason": "policy_v3_auto_pass", "approved_by": "policy_v3:auto_pass"}
+    if fetch_handoffs is None:
+        return {**base_out, "ok": False, "reason": "policy_v3_agile_client_required", "approved_by": ""}
+    if pclass == "B":
+        rows = fetch_handoffs(f"policy-approval:{repo_slug}#{pr_number}")
+        ok, reason, who = _verify_class_b_rows(
+            rows, repo_slug=repo_slug, pr_number=pr_number,
+            head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
+        )
+        return {**base_out, "ok": ok, "reason": reason, "approved_by": who}
+    raw_tk = pol.get("two_key")
+    tk_cfg: dict[str, Any] = raw_tk if isinstance(raw_tk, dict) else {}
+    prim = frozenset(str(x).lower() for x in (tk_cfg.get("primary_deciders") or DEFAULT_PRIMARY_DECIDERS))
+    sec = frozenset(str(x).lower() for x in (tk_cfg.get("secondary_deciders") or DEFAULT_SECONDARY_DECIDERS))
+    cool = timedelta(hours=int(tk_cfg.get("cooling_off_hours") or 24))
+    rows = fetch_handoffs(f"two-key:{repo_slug}#{pr_number}")
+    ok, msg = verify_two_key_approval(
+        rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=pr_author_id,
+        head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
+        is_trust_root=bool(base_out["trust_root"]), now_utc=now_utc or datetime.now(UTC),
+        allowed_primary=prim, allowed_secondary=sec, cooling_off=cool,
+    )
+    return {**base_out, "ok": ok, "reason": msg, "approved_by": msg.split(":", 1)[1] if ok and ":" in msg else ""}
+
+
+def _fetch_github_check_runs(repo_slug: str, head_sha: str, token: str, api_base: str) -> list[dict[str, Any]]:
+    import urllib.request
+
+    url = f"{api_base.rstrip('/')}/repos/{repo_slug}/commits/{head_sha}/check-runs?per_page=100"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    runs = data.get("check_runs") if isinstance(data, dict) else []
+    out: list[dict[str, Any]] = []
+    for item in (runs or []):
+        if isinstance(item, dict):
+            app = item.get("app")
+            out.append({**item, "app_id": int(app["id"]) if isinstance(app, dict) and app.get("id") else int(item.get("app_id") or 0)})
+    return out
+
+
+def verify_ci_v3_gate(
+    repo_dir: str | Path,
+    base_ref: str,
+    head_ref: str,
+    tampered_files: list[str],
+    *,
+    repo_slug: str,
+    fetch_base_file: Callable[[str], str | None],
+    fetch_head_file: Callable[[str], str | None],
+    resolve_sha: Callable[[Path, str], str],
+    token: str = "",
+    api_base: str = "https://api.github.com",
+    checks_override: Iterable[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify v3 policy in CI with zero extra secrets (Class A auto-pass; Class B/C require App 6105695 check)."""
+    if not tampered_files:
+        return {"ok": True, "reason": "clean", "policy_class": "A", "approved_by": None}
+    pol = load_approval_policy()
+    cls_rep = classify_protected_pr(
+        repo_slug=repo_slug, protected_files=tampered_files,
+        fetch_base_file=fetch_base_file, fetch_head_file=fetch_head_file, policy=pol,
+    )
+    pclass = str(cls_rep["class"])
+    if pclass == "A":
+        return {"ok": True, "reason": "policy_v3_auto_pass", "policy_class": "A", "approved_by": "policy_v3:auto_pass"}
+    root = Path(repo_dir).resolve()
+    head_sha = resolve_sha(root, head_ref)
+    base_sha = resolve_sha(root, base_ref)
+    digest = _blob_digest_for_paths(tampered_files, fetch_head_file)
+    if checks_override is not None:
+        checks = list(checks_override)
+    elif token and repo_slug and len(head_sha) == 40:
+        try:
+            checks = _fetch_github_check_runs(repo_slug, head_sha, token, api_base)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": f"policy_v3_check_fetch_failed:{type(exc).__name__}", "policy_class": pclass, "approved_by": None}
+    else:
+        return {"ok": False, "reason": "policy_v3_check_evidence_missing", "policy_class": pclass, "approved_by": None}
+    ok, msg = has_verified_policy_gate_check(checks, repo_class=pclass, head_sha=head_sha, base_sha=base_sha, digest=digest)
+    return {"ok": ok, "reason": msg, "policy_class": pclass, "approved_by": f"app:{SOVWORKS_REVIEWER_APP_ID}" if ok else None}
