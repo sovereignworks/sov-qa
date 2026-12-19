@@ -1,4 +1,4 @@
-"""Offline candidate verifier for paired two-key approval + 24h cooling-off (NOT active; no authority grant)."""
+"""Deterministic v3 two-key + 24h trust-root cooling-off verifier (server created_at & non-bot origin)."""
 from __future__ import annotations
 
 import json
@@ -23,24 +23,33 @@ BOT_SUBMITTER_LOGINS = frozenset({
     "dependabot[bot]",
     "renovate[bot]",
 })
-TRUST_ROOT_EXACT = frozenset({
-    "sov_qa/approval_policy.json",
-    "sov_qa/approval_gate.py",
-    "sov_qa/two_key_gate.py",
-    "sov_qa/policy.py",
-    "sov_qa/ast_metrics.py",
-    "sov_qa/review_direct.py",
-    "sov_qa/adjudication.py",
-    "sov_qa/base_revalidation.py",
-})
-TRUST_ROOT_PREFIXES = (".github/",)
+GITHUB_LOGIN_TO_PRINCIPAL = {
+    "sovworks-architect": "sovworks_architect",
+    "sovworks_architect": "sovworks_architect",
+    "markcromwell": "markcromwell",
+}
 
 
-def is_trust_root_change(protected_files: Iterable[str]) -> bool:
-    """Return True if any changed file is part of the policy/gate/verifier trust root."""
+def _norm_path_set(values: Iterable[Any] | None) -> set[str]:
+    return {str(p).strip().replace("\\", "/").lstrip("/").lower() for p in (values or ())}
+
+
+def _matches_any(norm: str, exact: set[str], prefixes: tuple[str, ...]) -> bool:
+    return norm in exact or any(norm.startswith(p) for p in prefixes)
+
+
+def is_trust_root_change(protected_files: Iterable[str], policy: dict[str, Any] | None = None) -> bool:
+    """Default every Class C protected file to trust-root (24h cooling-off), derived from policy JSON."""
+    pol = policy or {}
+    c_exact, c_pre = _norm_path_set(pol.get("class_c_explicit_exact")), tuple(_norm_path_set(pol.get("class_c_explicit_prefixes")))
+    b_exact, b_pre = _norm_path_set(pol.get("class_b_non_gate_exact")), tuple(_norm_path_set(pol.get("class_b_non_gate_prefixes")))
     for rel in protected_files:
-        norm = str(rel or "").strip().lstrip("/")
-        if norm in TRUST_ROOT_EXACT or any(norm.startswith(p) for p in TRUST_ROOT_PREFIXES):
+        norm = str(rel or "").strip().replace("\\", "/").lstrip("/").lower()
+        if not norm:
+            continue
+        if _matches_any(norm, c_exact, c_pre) or policy is None:
+            return True
+        if not _matches_any(norm, b_exact, b_pre):
             return True
     return False
 
@@ -70,25 +79,27 @@ def _parse_utc(raw: Any) -> datetime | None:
 
 
 def _check_envelope(row: dict[str, Any], repo_slug: str, pr_number: int) -> tuple[str | None, str | None]:
-    sender = str(row.get("sender_id") or "").strip().lower()
-    if not sender:
-        return None, "missing_sender"
-    if str(row.get("recipient") or "").strip() != "sovworks-review":
+    raw_sender = row.get("sender_id")
+    if not isinstance(raw_sender, str) or not raw_sender or raw_sender != raw_sender.strip():
+        return None, "missing_or_malformed_sender"
+    if row.get("recipient") != "sovworks-review":
         return None, "wrong_recipient"
-    if str(row.get("ref_id") or "").strip() != f"two-key:{repo_slug}#{pr_number}":
+    if row.get("ref_id") != f"two-key:{repo_slug}#{pr_number}":
         return None, "wrong_ref_id"
-    return sender, None
+    return raw_sender, None
 
 
 def resolve_actual_author_principal(github_login: str, *, trusted_origin_author: str = "") -> str:
     """Resolve real non-bot author principal; bot submissions fail closed without trusted assignment origin."""
-    origin = str(trusted_origin_author or "").strip().lower()
+    origin = str(trusted_origin_author or "").strip()
     if origin:
-        return "" if origin in BOT_SUBMITTER_LOGINS else origin
-    login = str(github_login or "").strip().lower()
-    if not login or login in BOT_SUBMITTER_LOGINS:
+        if origin.lower() in BOT_SUBMITTER_LOGINS:
+            return ""
+        return GITHUB_LOGIN_TO_PRINCIPAL.get(origin.lower(), origin)
+    login = str(github_login or "").strip()
+    if not login or login.lower() in BOT_SUBMITTER_LOGINS:
         return ""
-    return login
+    return GITHUB_LOGIN_TO_PRINCIPAL.get(login.lower(), login)
 
 
 def _parse_server_created_at(row: dict[str, Any], now_utc: datetime) -> datetime | None:
@@ -149,9 +160,6 @@ def _collect_latest_revocations(
     *,
     repo_slug: str,
     pr_number: int,
-    head_sha: str,
-    base_sha: str,
-    protected_blob_digest: str,
     allowed_revokers: frozenset[str],
     now_utc: datetime,
 ) -> dict[str, datetime]:
@@ -162,8 +170,8 @@ def _collect_latest_revocations(
             continue
         if obj["decision"] != "REVOKE" or sender not in allowed_revokers:
             continue
-        if obj["head_sha"] == head_sha and obj["base_sha"] == base_sha and obj["protected_blob_digest"] == protected_blob_digest:
-            latest_rev[sender] = max(ts, latest_rev.get(sender, ts))
+        # Any well-formed REVOKE from an allowed signer for this repo/PR blocks until signer re-approves.
+        latest_rev[sender] = max(ts, latest_rev.get(sender, ts))
     return latest_rev
 
 
@@ -268,8 +276,6 @@ def verify_two_key_approval(
     row_list = list(rows)
     latest_rev = _collect_latest_revocations(
         row_list, repo_slug=repo_slug, pr_number=pr_number,
-        head_sha=head_sha, base_sha=base_sha,
-        protected_blob_digest=protected_blob_digest,
         allowed_revokers=allowed_primary | allowed_secondary,
         now_utc=now,
     )

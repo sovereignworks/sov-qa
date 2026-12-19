@@ -17,12 +17,14 @@ HUMAN_GATE_APPROVERS = frozenset({"markcromwell"})
 GATE_CONFIG_EXACT = frozenset({
     "sov_budget.toml", "sov-program.toml", "complexipy-snapshot.json", "complexipy.toml",
     ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
-    "tach.toml", "codeowners", ".github/codeowners", "docs/codeowners",
+    "tach.toml", "codeowners", ".github/codeowners", "docs/codeowners", "agents.md",
     "scripts/quality_gate.py",
-    "sov_qa/ast_metrics.py", "sov_qa/quality_gate.py", "sov_qa/policy.py",
-    "sov_qa/review_direct.py", "sov_qa/test_gate.py",
+    "uv.lock", "poetry.lock", "requirements.txt", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
 })
-GATE_CONFIG_PREFIXES = (".github/workflows/", ".github/codeowners", ".sovworks/", ".sov-qa/", "rules/", "skills/")
+GATE_CONFIG_PREFIXES = (
+    ".github/", ".sovworks/", ".sov-qa/", "sov_qa/",
+    "rules/", "skills/", "governance_pack/", "review_pack/",
+)
 PYPROJECT_GATE_KEYS = ("ruff", "pyright", "complexipy", "pytest", "sov", "tach", "mypy")
 ADVISORY_BUDGET_KEYS = frozenset({
     "base_statements", "per_capability_statements", "max_file_statements",

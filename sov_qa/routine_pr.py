@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval_gate import (
+    AGILE_HANDOFF_FETCH_LIMIT,
     POLICY_CHECK_NAME,
     evaluate_v3_policy_gate,
 )
@@ -71,6 +72,7 @@ class RoutinePRTarget:
     use_merge_queue: bool = False
     task_key: str = ""
     review_profile: str = "standard"
+    origin_author: str = ""
 
 
 def _validate_target(target: RoutinePRTarget) -> tuple[str, ...]:
@@ -263,10 +265,21 @@ def _routine_handoff_fetcher(agile: AgileClient | None) -> Callable[[str], list[
         return None
 
     def _fetch(ref_id: str) -> list[dict[str, Any]]:
-        rows = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=ref_id, limit=50)
+        rows = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=ref_id, limit=AGILE_HANDOFF_FETCH_LIMIT)
         return [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
 
     return _fetch
+
+
+def _read_github_blob(gh_read: GitHubClient, owner: str, short: str, ref: str, rel: str) -> str | None:
+    if not hasattr(gh_read, "get_file_content"):
+        raise RuntimeError("github_client_missing_get_file_content")
+    try:
+        return gh_read.get_file_content(owner, short, rel, ref=ref)
+    except HttpClientError as exc:
+        if exc.status == 404:
+            return None
+        raise
 
 
 def _check_protected_gate(
@@ -281,17 +294,13 @@ def _check_protected_gate(
     if agile is not None:
         base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
         author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
-
-        def _blob(ref: str, rel: str) -> str | None:
-            return gh_read.get_file_content(owner, short, rel, ref=ref) if hasattr(gh_read, "get_file_content") else None
-
         v3 = evaluate_v3_policy_gate(
             repo_slug=full_repo, pr_number=target.pr_number, pr_author_id=author_login,
             head_sha=head_sha, base_sha=base_sha, protected_files=protected,
-            fetch_base_file=lambda rel: _blob(base_sha, rel),
-            fetch_head_file=lambda rel: _blob(head_sha, rel),
+            fetch_base_file=lambda rel: _read_github_blob(gh_read, owner, short, base_sha, rel),
+            fetch_head_file=lambda rel: _read_github_blob(gh_read, owner, short, head_sha, rel),
             fetch_handoffs=_routine_handoff_fetcher(agile),
-            trusted_origin_author=target.engineering_owner,
+            trusted_origin_author=target.origin_author,
         )
         if v3["ok"]:
             return protected, str(v3["approved_by"]), None
@@ -592,6 +601,7 @@ def load_routine_assignments(path: Path | str) -> dict[tuple[str, int], RoutineP
             base_ref=str(it.get("base_ref") or "main").strip(), author_family=str(it.get("author_family") or "google").strip(),
             engineering_owner=str(it.get("engineering_owner") or "neon").strip(), use_merge_queue=bool(it.get("use_merge_queue")),
             task_key=str(it.get("task_key") or "").strip(), review_profile=str(it.get("review_profile") or "standard").strip(),
+            origin_author=str(it.get("origin_author") or "").strip(),
         )
         _validate_target(t)
         out[(t.repo.lower(), t.pr_number)] = t

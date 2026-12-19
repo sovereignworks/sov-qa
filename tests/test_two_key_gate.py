@@ -103,9 +103,13 @@ class TestTwoKeyGate(unittest.TestCase):
         self.assertFalse(ok_bad)
 
     def test_cooling_off_from_later_receipt_and_reset_by_revision(self) -> None:
-        self.assertTrue(is_trust_root_change(["sov_qa/approval_policy.json"]))
-        self.assertTrue(is_trust_root_change([".github/workflows/ci.yml"]))
-        self.assertFalse(is_trust_root_change(["docs/notes.md"]))
+        from sov_qa.approval_gate import load_approval_policy
+
+        pol = load_approval_policy()
+        self.assertTrue(is_trust_root_change(["sov_qa/approval_policy.json"], pol))
+        self.assertTrue(is_trust_root_change([".github/workflows/ci.yml"], pol))
+        self.assertTrue(is_trust_root_change(["docs/notes.md"]))  # fail-closed when policy omitted
+        self.assertFalse(is_trust_root_change(["docs/notes.md"], pol))
 
         # Primary at T0, secondary at T0 + 2h -> cooling off runs until T0 + 26h.
         t_later = T0 + timedelta(hours=2)
@@ -347,6 +351,107 @@ class TestTwoKeyGate(unittest.TestCase):
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=False, now_utc=T0 + timedelta(hours=3),
         )[0])
+
+    def test_hq_review_blockers_detector_casefold_tach_clamp_and_truncation(self) -> None:
+        from sov_qa.approval_gate import (
+            AGILE_HANDOFF_FETCH_LIMIT,
+            classify_protected_pr,
+            classify_tach_delta,
+            evaluate_v3_policy_gate,
+            load_approval_policy,
+        )
+        from sov_qa.ast_metrics import find_gate_tamper_paths
+        from sov_qa.routine_pr import _protected_paths
+
+        pol = load_approval_policy()
+        # Finding 1 & 6: EVERY Class C exact/prefix path is detected AND trust-root (24h).
+        must_protect = [
+            *pol["class_c_explicit_exact"],
+            *[f"{p}probe.yml" for p in pol["class_c_explicit_prefixes"]],
+            ".github/actions/my-action/action.yml",
+            ".github/dependabot.yml",
+        ]
+        for path in must_protect:
+            self.assertTrue(find_gate_tamper_paths([path]), f"find_gate_tamper_paths missed {path}")
+            self.assertTrue(_protected_paths([{"filename": path}]), f"_protected_paths missed {path}")
+            self.assertTrue(is_trust_root_change([path], pol), f"is_trust_root_change missed {path}")
+
+        # Finding 11: casefolded docs/Codeowners -> Class C, never B.
+        r_case = classify_protected_pr(
+            repo_slug=REPO, protected_files=["docs/Codeowners"],
+            fetch_base_file=lambda _: "", fetch_head_file=lambda _: "* @x\n", policy=pol,
+        )
+        self.assertEqual(r_case["class"], "C")
+
+        # Finding 12: tach.toml addition with utility/unchecked/<root> -> Class C.
+        t_base = 'source_roots = ["."]\n[[modules]]\npath = "a"\ndepends_on = []\n'
+        for bad_add in (
+            '[[modules]]\npath = "b"\ndepends_on = []\nutility = true\n',
+            '[[modules]]\npath = "b"\ndepends_on = []\nunchecked = true\n',
+            '[[modules]]\npath = "<root>"\ndepends_on = []\n',
+        ):
+            self.assertEqual(classify_tach_delta(t_base, t_base + bad_add)[0], "C", bad_add)
+
+        # Finding 2 & 3: GitHub login mapping + strict sender_id (no whitespace/case normalization).
+        self.assertFalse(verify_two_key_approval(
+            [_row("sovworks_architect", "primary"), _row("hq", "secondary")],
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-architect",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=False, now_utc=T0 + timedelta(hours=1),
+        )[0])
+        self.assertFalse(verify_two_key_approval(
+            [_row("Sovworks_Architect", "primary"), _row("hq", "secondary")],
+            repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=False, now_utc=T0 + timedelta(hours=1),
+        )[0])
+
+        # Finding 4: truncation guard fails closed at limit=200.
+        many = [_row("hq", "secondary") for _ in range(AGILE_HANDOFF_FETCH_LIMIT)]
+        res_trunc = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="neon", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["sov_qa/two_key_gate.py"],
+            fetch_base_file=lambda _: "", fetch_head_file=lambda _: "x",
+            fetch_handoffs=lambda _: many, now_utc=T0 + timedelta(hours=48), policy=pol,
+        )
+        self.assertEqual((res_trunc["ok"], res_trunc["reason"]), (False, "policy_v3_handoff_list_truncated"))
+
+        # Finding 13: tampered policy JSON cannot reduce cooling_off < 24h or add neon to deciders.
+        from sov_qa.approval_gate import _blob_digest_for_paths
+
+        x_digest = _blob_digest_for_paths(["sov_qa/two_key_gate.py"], lambda _: "x")
+        weak_pol = {**pol, "two_key": {"primary_deciders": ["neon"], "secondary_deciders": ["neon"], "cooling_off_hours": -5}}
+        res_weak = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="builder", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["sov_qa/two_key_gate.py"],
+            fetch_base_file=lambda _: "", fetch_head_file=lambda _: "x",
+            fetch_handoffs=lambda _: [_row("sovworks_architect", "primary", digest=x_digest, server_created_at=T0), _row("hq", "secondary", digest=x_digest, server_created_at=T0)],
+            now_utc=T0 + timedelta(hours=1), policy=weak_pol,
+        )
+        self.assertFalse(res_weak["ok"])
+        self.assertIn("cooling_off_active", res_weak["reason"])
+
+        # Finding 11: Class B blocks author self-approval.
+        doc_res = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-architect", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["docs/a.md"], fetch_base_file=lambda _: "v1", fetch_head_file=lambda _: "v2",
+            fetch_handoffs=lambda _: [], now_utc=T0, policy=pol,
+        )
+        b_row = {
+            "sender_id": "sovworks_architect", "recipient": "sovworks-review",
+            "ref_id": f"policy-approval:{REPO}#{PR}",
+            "body": json.dumps({
+                "schema": "sov-qa.policy-approval/1", "decision": "APPROVE", "policy_class": "B",
+                "repo": REPO, "pr_number": PR, "head_sha": HEAD_1, "base_sha": BASE_1,
+                "protected_blob_digest": doc_res["protected_blob_digest"], "reason": "self",
+            }, separators=(",", ":")),
+        }
+        res_b_self = evaluate_v3_policy_gate(
+            repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-architect", head_sha=HEAD_1, base_sha=BASE_1,
+            protected_files=["docs/a.md"], fetch_base_file=lambda _: "v1", fetch_head_file=lambda _: "v2",
+            fetch_handoffs=lambda _: [b_row], now_utc=T0, policy=pol,
+        )
+        self.assertEqual((res_b_self["ok"], res_b_self["reason"]), (False, "author_cannot_approve_class_b:sovworks_architect"))
 
 
 if __name__ == "__main__":

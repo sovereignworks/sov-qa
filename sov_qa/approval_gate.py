@@ -13,12 +13,15 @@ from .two_key_gate import (
     DEFAULT_PRIMARY_DECIDERS,
     DEFAULT_SECONDARY_DECIDERS,
     is_trust_root_change,
+    resolve_actual_author_principal,
     verify_two_key_approval,
 )
 
 DEFAULT_POLICY_PATH = Path(__file__).with_name("approval_policy.json")
 POLICY_CHECK_NAME = "sov-qa/policy-gate"
 SOVWORKS_REVIEWER_APP_ID = 6105695
+AGILE_HANDOFF_FETCH_LIMIT = 200
+_ALLOWED_TACH_ADD_KEYS = frozenset({"path", "depends_on"})
 CLASS_RANK = {"A": 1, "B": 2, "C": 3}
 APPROVAL_MAP = {"A": "auto_pass", "B": "architect", "C": "two_key"}
 LEGACY_APPROVAL_MAP = {"A": "auto_pass", "B": "architect", "C": "owner"}
@@ -76,6 +79,14 @@ def _modules_by_path(doc: dict[str, Any]) -> tuple[dict[str, dict[str, Any]] | N
     return by_path, None
 
 
+def _tach_additions_safe(added: list[str], head_mods: dict[str, dict[str, Any]]) -> str | None:
+    for mpath in added:
+        entry = head_mods[mpath]
+        if mpath.strip() == "<root>" or not (set(entry) <= _ALLOWED_TACH_ADD_KEYS):
+            return f"tach_disallowed_module_attrs:{mpath}"
+    return None
+
+
 def classify_tach_delta(base_text: str | None, head_text: str | None) -> tuple[str, str]:
     """Return ('A'|'C', reason) for tach.toml: strictly additive new modules only."""
     base_doc, base_err = _parse_toml(base_text)
@@ -96,6 +107,8 @@ def classify_tach_delta(base_text: str | None, head_text: str | None) -> tuple[s
         if head_mods[mpath] != b_entry:
             return "C", f"tach_module_modified:{mpath}"
     added = sorted(set(head_mods) - set(base_mods))
+    if (bad := _tach_additions_safe(added, head_mods)) is not None:
+        return "C", bad
     return ("A", f"tach_additive_modules:{len(added)}") if added else ("A", "tach_no_semantic_change")
 
 
@@ -153,13 +166,16 @@ def classify_program_toml_delta(
 
 
 def _is_class_b_non_gate(norm: str, policy: dict[str, Any]) -> bool:
-    c_exact = set(policy.get("class_c_explicit_exact") or ())
-    c_pre = tuple(policy.get("class_c_explicit_prefixes") or ())
-    if norm in c_exact or any(norm.startswith(p) for p in c_pre):
+    low = norm.lower()
+    c_exact = {str(p).strip().replace("\\", "/").lstrip("/").lower() for p in (policy.get("class_c_explicit_exact") or ())}
+    c_pre = tuple(str(p).strip().replace("\\", "/").lstrip("/").lower() for p in (policy.get("class_c_explicit_prefixes") or ()))
+    if low in c_exact or any(low.startswith(p) for p in c_pre):
         return False
-    b_exact = set(policy.get("class_b_non_gate_exact") or ())
-    b_pre = tuple(policy.get("class_b_non_gate_prefixes") or ())
-    return norm in b_exact or any(norm.startswith(p) for p in b_pre)
+    if low.rsplit("/", 1)[-1] == "codeowners":
+        return False
+    b_exact = {str(p).strip().replace("\\", "/").lstrip("/").lower() for p in (policy.get("class_b_non_gate_exact") or ())}
+    b_pre = tuple(str(p).strip().replace("\\", "/").lstrip("/").lower() for p in (policy.get("class_b_non_gate_prefixes") or ()))
+    return low in b_exact or any(low.startswith(p) for p in b_pre)
 
 
 def _is_advisory_budget_add_only(base_text: str | None, head_text: str | None) -> bool:
@@ -185,13 +201,13 @@ def classify_one_protected_file(
     policy: dict[str, Any],
 ) -> tuple[str, str]:
     """Classify one protected file; unknown or trust-root paths always fail closed to Class C."""
-    norm = rel_path.strip().lstrip("/")
+    norm = rel_path.strip().replace("\\", "/").lstrip("/").lower()
     if norm == "tach.toml":
-        return classify_tach_delta(fetch_base_file(norm), fetch_head_file(norm))
+        return classify_tach_delta(fetch_base_file(rel_path), fetch_head_file(rel_path))
     if norm == "sov-program.toml":
-        return classify_program_toml_delta(repo_slug, fetch_base_file(norm), fetch_head_file(norm), policy)
+        return classify_program_toml_delta(repo_slug, fetch_base_file(rel_path), fetch_head_file(rel_path), policy)
     if norm == "sov_budget.toml" and policy.get("schema_version", 1) >= 2:
-        if _is_advisory_budget_add_only(fetch_base_file(norm), fetch_head_file(norm)):
+        if _is_advisory_budget_add_only(fetch_base_file(rel_path), fetch_head_file(rel_path)):
             return "B", "advisory_budget_capability_added"
         return "C", "owner_gated_budget_rule_changed"
     if policy.get("schema_version", 1) >= 2 and _is_class_b_non_gate(norm, policy):
@@ -252,12 +268,12 @@ def _no_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _check_policy_envelope(handoff_row: dict[str, Any], repo_slug: str, pr_number: int) -> str | None:
-    sender = str(handoff_row.get("sender_id") or "").strip()
-    if sender not in ALLOWED_POLICY_DECIDERS:
+    sender = handoff_row.get("sender_id")
+    if not isinstance(sender, str) or sender not in ALLOWED_POLICY_DECIDERS:
         return f"untrusted_policy_decider:{sender or 'missing'}"
-    if str(handoff_row.get("recipient") or "").strip() != "sovworks-review":
+    if handoff_row.get("recipient") != "sovworks-review":
         return "policy_receipt_wrong_recipient"
-    if str(handoff_row.get("ref_id") or "").strip() != f"policy-approval:{repo_slug}#{pr_number}":
+    if handoff_row.get("ref_id") != f"policy-approval:{repo_slug}#{pr_number}":
         return "policy_receipt_wrong_ref_id"
     return None
 
@@ -344,6 +360,7 @@ def _is_class_b_revoked(
 def _verify_class_b_rows(
     rows: Iterable[dict[str, Any]], *, repo_slug: str, pr_number: int,
     head_sha: str, base_sha: str, protected_blob_digest: str,
+    pr_author_id: str = "", trusted_origin_author: str = "",
 ) -> tuple[bool, str, str]:
     row_list = list(rows)
     if (rev := _is_class_b_revoked(
@@ -351,6 +368,7 @@ def _verify_class_b_rows(
         head_sha=head_sha, base_sha=base_sha, protected_blob_digest=protected_blob_digest,
     )) is not None:
         return False, rev, ""
+    actual_author = resolve_actual_author_principal(pr_author_id, trusted_origin_author=trusted_origin_author)
     last_err = "policy_receipt_missing"
     for row in row_list:
         ok, err = verify_policy_approval_receipt(
@@ -358,7 +376,11 @@ def _verify_class_b_rows(
             base_sha=base_sha, expected_class="B", protected_blob_digest=protected_blob_digest,
         )
         if ok:
-            return True, "policy_v3_architect_approved", str(row.get("sender_id") or "sovworks_architect")
+            sender = str(row.get("sender_id") or "")
+            if actual_author and sender == actual_author:
+                last_err = f"author_cannot_approve_class_b:{sender}"
+                continue
+            return True, "policy_v3_architect_approved", sender
         last_err = err
     return False, last_err, ""
 
@@ -419,6 +441,15 @@ def _blob_digest_for_paths(
     return compute_protected_blob_digest(entries)
 
 
+def _bounded_two_key_cfg(pol: dict[str, Any]) -> tuple[frozenset[str], frozenset[str], timedelta]:
+    raw_tk = pol.get("two_key")
+    tk_cfg: dict[str, Any] = raw_tk if isinstance(raw_tk, dict) else {}
+    prim = frozenset(str(x) for x in (tk_cfg.get("primary_deciders") or ())) & DEFAULT_PRIMARY_DECIDERS or DEFAULT_PRIMARY_DECIDERS
+    sec = frozenset(str(x) for x in (tk_cfg.get("secondary_deciders") or ())) & DEFAULT_SECONDARY_DECIDERS or DEFAULT_SECONDARY_DECIDERS
+    cool = timedelta(hours=max(24, int(tk_cfg.get("cooling_off_hours") or 24)))
+    return prim, sec, cool
+
+
 def evaluate_v3_policy_gate(
     *,
     repo_slug: str,
@@ -445,25 +476,24 @@ def evaluate_v3_policy_gate(
     base_out = {
         "policy_class": pclass, "approval_required": cls_rep["approval_required"],
         "protected_files": list(protected_files), "protected_blob_digest": digest,
-        "reasons": list(cls_rep["reasons"]), "trust_root": is_trust_root_change(protected_files),
+        "reasons": list(cls_rep["reasons"]), "trust_root": is_trust_root_change(protected_files, pol),
     }
     if pclass == "A":
         return {**base_out, "ok": True, "reason": "policy_v3_auto_pass", "approved_by": "policy_v3:auto_pass"}
     if fetch_handoffs is None:
         return {**base_out, "ok": False, "reason": "policy_v3_agile_client_required", "approved_by": ""}
+    prefix = "policy-approval" if pclass == "B" else "two-key"
+    rows = fetch_handoffs(f"{prefix}:{repo_slug}#{pr_number}")
+    if len(rows) >= AGILE_HANDOFF_FETCH_LIMIT:
+        return {**base_out, "ok": False, "reason": "policy_v3_handoff_list_truncated", "approved_by": ""}
     if pclass == "B":
-        rows = fetch_handoffs(f"policy-approval:{repo_slug}#{pr_number}")
         ok, reason, who = _verify_class_b_rows(
             rows, repo_slug=repo_slug, pr_number=pr_number,
             head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
+            pr_author_id=pr_author_id, trusted_origin_author=trusted_origin_author,
         )
         return {**base_out, "ok": ok, "reason": reason, "approved_by": who}
-    raw_tk = pol.get("two_key")
-    tk_cfg: dict[str, Any] = raw_tk if isinstance(raw_tk, dict) else {}
-    prim = frozenset(str(x).lower() for x in (tk_cfg.get("primary_deciders") or DEFAULT_PRIMARY_DECIDERS))
-    sec = frozenset(str(x).lower() for x in (tk_cfg.get("secondary_deciders") or DEFAULT_SECONDARY_DECIDERS))
-    cool = timedelta(hours=int(tk_cfg.get("cooling_off_hours") or 24))
-    rows = fetch_handoffs(f"two-key:{repo_slug}#{pr_number}")
+    prim, sec, cool = _bounded_two_key_cfg(pol)
     ok, msg = verify_two_key_approval(
         rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=pr_author_id,
         head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,

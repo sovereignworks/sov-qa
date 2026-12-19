@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .approval_gate import (
+    AGILE_HANDOFF_FETCH_LIMIT,
     POLICY_CHECK_NAME,
     evaluate_v3_policy_gate,
     format_policy_gate_summary,
@@ -807,7 +808,7 @@ def _agile_handoff_fetcher(agile: AgileClient | None) -> Callable[[str], list[di
         return None
 
     def _fetch(ref_id: str) -> list[dict]:
-        rows = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=ref_id, limit=50)
+        rows = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=ref_id, limit=AGILE_HANDOFF_FETCH_LIMIT)
         return [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
 
     return _fetch
@@ -823,6 +824,7 @@ def _check_direct_tamper_gate(
     mirror_root: Path | None,
     *,
     agile: AgileClient | None = None,
+    trusted_origin_author: str = "",
 ) -> tuple[dict | None, bool]:
     raw_tampered = find_gate_tamper_paths(patches)
     tampered, advisory_budget_edit = _filter_advisory_budget_tamper(
@@ -840,6 +842,7 @@ def _check_direct_tamper_gate(
             fetch_base_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, cmp_base, rel),
             fetch_head_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, head_sha, rel),
             fetch_handoffs=_agile_handoff_fetcher(agile),
+            trusted_origin_author=trusted_origin_author,
         )
         pclass = str(v3["policy_class"])
         summary = format_policy_gate_summary(
@@ -847,8 +850,7 @@ def _check_direct_tamper_gate(
             digest=str(v3["protected_blob_digest"]), reason=str(v3["reason"]), approved_by=str(v3["approved_by"]),
         )
         if v3["ok"]:
-            if pclass in ("B", "C"):
-                gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="success", title=f"Policy v3 Class {pclass} verified", summary=summary)
+            gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="success", title=f"Policy v3 Class {pclass} verified", summary=summary)
             return None, advisory_budget_edit
         gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="failure", title=f"Policy v3 Class {pclass} blocked", summary=summary)
         return {"ok": False, "approved": False, "reason": str(v3["reason"]), "policy_class": pclass, "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
@@ -1187,6 +1189,7 @@ def review_direct_pr(
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
     approved_destination_ref: str = DEFAULT_APPROVED_DESTINATION_REF,
     agile: AgileClient | None = None,
+    trusted_origin_author: str = "",
 ) -> dict:
     """Run a read-only bounded two-round cross-family review of a direct PR and stamp sov-qa/review."""
     clean_author = author_family.strip().lower()
@@ -1201,7 +1204,10 @@ def review_direct_pr(
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     patches = gh.list_pr_file_patches(owner, short, pr_number)
     files, policy_paths = _collect_policy_paths(patches)
-    blocked, advisory_budget_edit = _check_direct_tamper_gate(gh, owner, short, pr, head_sha, patches, mirror_root, agile=agile)
+    blocked, advisory_budget_edit = _check_direct_tamper_gate(
+        gh, owner, short, pr, head_sha, patches, mirror_root,
+        agile=agile, trusted_origin_author=trusted_origin_author,
+    )
     if blocked is not None:
         return blocked
 
@@ -1247,6 +1253,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--expected-head-sha", {"default": None}),
         ("--agile-url", {"default": "http://127.0.0.1:18780"}),
         ("--agile-token-file", {"default": ""}),
+        ("--origin-author", {"default": ""}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
@@ -1266,6 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
         review_profile=args.review_profile,
         expected_head_sha=args.expected_head_sha,
         agile=agile_client,
+        trusted_origin_author=args.origin_author,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("approved") else (2 if result.get("retryable") else 1)
