@@ -1,6 +1,7 @@
-"""Deterministic semantic classifier for protected-file PR deltas (no AI, fail closed)."""
+"""Deterministic semantic classifier & receipt verifier for protected-file PR deltas (no AI, fail closed)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import tomllib
 from collections.abc import Callable
@@ -11,12 +12,18 @@ DEFAULT_POLICY_PATH = Path(__file__).with_name("approval_policy.json")
 CLASS_RANK = {"A": 1, "B": 2, "C": 3}
 APPROVAL_MAP = {"A": "auto_pass", "B": "architect", "C": "owner"}
 ALLOWED_LEGACY_LIMIT_KEYS = ("max_src_lines", "max_test_lines")
+POLICY_RECEIPT_SCHEMA = "sov-qa.policy-approval/1"
+POLICY_RECEIPT_KEYS = frozenset({
+    "schema", "decision", "policy_class", "repo", "pr_number",
+    "head_sha", "base_sha", "protected_blob_digest", "reason",
+})
+ALLOWED_POLICY_DECIDERS = frozenset({"sovworks_architect"})
 
 
 def load_approval_policy(path: str | Path = DEFAULT_POLICY_PATH) -> dict[str, Any]:
     """Load and validate the machine-readable approval policy JSON."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+    if not isinstance(raw, dict) or raw.get("schema_version") not in (1, 2):
         raise ValueError("invalid_approval_policy_schema")
     ratio = raw.get("class_a_max_raise_ratio")
     if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0.0 < float(ratio) <= 1.0:
@@ -31,10 +38,9 @@ def _parse_toml(raw: str | None) -> tuple[dict[str, Any] | None, str | None]:
     if raw is None or not raw.strip():
         return None, "missing_evidence"
     try:
-        doc = tomllib.loads(raw)
+        return tomllib.loads(raw), None
     except (tomllib.TOMLDecodeError, ValueError):
         return None, "invalid_toml"
-    return doc, None
 
 
 def _modules_by_path(doc: dict[str, Any]) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
@@ -72,9 +78,7 @@ def classify_tach_delta(base_text: str | None, head_text: str | None) -> tuple[s
         if head_mods[mpath] != b_entry:
             return "C", f"tach_module_modified:{mpath}"
     added = sorted(set(head_mods) - set(base_mods))
-    if not added:
-        return "A", "tach_no_semantic_change"
-    return "A", f"tach_additive_modules:{len(added)}"
+    return ("A", f"tach_additive_modules:{len(added)}") if added else ("A", "tach_no_semantic_change")
 
 
 def _strip_allowed_limits(doc: dict[str, Any]) -> dict[str, Any]:
@@ -130,6 +134,30 @@ def classify_program_toml_delta(
     return worst, (";".join(reasons) if reasons else "program_toml_no_semantic_change")
 
 
+def _is_class_b_non_gate(norm: str, policy: dict[str, Any]) -> bool:
+    c_exact = set(policy.get("class_c_explicit_exact") or ())
+    c_pre = tuple(policy.get("class_c_explicit_prefixes") or ())
+    if norm in c_exact or any(norm.startswith(p) for p in c_pre):
+        return False
+    b_exact = set(policy.get("class_b_non_gate_exact") or ())
+    b_pre = tuple(policy.get("class_b_non_gate_prefixes") or ())
+    return norm in b_exact or any(norm.startswith(p) for p in b_pre)
+
+
+def _is_advisory_budget_add_only(base_text: str | None, head_text: str | None) -> bool:
+    """Allow strictly additive capability entries in sov_budget.toml under Class B without weakening rules."""
+    base_doc, base_err = _parse_toml(base_text)
+    head_doc, head_err = _parse_toml(head_text)
+    if base_err is not None or head_err is not None or base_doc is None or head_doc is None:
+        return False
+    if {k: v for k, v in base_doc.items() if k != "capabilities"} != {k: v for k, v in head_doc.items() if k != "capabilities"}:
+        return False
+    b_caps, h_caps = base_doc.get("capabilities"), head_doc.get("capabilities")
+    if not (isinstance(b_caps, list) and isinstance(h_caps, list)):
+        return False
+    return h_caps[: len(b_caps)] == b_caps and len(h_caps) > len(b_caps)
+
+
 def classify_one_protected_file(
     repo_slug: str,
     rel_path: str,
@@ -138,12 +166,18 @@ def classify_one_protected_file(
     fetch_head_file: Callable[[str], str | None],
     policy: dict[str, Any],
 ) -> tuple[str, str]:
-    """Classify one protected file; unknown protected paths always fail closed to Class C."""
+    """Classify one protected file; unknown or trust-root paths always fail closed to Class C."""
     norm = rel_path.strip().lstrip("/")
     if norm == "tach.toml":
         return classify_tach_delta(fetch_base_file(norm), fetch_head_file(norm))
     if norm == "sov-program.toml":
         return classify_program_toml_delta(repo_slug, fetch_base_file(norm), fetch_head_file(norm), policy)
+    if norm == "sov_budget.toml" and policy.get("schema_version", 1) >= 2:
+        if _is_advisory_budget_add_only(fetch_base_file(norm), fetch_head_file(norm)):
+            return "B", "advisory_budget_capability_added"
+        return "C", "owner_gated_budget_rule_changed"
+    if policy.get("schema_version", 1) >= 2 and _is_class_b_non_gate(norm, policy):
+        return "B", f"audited_non_gate_path:{norm}"
     return "C", f"owner_gated_protected_path:{norm}"
 
 
@@ -159,8 +193,7 @@ def classify_protected_pr(
     pol = policy if policy is not None else load_approval_policy()
     if not protected_files:
         return {"class": "A", "approval_required": "auto_pass", "reasons": ["no_protected_files"], "file_results": [], "strictest_file": ""}
-    worst = "A"
-    strictest_file = ""
+    worst, strictest_file = "A", ""
     file_results: list[dict[str, str]] = []
     reasons: list[str] = []
     for rel in protected_files:
@@ -168,12 +201,73 @@ def classify_protected_pr(
         file_results.append({"path": rel, "class": cls, "reason": reason})
         reasons.append(reason)
         if CLASS_RANK[cls] > CLASS_RANK[worst] or not strictest_file:
-            worst = cls
-            strictest_file = rel
-    return {
-        "class": worst,
-        "approval_required": APPROVAL_MAP[worst],
-        "reasons": reasons,
-        "file_results": file_results,
-        "strictest_file": strictest_file,
-    }
+            worst, strictest_file = cls, rel
+    return {"class": worst, "approval_required": APPROVAL_MAP[worst], "reasons": reasons, "file_results": file_results, "strictest_file": strictest_file}
+
+
+def compute_protected_blob_digest(entries: list[tuple[str, str, str]]) -> str:
+    """Compute canonical digest of (path, mode, blob_sha) tuples for content-bound reuse."""
+    ordered = sorted((str(p), str(m), str(b).lower()) for p, m, b in entries)
+    return hashlib.sha256(json.dumps(ordered, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _no_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate_json_key:{k}")
+        out[k] = v
+    return out
+
+
+def _check_policy_envelope(handoff_row: dict[str, Any], repo_slug: str, pr_number: int) -> str | None:
+    sender = str(handoff_row.get("sender_id") or "").strip()
+    if sender not in ALLOWED_POLICY_DECIDERS:
+        return f"untrusted_policy_decider:{sender or 'missing'}"
+    if str(handoff_row.get("recipient") or "").strip() != "sovworks-review":
+        return "policy_receipt_wrong_recipient"
+    if str(handoff_row.get("ref_id") or "").strip() != f"policy-approval:{repo_slug}#{pr_number}":
+        return "policy_receipt_wrong_ref_id"
+    return None
+
+
+def _check_policy_payload(
+    obj: dict[str, Any], repo_slug: str, pr_number: int,
+    head_sha: str, base_sha: str, expected_class: str, protected_blob_digest: str,
+) -> str | None:
+    if obj["schema"] != POLICY_RECEIPT_SCHEMA or obj["decision"] != "APPROVE":
+        return "policy_receipt_decision_invalid"
+    if obj["policy_class"] != expected_class or expected_class != "B":
+        return "policy_receipt_class_invalid"
+    if obj["repo"] != repo_slug or type(obj["pr_number"]) is not int or obj["pr_number"] != pr_number:
+        return "policy_receipt_target_mismatch"
+    if obj["head_sha"] != head_sha or obj["base_sha"] != base_sha or obj["protected_blob_digest"] != protected_blob_digest:
+        return "policy_receipt_ref_or_blob_mismatch"
+    return None
+
+
+def verify_policy_approval_receipt(
+    handoff_row: dict[str, Any],
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    expected_class: str,
+    protected_blob_digest: str,
+) -> tuple[bool, str]:
+    """Strictly verify an authenticated Agile receipt for Option 1 reviewer-App policy gate."""
+    if (env_err := _check_policy_envelope(handoff_row, repo_slug, pr_number)) is not None:
+        return False, env_err
+    body = str(handoff_row.get("body") or "")
+    if not body.startswith("{") or not body.endswith("}"):
+        return False, "policy_receipt_not_strict_json"
+    try:
+        obj = json.loads(body, object_pairs_hook=_no_dup_keys)
+    except ValueError as exc:
+        return False, f"policy_receipt_invalid_json:{exc}"
+    if not isinstance(obj, dict) or set(obj) != POLICY_RECEIPT_KEYS:
+        return False, "policy_receipt_keys_mismatch"
+    if (pay_err := _check_policy_payload(obj, repo_slug, pr_number, head_sha, base_sha, expected_class, protected_blob_digest)) is not None:
+        return False, pay_err
+    return True, "ok"

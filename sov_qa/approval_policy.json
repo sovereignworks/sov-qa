@@ -1,6 +1,14 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "class_a_max_raise_ratio": 0.25,
+  "signoff_transport": {
+    "mode": "existing_reviewer_app_agile_receipt",
+    "app_id": 6105695,
+    "check_name": "sov-qa/policy-gate",
+    "receipt_schema": "sov-qa.policy-approval/1",
+    "recipient": "sovworks-review",
+    "ref_id_prefix": "policy-approval:"
+  },
   "legacy_ceilings": {
     "sovereignworks/sov-canary": {
       "max_src_lines": 1000,
@@ -11,6 +19,42 @@
       "max_test_lines": 2500
     }
   },
+  "class_b_non_gate_exact": [
+    "sov_qa/audit_run.py",
+    "sov_qa/audit_smells.py"
+  ],
+  "class_b_non_gate_prefixes": [
+    "docs/"
+  ],
+  "class_c_explicit_prefixes": [
+    ".github/",
+    ".sovworks/",
+    ".sov-qa/",
+    "skills/",
+    "rules/",
+    "governance_pack/",
+    "review_pack/"
+  ],
+  "class_c_explicit_exact": [
+    "CODEOWNERS",
+    "docs/CODEOWNERS",
+    "AGENTS.md",
+    "sov_qa/approval_policy.json",
+    "sov_qa/approval_gate.py",
+    "sov_qa/policy.py",
+    "sov_qa/review.py",
+    "sov_qa/review_direct.py",
+    "sov_qa/adjudication.py",
+    "sov_qa/base_revalidation.py",
+    "sov_qa/routine_pr.py",
+    "sov_qa/http_util.py",
+    "sov_qa/quality_gate.py",
+    "sov_qa/ship.py",
+    "sov_qa/author.py",
+    "sov_qa/loop.py",
+    "sov_qa/oracle.py",
+    "scripts/quality_gate.py"
+  ],
   "approval_labels": {
     "A": "auto_pass",
     "B": "architect",
@@ -18,7 +62,8 @@
   },
   "notes": [
     "Self-protected: edits to approval_policy.json or approval_gate.py are always Class C (owner).",
-    "No rolling cap inflation: ceilings are fixed per repo until owner approves a new ceiling.",
+    "No broad exemptions for .github/workflows/*, AGENTS.md, or authority-altering adapters.",
+    "Content-hash approval reuse preserves unrevoked same-PR owner approvals on unchanged path/mode/blob + same base.",
     "Strictest change across all protected files in a PR wins (C > B > A)."
   ]
 }

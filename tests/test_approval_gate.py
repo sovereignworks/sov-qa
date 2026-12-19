@@ -7,7 +7,9 @@ from sov_qa.approval_gate import (
     classify_program_toml_delta,
     classify_protected_pr,
     classify_tach_delta,
+    compute_protected_blob_digest,
     load_approval_policy,
+    verify_policy_approval_receipt,
 )
 
 _TACH_BASE = (
@@ -80,12 +82,40 @@ class TestApprovalGate(unittest.TestCase):
         )
         self.assertEqual((res_ac["class"], res_ac["approval_required"]), ("C", "owner"))
         # Self-protection: policy & gate files always Class C.
-        for self_file in ("sov_qa/approval_policy.json", "sov_qa/approval_gate.py", ".github/workflows/ci.yml"):
+        for self_file in ("sov_qa/approval_policy.json", "sov_qa/approval_gate.py", ".github/workflows/ci.yml", "AGENTS.md"):
             r = classify_protected_pr(
                 repo_slug="sovereignworks/sov-qa", protected_files=[self_file],
                 fetch_base_file=base.get, fetch_head_file=head.get, policy=self.policy,
             )
             self.assertEqual((r["class"], r["approval_required"]), ("C", "owner"))
+
+    def test_v2_non_gate_budget_capability_and_strict_policy_receipt(self) -> None:
+        import json
+
+        # Audited read-only report & docs -> Class B; authority-altering files stay C.
+        r_doc = classify_protected_pr(repo_slug="sovereignworks/sov-qa", protected_files=["docs/note.md", "sov_qa/audit_smells.py"], fetch_base_file=lambda _: "", fetch_head_file=lambda _: "", policy=self.policy)
+        self.assertEqual((r_doc["class"], r_doc["approval_required"]), ("B", "architect"))
+
+        # Additive sov_budget.toml capability -> Class B; editing cap/control -> Class C.
+        bud_base = 'schema_version = 1\nmax_file_statements = 260\ncapabilities = [{id = "a", note = "a"}]\n'
+        bud_add = bud_base.replace('[{id = "a", note = "a"}]', '[{id = "a", note = "a"}, {id = "b", note = "b"}]')
+        bud_loosen = bud_add.replace("260", "400")
+        self.assertEqual(classify_protected_pr(repo_slug="sovereignworks/sov-workflow", protected_files=["sov_budget.toml"], fetch_base_file=lambda _: bud_base, fetch_head_file=lambda _: bud_add, policy=self.policy)["class"], "B")
+        self.assertEqual(classify_protected_pr(repo_slug="sovereignworks/sov-workflow", protected_files=["sov_budget.toml"], fetch_base_file=lambda _: bud_base, fetch_head_file=lambda _: bud_loosen, policy=self.policy)["class"], "C")
+
+        # Strict-JSON policy approval receipt verification (Option 1 reviewer App).
+        digest = compute_protected_blob_digest([("sov-program.toml", "100644", "a" * 40)])
+        payload = {
+            "schema": "sov-qa.policy-approval/1", "decision": "APPROVE", "policy_class": "B",
+            "repo": "sovereignworks/sov-canary", "pr_number": 36,
+            "head_sha": "1" * 40, "base_sha": "2" * 40,
+            "protected_blob_digest": digest, "reason": "within_ceiling",
+        }
+        row = {"sender_id": "sovworks_architect", "recipient": "sovworks-review", "ref_id": "policy-approval:sovereignworks/sov-canary#36", "body": json.dumps(payload, separators=(",", ":"))}
+        self.assertEqual(verify_policy_approval_receipt(row, repo_slug="sovereignworks/sov-canary", pr_number=36, head_sha="1" * 40, base_sha="2" * 40, expected_class="B", protected_blob_digest=digest), (True, "ok"))
+        self.assertFalse(verify_policy_approval_receipt({**row, "sender_id": "neon"}, repo_slug="sovereignworks/sov-canary", pr_number=36, head_sha="1" * 40, base_sha="2" * 40, expected_class="B", protected_blob_digest=digest)[0])
+        self.assertFalse(verify_policy_approval_receipt({**row, "body": "DO NOT " + row["body"]}, repo_slug="sovereignworks/sov-canary", pr_number=36, head_sha="1" * 40, base_sha="2" * 40, expected_class="B", protected_blob_digest=digest)[0])
+        self.assertFalse(verify_policy_approval_receipt(row, repo_slug="sovereignworks/sov-canary", pr_number=36, head_sha="1" * 40, base_sha="2" * 40, expected_class="C", protected_blob_digest=digest)[0])
 
 
 if __name__ == "__main__":
