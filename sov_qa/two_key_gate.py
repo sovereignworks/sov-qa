@@ -1,0 +1,312 @@
+"""Offline candidate verifier for paired two-key approval + 24h cooling-off (NOT active; no authority grant)."""
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+TWO_KEY_SCHEMA = "sov-qa.two-key-approval/1"
+TWO_KEY_RECEIPT_KEYS = frozenset({
+    "schema", "decision", "role", "repo", "pr_number",
+    "head_sha", "base_sha", "protected_blob_digest", "signed_at", "reason",
+})
+DEFAULT_PRIMARY_DECIDERS = frozenset({"sovworks_architect"})
+DEFAULT_SECONDARY_DECIDERS = frozenset({"hq", "helm"})
+COOLING_OFF_WINDOW = timedelta(hours=24)
+MAX_CLOCK_SKEW = timedelta(seconds=60)
+TRUST_ROOT_EXACT = frozenset({
+    "sov_qa/approval_policy.json",
+    "sov_qa/approval_gate.py",
+    "sov_qa/two_key_gate.py",
+    "sov_qa/policy.py",
+    "sov_qa/ast_metrics.py",
+    "sov_qa/review_direct.py",
+    "sov_qa/adjudication.py",
+    "sov_qa/base_revalidation.py",
+})
+TRUST_ROOT_PREFIXES = (".github/",)
+
+
+def is_trust_root_change(protected_files: Iterable[str]) -> bool:
+    """Return True if any changed file is part of the policy/gate/verifier trust root."""
+    for rel in protected_files:
+        norm = str(rel or "").strip().lstrip("/")
+        if norm in TRUST_ROOT_EXACT or any(norm.startswith(p) for p in TRUST_ROOT_PREFIXES):
+            return True
+    return False
+
+
+def _no_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate_json_key:{k}")
+        out[k] = v
+    return out
+
+
+def _parse_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _check_envelope(row: dict[str, Any], repo_slug: str, pr_number: int) -> tuple[str | None, str | None]:
+    sender = str(row.get("sender_id") or "").strip().lower()
+    if not sender:
+        return None, "missing_sender"
+    if str(row.get("recipient") or "").strip() != "sovworks-review":
+        return None, "wrong_recipient"
+    if str(row.get("ref_id") or "").strip() != f"two-key:{repo_slug}#{pr_number}":
+        return None, "wrong_ref_id"
+    return sender, None
+
+
+def _parse_envelope_and_payload(
+    row: dict[str, Any],
+    *,
+    repo_slug: str,
+    pr_number: int,
+) -> tuple[dict[str, Any] | None, str | None, datetime | None, str | None]:
+    sender, env_err = _check_envelope(row, repo_slug, pr_number)
+    if env_err is not None or sender is None:
+        return None, None, None, env_err
+    body = str(row.get("body") or "")
+    if not body.startswith("{") or not body.endswith("}"):
+        return None, None, None, "not_strict_json"
+    try:
+        obj = json.loads(body, object_pairs_hook=_no_dup_keys)
+    except ValueError as exc:
+        return None, None, None, f"invalid_json:{exc}"
+    if not isinstance(obj, dict) or set(obj) != TWO_KEY_RECEIPT_KEYS or obj["schema"] != TWO_KEY_SCHEMA:
+        return None, None, None, "schema_or_keys_mismatch"
+    if obj["repo"] != repo_slug or type(obj["pr_number"]) is not int or obj["pr_number"] != pr_number:
+        return None, None, None, "target_mismatch"
+    ts = _parse_utc(obj["signed_at"])
+    return (obj, sender, ts, None) if ts is not None else (None, None, None, "invalid_signed_at")
+
+
+def _check_binding_and_time(
+    obj: dict[str, Any],
+    ts: datetime,
+    *,
+    head_sha: str,
+    base_sha: str,
+    protected_blob_digest: str,
+    now_utc: datetime,
+) -> str | None:
+    if ts > now_utc + MAX_CLOCK_SKEW:
+        return "future_signed_at"
+    if obj["base_sha"] != base_sha:
+        return "stale_base_sha"
+    if obj["head_sha"] != head_sha:
+        return "head_sha_mismatch"
+    if obj["protected_blob_digest"] != protected_blob_digest:
+        return "protected_blob_digest_mismatch"
+    return None
+
+
+def _check_revocations(
+    rows: Iterable[dict[str, Any]],
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    protected_blob_digest: str,
+    allowed_revokers: frozenset[str],
+    now_utc: datetime,
+) -> str | None:
+    for row in rows:
+        obj, sender, ts, err = _parse_envelope_and_payload(row, repo_slug=repo_slug, pr_number=pr_number)
+        if err is not None or obj is None or sender is None or ts is None:
+            continue
+        if obj["decision"] != "REVOKE" or sender not in allowed_revokers:
+            continue
+        if ts > now_utc + MAX_CLOCK_SKEW:
+            continue
+        if obj["head_sha"] == head_sha and obj["base_sha"] == base_sha and obj["protected_blob_digest"] == protected_blob_digest:
+            return f"revoked_by:{sender}"
+    return None
+
+
+def _record_role_approval(
+    role: Any,
+    sender: str,
+    ts: datetime,
+    *,
+    primaries: dict[str, datetime],
+    secondaries: dict[str, datetime],
+    allowed_primary: frozenset[str],
+    allowed_secondary: frozenset[str],
+) -> str | None:
+    if role == "primary" and sender in allowed_primary:
+        primaries[sender] = max(ts, primaries.get(sender, ts))
+        return None
+    if role == "secondary" and sender in allowed_secondary:
+        secondaries[sender] = max(ts, secondaries.get(sender, ts))
+        return None
+    return f"untrusted_role_or_sender:{role}:{sender}"
+
+
+def _extract_valid_approvals(
+    rows: Iterable[dict[str, Any]],
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    protected_blob_digest: str,
+    pr_author: str,
+    allowed_primary: frozenset[str],
+    allowed_secondary: frozenset[str],
+    now_utc: datetime,
+) -> tuple[dict[str, datetime], dict[str, datetime], list[str]]:
+    primaries: dict[str, datetime] = {}
+    secondaries: dict[str, datetime] = {}
+    rejections: list[str] = []
+    for row in rows:
+        obj, sender, ts, err = _parse_envelope_and_payload(row, repo_slug=repo_slug, pr_number=pr_number)
+        if err is not None or obj is None or sender is None or ts is None:
+            rejections.append(err or "invalid_receipt")
+            continue
+        if obj["decision"] != "APPROVE":
+            continue
+        bind_err = _check_binding_and_time(
+            obj, ts, head_sha=head_sha, base_sha=base_sha,
+            protected_blob_digest=protected_blob_digest, now_utc=now_utc,
+        )
+        if bind_err is not None:
+            rejections.append(bind_err)
+            continue
+        if sender == pr_author:
+            rejections.append(f"author_cannot_approve:{sender}")
+            continue
+        role_err = _record_role_approval(
+            obj["role"], sender, ts, primaries=primaries, secondaries=secondaries,
+            allowed_primary=allowed_primary, allowed_secondary=allowed_secondary,
+        )
+        if role_err is not None:
+            rejections.append(role_err)
+    return primaries, secondaries, rejections
+
+
+def verify_two_key_approval(
+    rows: Iterable[dict[str, Any]],
+    *,
+    repo_slug: str,
+    pr_number: int,
+    pr_author_id: str,
+    head_sha: str,
+    base_sha: str,
+    protected_blob_digest: str,
+    is_trust_root: bool,
+    now_utc: datetime,
+    allowed_primary: frozenset[str] = DEFAULT_PRIMARY_DECIDERS,
+    allowed_secondary: frozenset[str] = DEFAULT_SECONDARY_DECIDERS,
+    cooling_off: timedelta = COOLING_OFF_WINDOW,
+) -> tuple[bool, str]:
+    """Verify paired distinct non-author receipts, revocation, stale base, and 24h trust-root cooling-off."""
+    author = str(pr_author_id or "").strip().lower()
+    if not author:
+        return False, "missing_pr_author_id"
+    if now_utc.tzinfo is None:
+        return False, "naive_now_utc"
+    now = now_utc.astimezone(UTC)
+    row_list = list(rows)
+    if (rev_err := _check_revocations(
+        row_list, repo_slug=repo_slug, pr_number=pr_number,
+        head_sha=head_sha, base_sha=base_sha,
+        protected_blob_digest=protected_blob_digest,
+        allowed_revokers=allowed_primary | allowed_secondary,
+        now_utc=now,
+    )) is not None:
+        return False, rev_err
+    primaries, secondaries, rejections = _extract_valid_approvals(
+        row_list, repo_slug=repo_slug, pr_number=pr_number,
+        head_sha=head_sha, base_sha=base_sha,
+        protected_blob_digest=protected_blob_digest, pr_author=author,
+        allowed_primary=allowed_primary, allowed_secondary=allowed_secondary,
+        now_utc=now,
+    )
+    pair = _pick_earliest_distinct_pair(primaries, secondaries)
+    if pair is None:
+        return False, f"missing_distinct_pair:{','.join(sorted(set(rejections))) or 'insufficient_receipts'}"
+    later_ts = pair[2]
+    if is_trust_root:
+        unlock_at = later_ts + cooling_off
+        if now < unlock_at:
+            remaining = int((unlock_at - now).total_seconds())
+            return False, f"cooling_off_active:{remaining}s"
+    return True, f"ok:{pair[0]}+{pair[1]}"
+
+
+def _pick_earliest_distinct_pair(
+    primaries: dict[str, datetime],
+    secondaries: dict[str, datetime],
+) -> tuple[str, str, datetime] | None:
+    best: tuple[str, str, datetime] | None = None
+    for p_sender, p_ts in primaries.items():
+        for s_sender, s_ts in secondaries.items():
+            if p_sender == s_sender:
+                continue
+            later = max(p_ts, s_ts)
+            if best is None or later < best[2]:
+                best = (p_sender, s_sender, later)
+    return best
+
+
+def find_ci_dependency_cycles(job_needs: dict[str, list[str]]) -> list[str]:
+    """Return sorted job names participating in any dependency cycle (empty means acyclic DAG)."""
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    cyclic: set[str] = set()
+
+    def dfs(node: str) -> None:
+        if node in visited:
+            return
+        if node in visiting:
+            cyclic.add(node)
+            return
+        visiting.add(node)
+        for dep in job_needs.get(node, ()):
+            dfs(dep)
+            if dep in cyclic:
+                cyclic.add(node)
+        visiting.remove(node)
+        visited.add(node)
+
+    for job in sorted(job_needs):
+        dfs(job)
+    return sorted(cyclic)
+
+
+def evaluate_merge_readiness(
+    *,
+    required_checks: tuple[str, ...],
+    check_conclusions: dict[str, str],
+    direct_review_ok: bool,
+    policy_gate_ok: bool,
+) -> tuple[bool, str]:
+    """Fail closed unless every required check is success AND review + policy gate agree."""
+    if not required_checks:
+        return False, "no_required_checks_configured"
+    for name in required_checks:
+        status = str(check_conclusions.get(name) or "missing").strip().lower()
+        if status != "success":
+            return False, f"required_check_not_success:{name}:{status}"
+    if not direct_review_ok:
+        return False, "direct_review_not_green"
+    if not policy_gate_ok:
+        return False, "policy_gate_not_green"
+    return True, "ready"
