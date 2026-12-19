@@ -291,6 +291,7 @@ def _check_protected_gate(
             fetch_base_file=lambda rel: _blob(base_sha, rel),
             fetch_head_file=lambda rel: _blob(head_sha, rel),
             fetch_handoffs=_routine_handoff_fetcher(agile),
+            trusted_origin_author=target.engineering_owner,
         )
         if v3["ok"]:
             return protected, str(v3["approved_by"]), None

@@ -15,6 +15,14 @@ DEFAULT_PRIMARY_DECIDERS = frozenset({"sovworks_architect"})
 DEFAULT_SECONDARY_DECIDERS = frozenset({"hq", "helm"})
 COOLING_OFF_WINDOW = timedelta(hours=24)
 MAX_CLOCK_SKEW = timedelta(seconds=60)
+MIN_PLAUSIBLE_UTC = datetime(2020, 1, 1, tzinfo=UTC)
+BOT_SUBMITTER_LOGINS = frozenset({
+    "sovworks-builder[bot]",
+    "sovworks-builder",
+    "github-actions[bot]",
+    "dependabot[bot]",
+    "renovate[bot]",
+})
 TRUST_ROOT_EXACT = frozenset({
     "sov_qa/approval_policy.json",
     "sov_qa/approval_gate.py",
@@ -72,11 +80,30 @@ def _check_envelope(row: dict[str, Any], repo_slug: str, pr_number: int) -> tupl
     return sender, None
 
 
+def resolve_actual_author_principal(github_login: str, *, trusted_origin_author: str = "") -> str:
+    """Resolve real non-bot author principal; bot submissions fail closed without trusted assignment origin."""
+    origin = str(trusted_origin_author or "").strip().lower()
+    if origin:
+        return "" if origin in BOT_SUBMITTER_LOGINS else origin
+    login = str(github_login or "").strip().lower()
+    if not login or login in BOT_SUBMITTER_LOGINS:
+        return ""
+    return login
+
+
+def _parse_server_created_at(row: dict[str, Any], now_utc: datetime) -> datetime | None:
+    ts = _parse_utc(row.get("created_at"))
+    if ts is None or ts < MIN_PLAUSIBLE_UTC or ts > now_utc + MAX_CLOCK_SKEW:
+        return None
+    return ts
+
+
 def _parse_envelope_and_payload(
     row: dict[str, Any],
     *,
     repo_slug: str,
     pr_number: int,
+    now_utc: datetime,
 ) -> tuple[dict[str, Any] | None, str | None, datetime | None, str | None]:
     sender, env_err = _check_envelope(row, repo_slug, pr_number)
     if env_err is not None or sender is None:
@@ -92,8 +119,9 @@ def _parse_envelope_and_payload(
         return None, None, None, "schema_or_keys_mismatch"
     if obj["repo"] != repo_slug or type(obj["pr_number"]) is not int or obj["pr_number"] != pr_number:
         return None, None, None, "target_mismatch"
-    ts = _parse_utc(obj["signed_at"])
-    return (obj, sender, ts, None) if ts is not None else (None, None, None, "invalid_signed_at")
+    # Authoritative timestamp is server-recorded created_at ONLY; payload signed_at is ignored for cooldown/ordering.
+    server_ts = _parse_server_created_at(row, now_utc)
+    return (obj, sender, server_ts, None) if server_ts is not None else (None, None, None, "invalid_server_created_at")
 
 
 def _check_binding_and_time(
@@ -116,7 +144,7 @@ def _check_binding_and_time(
     return None
 
 
-def _check_revocations(
+def _collect_latest_revocations(
     rows: Iterable[dict[str, Any]],
     *,
     repo_slug: str,
@@ -126,18 +154,31 @@ def _check_revocations(
     protected_blob_digest: str,
     allowed_revokers: frozenset[str],
     now_utc: datetime,
-) -> str | None:
+) -> dict[str, datetime]:
+    latest_rev: dict[str, datetime] = {}
     for row in rows:
-        obj, sender, ts, err = _parse_envelope_and_payload(row, repo_slug=repo_slug, pr_number=pr_number)
+        obj, sender, ts, err = _parse_envelope_and_payload(row, repo_slug=repo_slug, pr_number=pr_number, now_utc=now_utc)
         if err is not None or obj is None or sender is None or ts is None:
             continue
         if obj["decision"] != "REVOKE" or sender not in allowed_revokers:
             continue
-        if ts > now_utc + MAX_CLOCK_SKEW:
-            continue
         if obj["head_sha"] == head_sha and obj["base_sha"] == base_sha and obj["protected_blob_digest"] == protected_blob_digest:
-            return f"revoked_by:{sender}"
-    return None
+            latest_rev[sender] = max(ts, latest_rev.get(sender, ts))
+    return latest_rev
+
+
+def _filter_revoked_approvals(
+    approvals: dict[str, datetime], latest_rev: dict[str, datetime],
+) -> tuple[dict[str, datetime], list[str]]:
+    active: dict[str, datetime] = {}
+    revoked: list[str] = []
+    for sender, app_ts in approvals.items():
+        rev_ts = latest_rev.get(sender)
+        if rev_ts is not None and rev_ts >= app_ts:
+            revoked.append(f"revoked_by:{sender}")
+        else:
+            active[sender] = app_ts
+    return active, revoked
 
 
 def _record_role_approval(
@@ -176,7 +217,7 @@ def _extract_valid_approvals(
     secondaries: dict[str, datetime] = {}
     rejections: list[str] = []
     for row in rows:
-        obj, sender, ts, err = _parse_envelope_and_payload(row, repo_slug=repo_slug, pr_number=pr_number)
+        obj, sender, ts, err = _parse_envelope_and_payload(row, repo_slug=repo_slug, pr_number=pr_number, now_utc=now_utc)
         if err is not None or obj is None or sender is None or ts is None:
             rejections.append(err or "invalid_receipt")
             continue
@@ -212,26 +253,26 @@ def verify_two_key_approval(
     protected_blob_digest: str,
     is_trust_root: bool,
     now_utc: datetime,
+    trusted_origin_author: str = "",
     allowed_primary: frozenset[str] = DEFAULT_PRIMARY_DECIDERS,
     allowed_secondary: frozenset[str] = DEFAULT_SECONDARY_DECIDERS,
     cooling_off: timedelta = COOLING_OFF_WINDOW,
 ) -> tuple[bool, str]:
-    """Verify paired distinct non-author receipts, revocation, stale base, and 24h trust-root cooling-off."""
-    author = str(pr_author_id or "").strip().lower()
+    """Verify paired distinct non-author receipts using server created_at, server-ordered revocations, and 24h cooling-off."""
+    author = resolve_actual_author_principal(pr_author_id, trusted_origin_author=trusted_origin_author)
     if not author:
-        return False, "missing_pr_author_id"
+        return False, "missing_or_bot_pr_author_id"
     if now_utc.tzinfo is None:
         return False, "naive_now_utc"
     now = now_utc.astimezone(UTC)
     row_list = list(rows)
-    if (rev_err := _check_revocations(
+    latest_rev = _collect_latest_revocations(
         row_list, repo_slug=repo_slug, pr_number=pr_number,
         head_sha=head_sha, base_sha=base_sha,
         protected_blob_digest=protected_blob_digest,
         allowed_revokers=allowed_primary | allowed_secondary,
         now_utc=now,
-    )) is not None:
-        return False, rev_err
+    )
     primaries, secondaries, rejections = _extract_valid_approvals(
         row_list, repo_slug=repo_slug, pr_number=pr_number,
         head_sha=head_sha, base_sha=base_sha,
@@ -239,9 +280,12 @@ def verify_two_key_approval(
         allowed_primary=allowed_primary, allowed_secondary=allowed_secondary,
         now_utc=now,
     )
+    primaries, rev_p = _filter_revoked_approvals(primaries, latest_rev)
+    secondaries, rev_s = _filter_revoked_approvals(secondaries, latest_rev)
     pair = _pick_earliest_distinct_pair(primaries, secondaries)
     if pair is None:
-        return False, f"missing_distinct_pair:{','.join(sorted(set(rejections))) or 'insufficient_receipts'}"
+        all_reasons = sorted(set(rev_p + rev_s + rejections))
+        return False, f"missing_distinct_pair:{','.join(all_reasons) or 'insufficient_receipts'}"
     later_ts = pair[2]
     if is_trust_root:
         unlock_at = later_ts + cooling_off

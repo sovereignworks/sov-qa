@@ -430,6 +430,7 @@ def evaluate_v3_policy_gate(
     fetch_base_file: Callable[[str], str | None],
     fetch_head_file: Callable[[str], str | None],
     fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
+    trusted_origin_author: str = "",
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -467,6 +468,7 @@ def evaluate_v3_policy_gate(
         rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=pr_author_id,
         head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
         is_trust_root=bool(base_out["trust_root"]), now_utc=now_utc or datetime.now(UTC),
+        trusted_origin_author=trusted_origin_author,
         allowed_primary=prim, allowed_secondary=sec, cooling_off=cool,
     )
     return {**base_out, "ok": ok, "reason": msg, "approved_by": msg.split(":", 1)[1] if ok and ":" in msg else ""}

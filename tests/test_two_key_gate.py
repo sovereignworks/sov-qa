@@ -32,8 +32,10 @@ def _row(
     base_sha: str = BASE_1,
     digest: str = DIG_1,
     signed_at: datetime = T0,
+    server_created_at: datetime | None = None,
     recipient: str = "sovworks-review",
 ) -> dict[str, object]:
+    srv = signed_at if server_created_at is None else server_created_at
     payload = {
         "schema": "sov-qa.two-key-approval/1",
         "decision": decision,
@@ -50,6 +52,7 @@ def _row(
         "sender_id": sender,
         "recipient": recipient,
         "ref_id": f"two-key:{REPO}#{PR}",
+        "created_at": srv.isoformat().replace("+00:00", "Z"),
         "body": json.dumps(payload, separators=(",", ":")),
     }
 
@@ -168,7 +171,7 @@ class TestTwoKeyGate(unittest.TestCase):
             head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
             is_trust_root=True, now_utc=T0 + timedelta(hours=48),
         )
-        self.assertEqual((ok_rev, msg_rev), (False, "revoked_by:hq"))
+        self.assertEqual((ok_rev, msg_rev), (False, "missing_distinct_pair:revoked_by:hq"))
 
         # Untrusted revocation is ignored (cannot DoS valid approvals).
         fake_revoke = rows + [_row("random_user", "secondary", decision="REVOKE", signed_at=T0 + timedelta(hours=2))]
@@ -285,6 +288,65 @@ class TestTwoKeyGate(unittest.TestCase):
             resolve_sha=lambda _p, r: r, checks_override=[good_chk],
         )
         self.assertTrue(ci_ok["ok"])
+
+    def test_server_created_at_backdate_revocation_order_and_bot_origin(self) -> None:
+        # Backdated payload signed_at (48h earlier) CANNOT shorten 24h cooling-off from server created_at.
+        backdated = [
+            _row("sovworks_architect", "primary", signed_at=T0 - timedelta(hours=48), server_created_at=T0),
+            _row("hq", "secondary", signed_at=T0 - timedelta(hours=48), server_created_at=T0 + timedelta(hours=2)),
+        ]
+        ok_bd, msg_bd = verify_two_key_approval(
+            backdated, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=True, now_utc=T0 + timedelta(hours=25),
+        )
+        self.assertEqual((ok_bd, msg_bd), (False, "cooling_off_active:3600s"))
+
+        # Missing / implausible server created_at fails closed.
+        missing_ts = [{k: v for k, v in r.items() if k != "created_at"} for r in backdated]
+        self.assertFalse(verify_two_key_approval(
+            missing_ts, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=False, now_utc=T0 + timedelta(hours=3),
+        )[0])
+
+        # Same-timestamp tie: REVOKE wins; strictly later server re-APPROVE restarts 24h clock.
+        tie_rows = backdated + [_row("hq", "secondary", decision="REVOKE", server_created_at=T0 + timedelta(hours=2))]
+        self.assertFalse(verify_two_key_approval(
+            tie_rows, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=True, now_utc=T0 + timedelta(hours=48),
+        )[0])
+        reapproved = tie_rows + [_row("hq", "secondary", decision="APPROVE", server_created_at=T0 + timedelta(hours=4))]
+        self.assertEqual(
+            verify_two_key_approval(
+                reapproved, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+                head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+                is_trust_root=True, now_utc=T0 + timedelta(hours=27),
+            ),
+            (False, "cooling_off_active:3600s"),
+        )
+        self.assertTrue(verify_two_key_approval(
+            reapproved, repo_slug=REPO, pr_number=PR, pr_author_id="neon",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=True, now_utc=T0 + timedelta(hours=28),
+        )[0])
+
+        # builder[bot] fails closed without trusted_origin_author; trusted origin blocks self-approval.
+        self.assertEqual(
+            verify_two_key_approval(
+                backdated, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
+                head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+                is_trust_root=False, now_utc=T0 + timedelta(hours=3),
+            ),
+            (False, "missing_or_bot_pr_author_id"),
+        )
+        self.assertFalse(verify_two_key_approval(
+            backdated, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
+            trusted_origin_author="hq",
+            head_sha=HEAD_1, base_sha=BASE_1, protected_blob_digest=DIG_1,
+            is_trust_root=False, now_utc=T0 + timedelta(hours=3),
+        )[0])
 
 
 if __name__ == "__main__":
