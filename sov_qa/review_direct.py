@@ -1232,7 +1232,7 @@ def review_direct_pr(
             "ok": False, "approved": False, "reason": "stale_head_evidence",
             "repo": full_repo, "pr_number": pr_number, "task_key": resolved_tk,
             "head_sha": head_sha, "expected_head_sha": validate_sha(expected_head_sha),
-            "retryable": True, "stop_automatic_calls": False, "model_calls": 0, "seats": [],
+            "retryable": True, "stop_automatic_calls": True, "model_calls": 0, "seats": [],
         }
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     patches = gh.list_pr_file_patches(owner, short, pr_number)
