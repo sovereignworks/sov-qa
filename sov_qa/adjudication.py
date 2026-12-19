@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +30,13 @@ from .review import (
 )
 
 ALLOWED_ADJUDICATORS = frozenset({"sovworks_architect"})
+ADJUDICATION_RECIPIENT = "sovworks-review"
+RECEIPT_SCHEMA = "sov-qa.adjudication/1"
+RECEIPT_KEYS = frozenset({
+    "schema", "verdict", "repo", "pr_number", "task_key",
+    "head_sha", "tree_sha", "base_sha", "parent_sha",
+    "expected_prior_round_sha", "no_new_findings",
+})
 HOLD_LABELS = frozenset({"hold", "do-not-merge", "wip", "needs-human-decision", "blocked"})
 DISPOSITION_SCHEMA_VERSION = 1
 TRUSTED_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
@@ -115,38 +121,79 @@ def _validate_disposition_shape(disp: Any) -> tuple[dict[str, Any] | None, str |
     }, None
 
 
-def _verify_handoff_body_refs(body: str, full_repo: str, pr_number: int, parsed: dict[str, Any]) -> str | None:
-    if not re.search(r"\bAPPROVE\b", body):
-        return "handoff_missing_approve_verdict"
-    if not re.search(rf"{re.escape(full_repo)}\s+#?{pr_number}\b", body):
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"duplicate_json_key:{key}")
+        out[key] = val
+    return out
+
+
+def _adjudication_ref_id(full_repo: str, pr_number: int) -> str:
+    return f"adjudication:{full_repo}#{pr_number}"
+
+
+def _parse_strict_receipt_json(body: str) -> tuple[dict[str, Any] | None, str | None]:
+    if not body or not body.startswith("{") or not body.endswith("}"):
+        return None, "handoff_body_not_strict_json"
+    try:
+        obj = json.loads(body, object_pairs_hook=_no_duplicate_keys)
+    except ValueError as exc:
+        return None, f"handoff_body_invalid_json:{exc}"
+    if not isinstance(obj, dict) or set(obj) != RECEIPT_KEYS:
+        return None, "handoff_receipt_keys_mismatch"
+    return obj, None
+
+
+def _verify_receipt_fields(obj: dict[str, Any], full_repo: str, pr_number: int, resolved_tk: str, parsed: dict[str, Any]) -> str | None:
+    if obj["schema"] != RECEIPT_SCHEMA or obj["verdict"] != "APPROVE":
+        return "handoff_receipt_verdict_invalid"
+    if obj["no_new_findings"] is not True:
+        return "handoff_receipt_new_findings_open"
+    if obj["repo"] != full_repo or type(obj["pr_number"]) is not int or obj["pr_number"] != pr_number:
         return "handoff_body_target_mismatch"
-    low = body.lower()
-    for field in ("head_sha", "tree_sha", "base_sha", "parent_sha"):
-        if not re.search(rf"\b{re.escape(parsed[field])}\b", low):
+    if obj["task_key"] != resolved_tk:
+        return "handoff_receipt_task_key_mismatch"
+    for field in ("head_sha", "tree_sha", "base_sha", "parent_sha", "expected_prior_round_sha"):
+        if obj[field] != parsed[field]:
             return f"handoff_body_ref_mismatch:{field}"
     return None
 
 
+def _check_handoff_envelope(match: dict[str, Any] | None, ref_id: str, adjudicator: str) -> str | None:
+    if match is None:
+        return "disposition_handoff_not_found"
+    sender = str(match.get("sender_id") or "").strip()
+    if sender not in ALLOWED_ADJUDICATORS or sender != adjudicator:
+        return f"untrusted_handoff_sender:{sender or 'missing'}"
+    if str(match.get("recipient") or "").strip() != ADJUDICATION_RECIPIENT or str(match.get("ref_id") or "").strip() != ref_id:
+        return "handoff_envelope_mismatch"
+    return None
+
+
 def _verify_handoff_provenance(
-    agile: AgileClient | None, full_repo: str, pr_number: int, parsed: dict[str, Any],
+    agile: AgileClient | None, full_repo: str, pr_number: int, resolved_tk: str, parsed: dict[str, Any],
 ) -> tuple[str, str | None]:
-    """Fetch handoff directly from authenticated sov-agile and bind sender, verdict, target, and exact SHAs."""
+    """Fetch handoff via per-PR scoped lookup from sov-agile and require strict machine JSON receipt."""
     if agile is None:
         return "", "disposition_provenance_unverified"
+    ref_id = _adjudication_ref_id(full_repo, pr_number)
     try:
-        rows = agile.rpc("list_handoffs", limit=200)
+        rows = agile.rpc("list_handoffs", recipient=ADJUDICATION_RECIPIENT, ref_id=ref_id, limit=200)
     except Exception:  # noqa: BLE001 - fail closed when authenticated source cannot be queried
         return "", "disposition_provenance_unavailable"
     if not isinstance(rows, list):
         return "", "disposition_provenance_unverified"
     match = next((r for r in rows if isinstance(r, dict) and str(r.get("id") or "") == parsed["handoff_id"]), None)
-    if match is None:
-        return "", "disposition_handoff_not_found"
-    sender = str(match.get("sender_id") or "").strip()
-    if sender not in ALLOWED_ADJUDICATORS or sender != parsed["adjudicator"]:
-        return "", f"untrusted_handoff_sender:{sender or 'missing'}"
+    if (env_err := _check_handoff_envelope(match, ref_id, parsed["adjudicator"])) is not None:
+        return "", env_err
+    assert match is not None
     body = str(match.get("body") or "")
-    if (ref_err := _verify_handoff_body_refs(body, full_repo, pr_number, parsed)) is not None:
+    obj, json_err = _parse_strict_receipt_json(body)
+    if json_err is not None or obj is None:
+        return "", json_err or "handoff_body_not_strict_json"
+    if (ref_err := _verify_receipt_fields(obj, full_repo, pr_number, resolved_tk, parsed)) is not None:
         return "", ref_err
     return hashlib.sha256(body.encode("utf-8")).hexdigest(), None
 
@@ -429,10 +476,10 @@ def _persist_adjudication(
 
 def _run_external_checks(
     gh: GitHubClient, agile: AgileClient | None, owner: str, short: str, pr_number: int,
-    parsed: dict[str, Any], enrolled: dict[str, Any], mirror_root: Path | None,
+    resolved_tk: str, parsed: dict[str, Any], enrolled: dict[str, Any], mirror_root: Path | None,
 ) -> tuple[str, tuple[str, ...], list[dict[str, Any]], str | None, bool]:
     full_repo = f"{owner}/{short}"
-    handoff_sha, prov_err = _verify_handoff_provenance(agile, full_repo, pr_number, parsed)
+    handoff_sha, prov_err = _verify_handoff_provenance(agile, full_repo, pr_number, resolved_tk, parsed)
     if prov_err is not None:
         return "", (), [], prov_err, False
     trusted_names = _trusted_required_checks(full_repo, enrolled)
@@ -469,7 +516,7 @@ def adjudicate_pr_round_cap(
     owner, short, resolved_tk, pr_key, tgt_err = _preflight_target(repo_slug, pr_number, parsed, enrolled, task_key)
     if tgt_err is not None:
         return _fail(tgt_err)
-    handoff_sha, trusted_names, checks, ext_err, retryable = _run_external_checks(gh, agile, owner, short, pr_number, parsed, enrolled, mirror_root)
+    handoff_sha, trusted_names, checks, ext_err, retryable = _run_external_checks(gh, agile, owner, short, pr_number, resolved_tk, parsed, enrolled, mirror_root)
     if ext_err is not None:
         return _fail(ext_err, retryable=retryable)
     ledger_file = Path(ledger_path)

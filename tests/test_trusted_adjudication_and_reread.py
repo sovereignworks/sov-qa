@@ -53,10 +53,17 @@ def _make_pr_mirror(root: Path) -> tuple[Path, dict[str, str]]:
 class _FakeAgile:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = list(rows)
+        self.last_args: dict[str, Any] = {}
 
     def rpc(self, op: str, **args: Any) -> Any:
         assert op == "list_handoffs"
-        return list(self.rows)
+        self.last_args = dict(args)
+        rec = args.get("recipient")
+        ref = args.get("ref_id")
+        return [
+            r for r in self.rows
+            if (rec is None or r.get("recipient") == rec) and (ref is None or r.get("ref_id") == ref)
+        ]
 
 
 class _FakeGH:
@@ -145,16 +152,31 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def _handoff_row(self, *, sender: str = "sovworks_architect", target: str = "sovereignworks/sov-qa #117", verdict: str = "APPROVE", head_sha: str | None = None) -> dict[str, Any]:
-        h = head_sha or self.shas["head_sha"]
+    def _handoff_row(
+        self, *, sender: str = "sovworks_architect", recipient: str = "sovworks-review",
+        ref_id: str = "adjudication:sovereignworks/sov-qa#117", verdict: str = "APPROVE",
+        pr_number: int | str = 117, head_sha: str | None = None,
+        raw_body: str | None = None, no_new_findings: bool = True,
+    ) -> dict[str, Any]:
+        payload = {
+            "schema": "sov-qa.adjudication/1",
+            "verdict": verdict,
+            "repo": "sovereignworks/sov-qa",
+            "pr_number": pr_number,
+            "task_key": self.task_key,
+            "head_sha": head_sha or self.shas["head_sha"],
+            "tree_sha": self.shas["tree_sha"],
+            "base_sha": self.shas["base_sha"],
+            "parent_sha": self.shas["r2_sha"],
+            "expected_prior_round_sha": self.shas["r2_sha"],
+            "no_new_findings": no_new_findings,
+        }
         return {
             "id": "154d182702ed4418843c588a7b5f33cd",
             "sender_id": sender,
-            "body": (
-                f"Architect independent disposition {verdict} corrections only, "
-                f"{target} head {h} tree {self.shas['tree_sha']} "
-                f"base {self.shas['base_sha']} parent {self.shas['r2_sha']}."
-            ),
+            "recipient": recipient,
+            "ref_id": ref_id,
+            "body": raw_body if raw_body is not None else json.dumps(payload, separators=(",", ":")),
         }
 
     def _disp(self, **over: Any) -> dict[str, Any]:
@@ -231,9 +253,13 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             ("no_agile_client", self._disp(), _FakeGH(self.shas), None, "disposition_provenance_unverified"),
             ("invented_receipt", self._disp(), _FakeGH(self.shas), _FakeAgile([]), "disposition_handoff_not_found"),
             ("spoofed_sender", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(sender="neon")]), "untrusted_handoff_sender"),
-            ("swapped_target", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(target="sovereignworks/sov-qa #999")]), "handoff_body_target_mismatch"),
+            ("swapped_target", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(pr_number=999)]), "handoff_body_target_mismatch"),
+            ("do_not_approve_prose", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(raw_body=f"DO NOT APPROVE sovereignworks/sov-qa #117 {self.shas['head_sha']}")]), "handoff_body_not_strict_json"),
+            ("prose_wrapped_json", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(raw_body="DO NOT " + self._handoff_row()["body"])]), "handoff_body_not_strict_json"),
+            ("string_pr_number", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(pr_number="117")]), "handoff_body_target_mismatch"),
+            ("duplicate_json_key", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(raw_body='{"verdict":"REJECT","verdict":"APPROVE"}')]), "duplicate_json_key"),
             ("swapped_head_in_handoff", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(head_sha="f" * 40)]), "handoff_body_ref_mismatch:head_sha"),
-            ("missing_approve_word", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(verdict="HOLD")]), "handoff_missing_approve_verdict"),
+            ("missing_approve_word", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(verdict="HOLD")]), "handoff_receipt_verdict_invalid"),
             ("caller_omits_required_test", self._disp(ci_required_checks=[{"name": "gate-guard", "id": 101}]), _FakeGH(self.shas, checks=[{"id": 101, "name": "gate-guard", "status": "completed", "conclusion": "success"}]), good_agile, "required_ci_check_not_green:test"),
             ("untrusted_adjudicator", self._disp(adjudicator="neon"), _FakeGH(self.shas), good_agile, "untrusted_adjudicator"),
             ("tree_mismatch", self._disp(tree_sha="a" * 40), _FakeGH(self.shas), _FakeAgile([self._handoff_row()]), "handoff_body_ref_mismatch:tree_sha"),
