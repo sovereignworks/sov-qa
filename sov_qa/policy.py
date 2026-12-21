@@ -118,23 +118,31 @@ def load_enrolled_repos(path: str | Path = DEFAULT_ENROLLED_REPOS_PATH) -> dict:
         raise ValueError("invalid_external_product_repos")
     cleaned: list[str] = []
     for entry in repos:
-        _, short = parse_repo_slug(entry, default_owner=owner)
+        entry_owner, short = parse_repo_slug(entry, default_owner=owner)
         if short.lower() in INTERNAL_FORBIDDEN_REPOS:
             raise PermissionError(f"internal_repo_forbidden:{short}")
-        cleaned.append(short)
+        if "/" in entry.strip():
+            cleaned.append(f"{entry_owner}/{short}")
+        else:
+            cleaned.append(short)
     return {"owner": owner, "external_product_repos": tuple(cleaned)}
 
 
 def assert_external_product_repo(repo: str, enrolled: dict) -> tuple[str, str]:
-    """Enforce that repo is an enrolled external product under the enrolled owner, never internal."""
+    """Enforce that repo is an enrolled external product under an exact matching owner, never internal."""
     expected_owner = str(enrolled.get("owner") or "sovereignworks").strip()
     owner, short = parse_repo_slug(repo, default_owner=expected_owner)
-    if owner.lower() != expected_owner.lower():
-        raise PermissionError(f"owner_mismatch:{owner}")
     if short.lower() in INTERNAL_FORBIDDEN_REPOS:
         raise PermissionError(f"internal_repo_forbidden:{short}")
-    allowed = {r.lower() for r in enrolled.get("external_product_repos", ())}
-    if short.lower() not in allowed:
+    allowed_slugs: set[str] = set()
+    for entry in enrolled.get("external_product_repos", ()):
+        if not isinstance(entry, str):
+            continue
+        entry_owner, entry_short = parse_repo_slug(entry, default_owner=expected_owner)
+        allowed_slugs.add(f"{entry_owner.lower()}/{entry_short.lower()}")
+    if f"{owner.lower()}/{short.lower()}" not in allowed_slugs:
+        if owner.lower() != expected_owner.lower():
+            raise PermissionError(f"owner_mismatch:{owner}")
         raise PermissionError(f"repo_not_enrolled:{owner}/{short}")
     return owner, short
 
