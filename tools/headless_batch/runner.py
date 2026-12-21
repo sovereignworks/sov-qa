@@ -656,9 +656,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--intervention-call-id", default="")
     ap.add_argument("--intervention-error", default="")
     args = ap.parse_args(argv)
+    import sys
+
     from tools.headless_batch.live_ops import LiveFactoryOps
+    from tools.headless_batch.token_refresh import check_runner_python_preflight
 
     spec = json.loads(args.spec.read_text(encoding="utf-8"))
+    check_runner_python_preflight(
+        spec["repo"],
+        python_bin=str(spec.get("python_bin") or ""),
+        executable=sys.executable,
+    )
     ops = LiveFactoryOps(
         repo=spec["repo"],
         review_ledger_path=spec["review_ledger_path"],
