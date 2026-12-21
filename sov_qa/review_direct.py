@@ -501,6 +501,12 @@ def _run_review_seats_durable(
         if seat_st.get("status") == "completed" and isinstance(seat_st.get("verdict_seat"), dict):
             seats.append(dict(seat_st["verdict_seat"]))
             continue
+        # The first seat is alias-routed. Once its family is known, distinguish
+        # an incomplete candidate list from a reviewer that exhausted retries.
+        if (seat_idx and seat_st.get("status") == "new" and not seat_st.get("attempts")
+                and not any(f.strip().lower() not in used_families for f in candidate_families if f.strip())):
+            persist_recovery(rec, "pending_seat_recovery")
+            return seats, "missing_reviewer_family", []
         state, seat_out = _recover_or_run_seat(
             agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st, primary_alias=primary_alias,
             used_families=used_families, unavailable_families=unavailable_families, candidate_families=candidate_families,
@@ -879,6 +885,12 @@ def _handle_seat_recovery_outcome(
         )
         _persist_escalation(ledger_file, task_key, pr_key, prev, esc["architect_decision"])
         return esc
+    if seat_status == "missing_reviewer_family":
+        return {
+            "ok": False, "approved": False, "retryable": False, "reason": seat_status,
+            "stop_automatic_calls": True, "next_owner": "operator", "seats": seats,
+            "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha, "author_family": clean_author,
+        }
     if seat_status == "pending":
         return {
             "ok": False, "approved": False, "retryable": True, "reason": "seat_pending_reconciliation",

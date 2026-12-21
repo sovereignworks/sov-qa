@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -28,6 +29,58 @@ def _run_rev(gh: Any, ag: Any, lp: Path, nm: Path, tk: str, **kw: Any) -> dict[s
 
 
 class TestTimeoutRecoveryAndStaleCI(unittest.TestCase):
+    def test_missing_family_keeps_unattempted_seat_resumable(self) -> None:
+        for first in (OK_ANS, REJ_ANS):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as td:
+                gh = StubGitHub(head_sha=SHA1, base_sha=BASE0, patches=[dict(PROT_PATCH[0], filename="sov_qa/author.py")])
+                agent = QueuedAgent([
+                    {"id": "c-a1", "state": "done", "family": "anthropic", "answer": first.replace("skills/review.md", "sov_qa/author.py")},
+                    {"id": "c-x1", "state": "done", "family": "xai", "answer": OK_ANS},
+                ])
+
+                review = partial(
+                    review_direct_pr, repo_slug="sovereignworks/sov-qa", pr_number=121, enrolled=ENROLLED,
+                    gh=gh, agent=agent, author_family="openai", alias=None,
+                    ledger_path=Path(td) / "ledger.json", mirror_root=Path(td) / "absent", task_key="qa-121",
+                )
+                for _ in range(2):
+                    held = review(candidate_families=("anthropic",))
+                    self.assertFalse(held["approved"])
+                    self.assertEqual(held["reason"], "missing_reviewer_family")
+                    self.assertTrue(held["stop_automatic_calls"])
+                    self.assertEqual(len(agent.dispatches), 1)
+                done = review(candidate_families=("anthropic", "xai"))
+                self.assertEqual(done["approved"], first == OK_ANS)
+                self.assertEqual([x["call_id"] for x in done["seats"]], ["c-a1", "c-x1"])
+                self.assertEqual(len(agent.dispatches), 2)
+
+    def test_resumed_escalation_preserves_timeout_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "ledger.json"
+            agent = QueuedAgent([
+                {"id": "first", "state": "done", "family": "anthropic", "answer": OK_ANS},
+                {"id": "second", "state": "failed", "family": "xai", "error": "timeout"},
+                {"id": "retry", "state": "failed", "family": "xai", "error": "timeout"},
+            ])
+            review = partial(
+                review_direct_pr, repo_slug="sovereignworks/sov-qa", pr_number=121, enrolled=ENROLLED,
+                gh=StubGitHub(head_sha=SHA1, base_sha=BASE0, patches=[dict(PROT_PATCH[0], filename="sov_qa/author.py")]),
+                agent=agent, author_family="openai", alias=None, ledger_path=path,
+                mirror_root=Path(td) / "absent", task_key="qa-121", retry_backoff_s=0.0,
+            )
+            review(candidate_families=("anthropic",))
+            held = review(candidate_families=("anthropic", "xai"))
+            self.assertEqual(held["reason"], "reviewer_infra_failure")
+            seats = json.loads(path.read_text())["qa-121"]["seat_recovery"]["seats"]
+            self.assertEqual(seats["0"]["verdict_seat"]["call_id"], "first")
+            self.assertEqual(seats["1"]["attempts"], 2)
+            self.assertEqual(seats["1"]["tried_families"], ["xai"])
+            self.assertEqual(seats["1"]["same_family_retries"], 1)
+            self.assertEqual(seats["1"]["fallback_attempts"], 0)
+            self.assertEqual(seats["1"]["call_id"], "retry")
+            self.assertEqual(review(candidate_families=("anthropic", "xai"))["reason"], "awaiting_architect_decision")
+            self.assertEqual(len(agent.dispatches), 3)
+
     def test_pr105_replay_timeout_with_dissent_backoff_fallback_and_exhaustion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             nm, sleeps = Path(td) / "no-m", []
