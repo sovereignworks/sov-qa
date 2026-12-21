@@ -255,11 +255,23 @@ class LiveFactoryOps:
         parsed = self._validate_done_receipt(doc.get("receipt"), story_id=story_id)
         if isinstance(parsed, str):
             return {"status": "unknown", "reason": parsed}
-        changed_files, call_id = parsed
+        _, call_id = parsed
         if not pr_num or not pr_head:
             return {"status": "safe_to_retry", "reason": "done_receipt_without_pr_replay_safe"}
         if previous_head_sha and pr_head == previous_head_sha:
             return {"status": "unknown", "reason": "pr_head_unchanged_after_fix_attempt"}
+        # A repair receipt describes only its own delta. Check attribution against
+        # the immutable head and use the entire PR for the runner's file checks.
+        try:
+            commit = self.gh_merge.get_commit(self.owner, self.short, pr_head)
+            lines = commit["commit"]["message"].splitlines()
+            if f"Sov-Story-Id: {story_id}" not in lines or f"Sov-Author-Call-Id: {call_id}" not in lines:
+                return {"status": "unknown", "reason": "receipt_head_mismatch"}
+            changed_files = self.gh_merge.list_pr_files(self.owner, self.short, pr_num)
+            if not changed_files or self.get_pr(pr_num)["head"]["sha"] != pr_head:
+                return {"status": "unknown", "reason": "pr_files_or_head_uncertain"}
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            return {"status": "unknown", "reason": f"pr_evidence_unavailable:{type(exc).__name__}"}
         return {
             "status": "completed",
             "result": {"ok": True, "pr_number": pr_num, "commit_sha": pr_head, "changed_files": changed_files, "call_id": call_id, "reconciled": True},

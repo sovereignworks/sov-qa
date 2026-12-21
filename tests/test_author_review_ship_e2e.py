@@ -144,6 +144,7 @@ class TestAuthorReviewShipE2E(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual((res["rounds"], res["call_id"], self.state["agent_calls"][0]["writable_workspace"]), (2, "call-ok02", True))
         self.assertNotIn("exclude_family", self.state["agent_calls"][0])
+        self.assertEqual([call["outcome"] for call in res["usage"]], ["local_tests_failed", "authored"])
         # Commit trailer verified in real bare git remote
         commit_msg = _git(self.remote, "log", "-1", "--format=%B", res["commit_sha"])
         self.assertIn("Sov-Author-Call-Id: call-ok02", commit_msg)
