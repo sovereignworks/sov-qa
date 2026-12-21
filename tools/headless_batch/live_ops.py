@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from sov_qa.http_util import AgileClient, GitHubClient, http_json, load_token_file
+from sov_qa.http_util import AgileClient, http_json, load_token_file
 from sov_qa.policy import load_enrolled_repos
 from sov_qa.ship import ship_pr
 from tools.headless_batch.agile_closure import (
@@ -25,6 +25,10 @@ from tools.headless_batch.receipts import (
     run_with_preserved_snapshot,
 )
 from tools.headless_batch.resilience import format_progress_event_body
+from tools.headless_batch.token_refresh import (
+    RefreshingGitHubClient,
+    reconcile_merge_on_401,
+)
 
 REVIEW_APP_ID = 6105695
 REVIEW_CHECK_NAME = "sov-qa/review"
@@ -99,7 +103,10 @@ class LiveFactoryOps:
         self.runtime_path_env = runtime_path_env
         self.python_bin = python_bin
         self.sov_qa_root = sov_qa_root
-        self.gh_merge = GitHubClient(load_token_file("/etc/sovworks/github_token_merge"))
+        self.gh_merge = RefreshingGitHubClient(
+            "/etc/sovworks/github_token_merge",
+            reconcile_fn=reconcile_merge_on_401,
+        )
         self.agile_po = AgileClient(load_token_file("/etc/sovworks/agile_token_neon"))
 
     def _run_as_user(
@@ -345,6 +352,7 @@ class LiveFactoryOps:
         )
 
     def run_ship_and_verify_main(self, *, pr_number: int, story_id: str, review_id: str | None, head_sha: str = "") -> dict[str, Any]:
+        self.gh_merge.ensure_fresh()
         verify_script = str(Path(__file__).resolve().parent / "verify_main_gate.py")
         smoke_cmd = [
             "/usr/bin/python3", verify_script,
