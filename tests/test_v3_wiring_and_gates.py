@@ -40,10 +40,6 @@ TACH_HEAD_ADD = (
 )
 
 
-def _now_iso(delta_s: int = 0) -> str:
-    return (datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=delta_s)).isoformat()
-
-
 def _two_key_rows(
     *,
     base_sha: str = BASE_SHA,
@@ -236,8 +232,7 @@ class TestV3WiringAndGates(unittest.TestCase):
                     self.assertIn(REVIEW_CHECK_NAME, req_map)
                 else:
                     assert hold is not None
-                    if name == "cooling":
-                        self.assertIn("cooling_unlock_at", hold)
+                    self.assertIn(hold["policy_class"], ("B", "C"))
 
                 _, _, pre_blk = _pre_merge_refresh_checks(
                     gh, "sovereignworks", "sov-qa", target, REPO, HEAD_SHA, {}, None, agile=agile,  # type: ignore[arg-type]
@@ -273,69 +268,71 @@ class TestV3WiringAndGates(unittest.TestCase):
         self.assertEqual(gh.created_checks[-1]["name"], POLICY_CHECK_NAME)
         self.assertEqual(gh.created_checks[-1]["conclusion"], "success")
 
-    def test_cooling_off_expiry_reevaluates_once_without_duplicate_inference(self) -> None:
+    def test_unresolved_policy_holds_reevaluate_on_late_receipts_early_tick_and_keep_revoke(self) -> None:
         rel = "sov_qa/approval_policy.json"
         patches = [{"filename": rel, "status": "modified", "patch": "@@ -1 +1 @@"}]
-        base_blob = '{"schema_version": 3}\n'
-        head_blob = '{"schema_version": 3, "note": "x"}\n'
-        blobs = {(BASE_SHA, rel): base_blob, (HEAD_SHA, rel): head_blob}
+        blobs = {(BASE_SHA, rel): '{"schema_version": 3}\n', (HEAD_SHA, rel): '{"schema_version": 3, "note": "x"}\n'}
         digest = _blob_digest_for_paths([rel], lambda p: blobs[(HEAD_SHA, p)])
         target = RoutinePRTarget(repo=REPO, pr_number=119, required_ci_checks=("test",), origin_author="neon")
         assignments = {(REPO.lower(), 119): target}
-        gh = _FakeGH(
-            patches=patches,
-            blobs=blobs,
-            checks=[{"name": "test", "app_id": 15368, "app": {"id": 15368}, "status": "completed", "conclusion": "success", "id": 1}],
-        )
-        agile = _FakeAgile(_two_key_rows(digest=digest, hours_ago=1.0))
         evt = {"event_id": "tick:sov-qa#119:deadbeef", "repo": REPO, "pr_number": 119}
 
-        with tempfile.TemporaryDirectory() as td:
-            sdir = Path(td)
-            r1 = dispatch_routine_pr_event(
-                evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None,  # type: ignore[arg-type]
-                state_dir=sdir, agile=agile,  # type: ignore[arg-type]
+        def make_gh() -> _FakeGH:
+            return _FakeGH(
+                patches=patches,
+                blobs=blobs,
+                checks=[{"name": "test", "app_id": 15368, "app": {"id": 15368}, "status": "completed", "conclusion": "success", "id": 1}],
             )
-            self.assertTrue(r1["reconciler_invoked"])
-            self.assertTrue(str(r1["reason"]).startswith("cooling_off_active:"))
 
-            r_dup = dispatch_routine_pr_event(
-                evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None,  # type: ignore[arg-type]
-                state_dir=sdir, agile=agile,  # type: ignore[arg-type]
-            )
-            self.assertFalse(r_dup["reconciler_invoked"])
-            self.assertEqual(r_dup["action"], "duplicate_event_ignored")
-
-            # Simulate 24h window elapsed on server and unlock timestamp reached in state.
-            trig_path = sdir / "_trigger_state.json"
-            st = json.loads(trig_path.read_text(encoding="utf-8"))
-            st["processed_events"][evt["event_id"]]["cooling_unlock_at"] = _now_iso(-10)
-            trig_path.write_text(json.dumps(st), encoding="utf-8")
-            agile.rows = _two_key_rows(digest=digest, hours_ago=25.0)
-            runner_calls: list[str] = []
-
+        def make_runner(gh_obj: _FakeGH, calls: list[str]):
             def fake_runner(repo: str, pr_n: int, fam: str, **kw: Any) -> dict[str, Any]:
-                runner_calls.append(kw.get("origin_author", ""))
-                gh.checks.extend([
+                calls.append(kw.get("origin_author", ""))
+                gh_obj.checks.extend([
                     {"name": POLICY_CHECK_NAME, "app_id": 6105695, "app": {"id": 6105695}, "status": "completed", "conclusion": "success", "id": 2},
                     {"name": REVIEW_CHECK_NAME, "app_id": 6105695, "app": {"id": 6105695}, "status": "completed", "conclusion": "success", "id": 3},
                 ])
                 return {"returncode": 0, "result": {"ok": True, "approved": True}}
 
-            r_exp = dispatch_routine_pr_event(
-                evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None,  # type: ignore[arg-type]
-                review_runner=fake_runner, state_dir=sdir, agile=agile,  # type: ignore[arg-type]
-            )
-            self.assertTrue(r_exp["reconciler_invoked"])
-            self.assertEqual(runner_calls, ["neon"])
-            self.assertEqual(r_exp["reason"], "merge_client_missing")
+            return fake_runner
 
-            r_after = dispatch_routine_pr_event(
-                evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None,  # type: ignore[arg-type]
-                review_runner=fake_runner, state_dir=sdir, agile=agile,  # type: ignore[arg-type]
-            )
-            self.assertFalse(r_after["reconciler_invoked"])
-            self.assertEqual(runner_calls, ["neon"])
+        # A1 -> A2: missing receipts first, then late valid receipts arrive with unchanged GitHub state.
+        with tempfile.TemporaryDirectory() as td:
+            gh, agile, calls = make_gh(), _FakeAgile([]), []
+            runner = make_runner(gh, calls)
+            r1 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertEqual((r1["action"], r1["reason"], calls), ("held", "missing_distinct_pair:insufficient_receipts", []))
+            agile.rows = _two_key_rows(digest=digest, hours_ago=25.0)
+            r2 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertEqual((r2["reconciler_invoked"], r2["reason"], calls), (True, "merge_client_missing", ["neon"]))
+            r3 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertEqual((r3["reconciler_invoked"], r3["action"], calls), (False, "duplicate_event_ignored", ["neon"]))
+
+        # Early cooling recheck (0s left) must NOT latch; once elapsed, reviewer runs exactly once.
+        with tempfile.TemporaryDirectory() as td:
+            gh, calls = make_gh(), []
+            runner = make_runner(gh, calls)
+            agile = _FakeAgile(_two_key_rows(digest=digest, hours_ago=24.0 - (0.5 / 3600.0)))
+            re1 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertTrue(str(re1["reason"]).startswith("cooling_off_active:"))
+            self.assertEqual(calls, [])
+            re2 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertTrue(re2["reconciler_invoked"] and str(re2["reason"]).startswith("cooling_off_active:"))
+            self.assertEqual(calls, [])
+            agile.rows = _two_key_rows(digest=digest, hours_ago=25.0)
+            re3 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertEqual((re3["reconciler_invoked"], re3["reason"], calls), (True, "merge_client_missing", ["neon"]))
+            re4 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+            self.assertEqual((re4["reconciler_invoked"], re4["action"], calls), (False, "duplicate_event_ignored", ["neon"]))
+
+        # Revoked pair stays held across repeated ticks with zero reviewer calls.
+        with tempfile.TemporaryDirectory() as td:
+            gh, calls = make_gh(), []
+            runner = make_runner(gh, calls)
+            agile = _FakeAgile(_two_key_rows(digest=digest, hours_ago=25.0, revoked=True))
+            for _ in range(2):
+                rv = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
+                self.assertEqual((rv["action"], calls), ("held", []))
+                self.assertIn("revoked", str(rv["reason"]))
 
 
 if __name__ == "__main__":
