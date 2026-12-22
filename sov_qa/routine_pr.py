@@ -185,13 +185,14 @@ def _parse_runner_json(stdout: str) -> dict[str, Any] | None:
 
 def default_review_runner(
     *, review_bin: str = "/usr/local/sbin/sov-qa-review-pr", github_token_file: str = "/etc/sovworks/github_token_review",
-    agent_token_file: str = "/etc/sovworks/agent_token_review", timeout_s: float = 960.0,
+    agent_token_file: str = "/etc/sovworks/agent_token_review", agile_url: str = "", agile_token_file: str = "", timeout_s: float = 960.0,
 ) -> Callable[..., dict[str, Any]]:
-    """Invoke the existing sanctioned read-only sov-qa-review-pr runner (zero new credentials)."""
+    """Invoke the existing sanctioned read-only sov-qa-review-pr runner (zero new credentials; paths only)."""
 
     def _run(
         repo: str, pr_number: int, author_family: str, *,
         task_key: str | None = None, expected_head_sha: str | None = None, review_profile: str = "standard",
+        origin_author: str = "",
     ) -> dict[str, Any]:
         cmd = [
             review_bin, "--repo", repo, "--pr", str(pr_number), "--author-family", author_family,
@@ -202,6 +203,12 @@ def default_review_runner(
             cmd.extend(["--task-key", task_key])
         if expected_head_sha:
             cmd.extend(["--expected-head-sha", expected_head_sha])
+        if agile_token_file:
+            if agile_url:
+                cmd.extend(["--agile-url", agile_url])
+            cmd.extend(["--agile-token-file", agile_token_file])
+        if origin_author:
+            cmd.extend(["--origin-author", origin_author])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)
         return {"returncode": proc.returncode, "stdout": proc.stdout[-4000:], "stderr": proc.stderr[-2000:], "result": _parse_runner_json(proc.stdout)}
 
@@ -210,14 +217,17 @@ def default_review_runner(
 
 def _invoke_review_runner(
     runner: Callable[..., dict[str, Any]], full_repo: str, pr_number: int, author_family: str, *,
-    task_key: str, expected_head_sha: str, review_profile: str,
+    task_key: str, expected_head_sha: str, review_profile: str, origin_author: str = "",
 ) -> dict[str, Any]:
     try:
         params = inspect.signature(runner).parameters
         has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     except (TypeError, ValueError):
         params, has_varkw = {}, False
-    kw = {k: v for k, v in (("task_key", task_key), ("expected_head_sha", expected_head_sha), ("review_profile", review_profile)) if has_varkw or k in params}
+    pairs: list[tuple[str, str]] = [("task_key", task_key), ("expected_head_sha", expected_head_sha), ("review_profile", review_profile)]
+    if origin_author:
+        pairs.append(("origin_author", origin_author))
+    kw = {k: v for k, v in pairs if has_varkw or k in params}
     return runner(full_repo, pr_number, author_family, **kw)
 
 
@@ -282,6 +292,27 @@ def _read_github_blob(gh_read: GitHubClient, owner: str, short: str, ref: str, r
         raise
 
 
+def _resolve_routine_cmp_base(gh_read: GitHubClient, owner: str, short: str, base_sha: str, head_sha: str) -> str:
+    if hasattr(gh_read, "get_merge_base_sha"):
+        try:
+            mb = gh_read.get_merge_base_sha(owner, short, base_sha, head_sha)
+            if isinstance(mb, str) and len(mb) == 40:
+                return mb
+        except Exception:  # noqa: BLE001
+            return base_sha
+    return base_sha
+
+
+def _cooling_unlock_iso(reason: str) -> str:
+    if not reason.startswith("cooling_off_active:") or not reason.endswith("s"):
+        return ""
+    try:
+        rem = max(0, int(reason.removeprefix("cooling_off_active:")[:-1]))
+    except ValueError:
+        return ""
+    return (datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=rem)).isoformat()
+
+
 def _check_protected_gate(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
     full_repo: str, head_sha: str, revision_changed: bool, *, agile: AgileClient | None = None,
@@ -293,18 +324,21 @@ def _check_protected_gate(
         return [], "", None
     if agile is not None:
         base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+        cmp_base = _resolve_routine_cmp_base(gh_read, owner, short, base_sha, head_sha)
         author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
         v3 = evaluate_v3_policy_gate(
             repo_slug=full_repo, pr_number=target.pr_number, pr_author_id=author_login,
             head_sha=head_sha, base_sha=base_sha, protected_files=protected,
-            fetch_base_file=lambda rel: _read_github_blob(gh_read, owner, short, base_sha, rel),
+            fetch_base_file=lambda rel: _read_github_blob(gh_read, owner, short, cmp_base, rel),
             fetch_head_file=lambda rel: _read_github_blob(gh_read, owner, short, head_sha, rel),
             fetch_handoffs=_routine_handoff_fetcher(agile),
             trusted_origin_author=target.origin_author,
         )
         if v3["ok"]:
             return protected, str(v3["approved_by"]), None
-        return protected, "", _res(ok=False, action="held", reason=str(v3["reason"]), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed)
+        reason = str(v3["reason"])
+        extra = {"cooling_unlock_at": unlock} if (unlock := _cooling_unlock_iso(reason)) else {}
+        return protected, "", _res(ok=False, action="held", reason=reason, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed, **extra)
     if (approver := resolve_pr_human_gate_approver(gh_read, owner, short, pr, head_sha)):
         return protected, approver, None
     return protected, "", _res(ok=False, action="held", reason="protected_path_requires_exact_head_human_approval", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, revision_changed=revision_changed)
@@ -341,6 +375,7 @@ def _trigger_missing_review(
         run_out = _invoke_review_runner(
             review_runner, full_repo, target.pr_number, target.author_family,
             task_key=task_key, expected_head_sha=head_sha, review_profile=target.review_profile,
+            origin_author=target.origin_author,
         )
     except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
         return checks, None, _res(ok=False, action="held", reason=f"review_runner_error:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
@@ -706,6 +741,25 @@ def _maybe_notify_merge_ready(
     return {**res, "ok": True, "action": "merge_ready_delegated", "reason": "merge_ready_handoff_sent", "merge_ready_notified": True, "merge_ready_handoff_id": hid}
 
 
+def _cooling_recheck_due(prev: dict[str, Any] | None, now: datetime.datetime) -> bool:
+    if not isinstance(prev, dict) or prev.get("cooling_rechecked"):
+        return False
+    unlock = _parse_iso_ts(prev.get("cooling_unlock_at"))
+    return unlock is not None and now >= unlock
+
+
+def _record_processed_event(st: dict[str, Any], event_id: str, target: RoutinePRTarget, pr_number: int, res: dict[str, Any], notified: bool, *, is_cooling_recheck: bool) -> None:
+    now = datetime.datetime.now(datetime.UTC).isoformat()
+    entry: dict[str, Any] = {"repo": target.repo, "pr_number": pr_number, "action": res.get("action"), "reason": res.get("reason"), "ts": now}
+    if res.get("cooling_unlock_at"):
+        entry["cooling_unlock_at"] = str(res["cooling_unlock_at"])
+        entry["cooling_rechecked"] = bool(is_cooling_recheck)
+    elif is_cooling_recheck:
+        entry["cooling_rechecked"] = True
+    st["processed_events"][event_id] = entry
+    st["targets"][f"{target.repo.lower()}#{pr_number}"] = {"event_id": event_id, "head_sha": res.get("head_sha", ""), "action": res.get("action"), "reason": res.get("reason"), "merged": bool(res.get("merged")), "architect_ci_notified": notified, "merge_ready_notified": bool(res.get("merge_ready_notified")), "ts": now}
+
+
 def dispatch_routine_pr_event(
     event: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
     gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]] | None = None,
@@ -723,7 +777,9 @@ def dispatch_routine_pr_event(
         raise ValueError("invalid_routine_pr_event")
     with _target_lock(state_dir, "_trigger"):
         st = _load_trigger_state(state_dir)
-        if event_id in st["processed_events"]:
+        prev_evt = st["processed_events"].get(event_id)
+        is_cooling_recheck = prev_evt is not None and _cooling_recheck_due(prev_evt, datetime.datetime.now(datetime.UTC))
+        if prev_evt is not None and not is_cooling_recheck:
             return {"ok": True, "action": "duplicate_event_ignored", "reason": "duplicate_event_replay", "event_id": event_id, "repo": repo, "pr_number": pr_number, "reconciler_invoked": False}
         target = assignments.get((repo.lower(), pr_number))
         if target is None:
@@ -733,9 +789,7 @@ def dispatch_routine_pr_event(
         res = _maybe_notify_merge_ready(res, st, target, event_id, merge_ready_notifier, dry_run=dry_run)
         out = {**res, "event_id": event_id, "reconciler_invoked": True, "architect_ci_notified": notified}
         if not dry_run:
-            now = datetime.datetime.now(datetime.UTC).isoformat()
-            st["processed_events"][event_id] = {"repo": target.repo, "pr_number": pr_number, "action": res.get("action"), "reason": res.get("reason"), "ts": now}
-            st["targets"][f"{target.repo.lower()}#{pr_number}"] = {"event_id": event_id, "head_sha": res.get("head_sha", ""), "action": res.get("action"), "reason": res.get("reason"), "merged": bool(res.get("merged")), "architect_ci_notified": notified, "merge_ready_notified": bool(res.get("merge_ready_notified")), "ts": now}
+            _record_processed_event(st, event_id, target, pr_number, res, notified, is_cooling_recheck=is_cooling_recheck)
             _save_trigger_state(state_dir, st)
         return out
 
@@ -992,7 +1046,12 @@ def main(argv: list[str] | None = None) -> int:
     gh_read = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
     gh_merge = GitHubClient(load_token_file(args.merge_token_file), api_base=args.github_api) if args.merge_token_file else None
     ci_rerun = GitHubClient(load_token_file(args.ci_rerun_token_file), api_base=args.github_api) if args.ci_rerun_token_file else None
-    runner = default_review_runner(review_bin=args.review_bin, github_token_file=args.review_github_token_file, agent_token_file=args.review_agent_token_file)
+    runner = default_review_runner(
+        review_bin=args.review_bin, github_token_file=args.review_github_token_file,
+        agent_token_file=args.review_agent_token_file,
+        agile_url=args.agile_url if args.agile_token_file else "",
+        agile_token_file=args.agile_token_file,
+    )
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     notifier = agile_architect_ci_notifier(agile) if agile is not None else None
     merge_ready = agile_merge_ready_notifier(agile, recipient=args.merge_ready_recipient) if (agile is not None and args.merge_ready_recipient) else None
