@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -288,7 +289,37 @@ def _clamp_author_timeout_s(raw_timeout_s: float | None) -> int:
 
 def _is_timeout_run(run: dict) -> bool:
     detail = f"{run.get('error') or ''} {run.get('state') or ''}".lower()
-    return "timeout" in detail or "timed out" in detail
+    return any(tok in detail for tok in ("timeout", "timed out", "poll_error", "running", "queued", "pending"))
+
+
+def _failure_reason_for_run(run: dict) -> str:
+    state = str(run.get("state") or "").lower()
+    err = str(run.get("error") or "").lower()
+    if state == "poll_error" or "poll_error" in err:
+        return "author_call_poll_error"
+    if _is_timeout_run(run):
+        return "author_call_timeout"
+    return "author_call_failed"
+
+
+def _invoke_author_call(agent: AgentClient, call_payload: dict, *, timeout_s: int) -> dict:
+    created_ids: list[str] = []
+    kw: dict[str, object] = {}
+    try:
+        sig = inspect.signature(agent.call_and_wait)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_varkw or "max_wait_s" in sig.parameters:
+            kw["max_wait_s"] = max(900.0, float(timeout_s) + 300.0)
+        if has_varkw or "on_call_created" in sig.parameters:
+            kw["on_call_created"] = created_ids.append
+    except (TypeError, ValueError):
+        pass
+    try:
+        return agent.call_and_wait(call_payload, **kw)  # type: ignore[arg-type]
+    except TimeoutError as exc:
+        msg = str(exc)
+        cid = created_ids[-1] if created_ids else (msg.split(":", 1)[1].strip() if ":" in msg else "")
+        return {"id": cid, "state": "timeout", "error": msg or "agent_call_timeout"}
 
 
 def _reconcile_timed_out_call(agent: AgentClient, run: dict) -> dict:
@@ -305,14 +336,15 @@ def _reconcile_timed_out_call(agent: AgentClient, run: dict) -> dict:
 def _author_timeout_result(
     *, full_repo: str, story_id: str, execution_mode: str, round_idx: int,
     usage_calls: list[dict], last_error: str, call_id: str, call_state: str, prior_patch: str,
+    reason: str = "author_call_timeout",
 ) -> dict:
     timed_out_ids = [call_id] if call_id else []
     return {
-        "ok": False, "repo": full_repo, "story_id": story_id, "reason": "author_call_timeout",
+        "ok": False, "repo": full_repo, "story_id": story_id, "reason": reason,
         "last_error": last_error, "rounds": round_idx, "execution_mode": execution_mode,
         "usage": usage_calls, "timed_out_call_ids": timed_out_ids,
         "blocker": {
-            "reason": "author_call_timeout",
+            "reason": reason,
             "last_error": last_error,
             "next_owner": "architect" if execution_mode == "architect_direct" else "operator",
             "preserved_patch_sha": hashlib.sha256(prior_patch.encode("utf-8")).hexdigest() if prior_patch else "",
@@ -462,25 +494,25 @@ def author_story(
             story, full_repo, skill_text, feedback=feedback, has_prior_patch=bool(prior_patch),
             execution_mode=execution_mode, decision_brief=decision_brief,
         )
+        eff_timeout_s = _clamp_author_timeout_s(call_timeout_s)
         call_payload = _build_author_call_payload(
             prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
             story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
-            select=select, parent_commit_sha=pinned_parent, timeout_s=_clamp_author_timeout_s(call_timeout_s),
+            select=select, parent_commit_sha=pinned_parent, timeout_s=eff_timeout_s,
         )
-        run = agent.call_and_wait(call_payload)
+        run = _invoke_author_call(agent, call_payload, timeout_s=eff_timeout_s)
         if run.get("state") != "done" and _is_timeout_run(run):
             run = _reconcile_timed_out_call(agent, run)
         call_id = str(run.get("id") or "")
         usage_calls.append(extract_run_usage(run))
         if run.get("state") != "done":
             last_error = feedback = f"agent_call_failed:{run.get('error') or run.get('state')}"
-            if _is_timeout_run(run):
-                return _author_timeout_result(
-                    full_repo=full_repo, story_id=story_id, execution_mode=execution_mode,
-                    round_idx=round_idx, usage_calls=usage_calls, last_error=last_error,
-                    call_id=call_id, call_state=str(run.get("state") or "unknown"), prior_patch=prior_patch,
-                )
-            continue
+            return _author_timeout_result(
+                full_repo=full_repo, story_id=story_id, execution_mode=execution_mode,
+                round_idx=round_idx, usage_calls=usage_calls, last_error=last_error,
+                call_id=call_id, call_state=str(run.get("state") or "unknown"),
+                prior_patch=prior_patch, reason=_failure_reason_for_run(run),
+            )
 
         patch, changed_files = str(run.get("workspace_patch") or ""), list(run.get("changed_files") or [])
         if not patch.strip() or not changed_files:

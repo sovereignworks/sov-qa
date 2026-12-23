@@ -128,6 +128,88 @@ class TestAuthorTimeoutAndPausedSprint(unittest.TestCase):
         self.assertEqual(author_mod._clamp_author_timeout_s(10), 60)
         self.assertEqual(author_mod._clamp_author_timeout_s(99999), 1800)
 
+    def test_real_agent_client_poll_error_and_wait_timeout_never_send_second_post(self) -> None:
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from sov_qa.http_util import AgentClient
+
+        # Scenario A: POST returns running, GET returns 502 (poll_error) -> single POST, author_call_poll_error!
+        posts: list[dict[str, Any]] = []
+        gets: list[str] = []
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or 0)
+                posts.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                data = json.dumps({"id": "call_06f222e9", "state": "running"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                gets.append(self.path)
+                data = json.dumps({"error": "upstream_502"}).encode("utf-8")
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            real_agent = AgentClient("tok-author", base_url=f"http://127.0.0.1:{srv.server_address[1]}")
+            res = author_mod.author_story(
+                {"id": "5f37557c", "title": "CODEX-11", "body": "outline import"},
+                repo_slug="sovereignworks/the-infinite-codex",
+                mirror_dir="/tmp/unused",
+                push_url="https://github.com/sovereignworks/the-infinite-codex.git",
+                enrolled=ENROLLED,
+                agent=real_agent,
+                max_rounds=2,
+            )
+            self.assertEqual((res["ok"], res["reason"], res["rounds"], res["timed_out_call_ids"], len(posts)), (False, "author_call_poll_error", 1, ["call_06f222e9"], 1))
+            self.assertGreaterEqual(len(gets), 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Scenario B: call_and_wait raises TimeoutError -> captures call_id via on_call_created, aligns max_wait_s, 1 POST!
+        seen_kw: dict[str, Any] = {}
+
+        class _RaiseTimeoutAgent:
+            token = "tok-author"
+
+            def call_and_wait(self, payload: dict[str, Any], *, max_wait_s: float = 900.0, on_call_created: Any = None) -> dict[str, Any]:
+                seen_kw["max_wait_s"] = max_wait_s
+                seen_kw["posts"] = seen_kw.get("posts", 0) + 1
+                if on_call_created is not None:
+                    on_call_created("call_efefa008")
+                raise TimeoutError("agent_call_timeout:call_efefa008")
+
+            def get_call(self, call_id: str) -> dict[str, Any]:
+                seen_kw["polled"] = call_id
+                return {"id": call_id, "state": "running"}
+
+        res_to = author_mod.author_story(
+            {"id": "5f37557c", "title": "CODEX-11", "body": "outline import"},
+            repo_slug="sovereignworks/the-infinite-codex",
+            mirror_dir="/tmp/unused",
+            push_url="https://github.com/sovereignworks/the-infinite-codex.git",
+            enrolled=ENROLLED,
+            agent=_RaiseTimeoutAgent(),  # type: ignore[arg-type]
+            max_rounds=2,
+            call_timeout_s=1200,
+        )
+        self.assertEqual((res_to["ok"], res_to["reason"], res_to["timed_out_call_ids"], seen_kw["posts"], seen_kw["polled"], seen_kw["max_wait_s"]), (False, "author_call_timeout", ["call_efefa008"], 1, "call_efefa008", 1500.0))
+
 
 if __name__ == "__main__":
     unittest.main()
