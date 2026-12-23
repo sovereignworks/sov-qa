@@ -1,8 +1,6 @@
 name: ci
 on:
   pull_request:
-  check_run:
-    types: [completed]
   merge_group:
   push:
     branches: [main]
@@ -10,7 +8,7 @@ permissions:
   contents: read
 jobs:
   gate-guard:
-    if: github.event_name == 'pull_request' || (github.event_name == 'check_run' && github.event.check_run.name == 'sov-qa/policy-gate' && github.event.check_run.app.id == 6105695)
+    if: github.event_name == 'pull_request'
     runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
@@ -27,21 +25,29 @@ jobs:
       - name: Trusted-baseline v3 policy gate guard
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
-          PR_BASE_REF: ${{ github.base_ref || 'main' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.base_ref }}
         run: |
           git fetch --no-tags origin "$PR_BASE_REF" "$PR_HEAD_SHA"
           mkdir -p "$RUNNER_TEMP/trusted-base"
           git archive "origin/${PR_BASE_REF}" | tar -x -C "$RUNNER_TEMP/trusted-base"
-          PYTHONPATH="$RUNNER_TEMP/trusted-base" python3 -I -W error -m sov_qa.policy gate-guard \
-            --repo . --base "origin/${PR_BASE_REF}" --head "$PR_HEAD_SHA" --policy-v3
+          python3 -I -B -W error -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from sov_qa.policy import main; sys.exit(main())' \
+            "$RUNNER_TEMP/trusted-base" gate-guard --repo . --base "origin/${PR_BASE_REF}" --head "$PR_HEAD_SHA" --policy-v3
   test:
-    if: github.event_name != 'check_run'
+    needs: gate-guard
+    if: ${{ always() && (!cancelled() || (github.event_name == 'pull_request' && needs.gate-guard.result != 'success')) }}
     runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
+      - name: Require gate-guard pass on pull_request
+        if: ${{ always() && github.event_name == 'pull_request' && needs.gate-guard.result != 'success' }}
+        env:
+          GATE_GUARD_RESULT: ${{ needs.gate-guard.result }}
+        run: |
+          echo "::error::Trusted gate-guard did not succeed (result=${GATE_GUARD_RESULT}); failing required test check explicitly."
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
