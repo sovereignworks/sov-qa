@@ -210,6 +210,22 @@ class TestAuthorTimeoutAndPausedSprint(unittest.TestCase):
         )
         self.assertEqual((res_to["ok"], res_to["reason"], res_to["timed_out_call_ids"], seen_kw["posts"], seen_kw["polled"], seen_kw["max_wait_s"]), (False, "author_call_timeout", ["call_efefa008"], 1, "call_efefa008", 1500.0))
 
+    def test_poll_error_with_sparse_reconcile_preserves_original_id_and_reason(self) -> None:
+        agent = _TimeoutAgent(
+            first_run={"id": "06f222e9", "state": "poll_error", "error": "agent_poll_error:06f222e9:timed out"},
+            poll_run={"state": "running"},
+        )
+        res = author_mod.author_story(
+            {"id": "5f37557c", "title": "CODEX-11", "body": "outline import"},
+            repo_slug="sovereignworks/the-infinite-codex",
+            mirror_dir="/tmp/unused",
+            push_url="https://github.com/sovereignworks/the-infinite-codex.git",
+            enrolled=ENROLLED,
+            agent=agent,  # type: ignore[arg-type]
+            max_rounds=2,
+        )
+        self.assertEqual((res["ok"], res["reason"], res["timed_out_call_ids"], len(agent.calls), agent.polled), (False, "author_call_poll_error", ["06f222e9"], 1, ["06f222e9"]))
+
 
 if __name__ == "__main__":
     unittest.main()

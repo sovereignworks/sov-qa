@@ -246,6 +246,7 @@ def run_active_sprint(
     require_bwrap: bool = True,
     bound_sprint_id: str | None = None,
     review_profile: str = "standard",
+    author_call_timeout_s: int | None = None,
 ) -> dict:
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -304,6 +305,7 @@ def run_active_sprint(
                                 story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
                                 agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
                                 require_bwrap=require_bwrap, initial_feedback=feedback,
+                                call_timeout_s=author_call_timeout_s,
                             )
                             _add_phase_time(tel, "coding", t0)
                             tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
@@ -410,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
         ("--max-story-attempts", {"type": int, "default": 2}), ("--select-model", {}), ("--ci-check", {"default": "test"}),
         ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
+        ("--author-timeout-s", {"type": int, "default": None}),
     )
     for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
@@ -429,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
         ledger_path=args.ledger_file, provenance_dir=args.provenance_dir, max_story_attempts=args.max_story_attempts,
         select={"model": args.select_model} if args.select_model else None, ci_check=args.ci_check,
         review_profile=args.review_profile,
+        author_call_timeout_s=args.author_timeout_s,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

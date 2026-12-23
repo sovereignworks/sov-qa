@@ -302,6 +302,17 @@ def _failure_reason_for_run(run: dict) -> str:
     return "author_call_failed"
 
 
+def _call_and_reconcile_author(agent: AgentClient, call_payload: dict, *, timeout_s: int) -> tuple[dict, str, str]:
+    run = _invoke_author_call(agent, call_payload, timeout_s=timeout_s)
+    orig_call_id = str(run.get("id") or "")
+    orig_reason = _failure_reason_for_run(run) if run.get("state") != "done" else ""
+    if run.get("state") != "done" and _is_timeout_run(run):
+        run = _reconcile_timed_out_call(agent, run)
+    call_id = str(run.get("id") or orig_call_id)
+    final_reason = orig_reason if orig_reason in ("author_call_poll_error", "author_call_timeout") else _failure_reason_for_run(run)
+    return run, call_id, final_reason
+
+
 def _invoke_author_call(agent: AgentClient, call_payload: dict, *, timeout_s: int) -> dict:
     created_ids: list[str] = []
     kw: dict[str, object] = {}
@@ -500,10 +511,7 @@ def author_story(
             story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
             select=select, parent_commit_sha=pinned_parent, timeout_s=eff_timeout_s,
         )
-        run = _invoke_author_call(agent, call_payload, timeout_s=eff_timeout_s)
-        if run.get("state") != "done" and _is_timeout_run(run):
-            run = _reconcile_timed_out_call(agent, run)
-        call_id = str(run.get("id") or "")
+        run, call_id, final_reason = _call_and_reconcile_author(agent, call_payload, timeout_s=eff_timeout_s)
         usage_calls.append(extract_run_usage(run))
         if run.get("state") != "done":
             last_error = feedback = f"agent_call_failed:{run.get('error') or run.get('state')}"
@@ -511,7 +519,7 @@ def author_story(
                 full_repo=full_repo, story_id=story_id, execution_mode=execution_mode,
                 round_idx=round_idx, usage_calls=usage_calls, last_error=last_error,
                 call_id=call_id, call_state=str(run.get("state") or "unknown"),
-                prior_patch=prior_patch, reason=_failure_reason_for_run(run),
+                prior_patch=prior_patch, reason=final_reason,
             )
 
         patch, changed_files = str(run.get("workspace_patch") or ""), list(run.get("changed_files") or [])
@@ -627,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--max-rounds", {"type": int, "default": 2}), ("--select-model", {}), ("--select-family", {}),
         ("--execution-mode", {"default": "autonomous_sprint", "choices": EXECUTION_MODES}),
         ("--decision-brief", {"default": ""}),
+        ("--call-timeout-s", {"type": int, "default": None}),
     )
     for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
@@ -641,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
         gh=GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api) if args.github_token_file else None,
         base_branch=args.base_branch, max_rounds=args.max_rounds, select=select or None,
         execution_mode=args.execution_mode, decision_brief=args.decision_brief,
+        call_timeout_s=args.call_timeout_s,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1
