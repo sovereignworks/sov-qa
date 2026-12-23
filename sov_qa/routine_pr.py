@@ -20,6 +20,8 @@ from .approval_gate import (
     AGILE_HANDOFF_FETCH_LIMIT,
     POLICY_CHECK_NAME,
     evaluate_v3_policy_gate,
+    format_policy_gate_summary,
+    has_verified_policy_gate_check,
 )
 from .http_util import (
     AgileClient,
@@ -47,6 +49,7 @@ from .ship import (
     _enqueue_and_wait,
     verify_required_checks,
 )
+from .two_key_gate import resolve_actual_author_principal
 
 SOVWORKS_REVIEWER_APP_ID = 6105695
 MERGE_READY_REF_ID = "qa-routine-merge-ready"
@@ -303,15 +306,15 @@ def _resolve_routine_cmp_base(gh_read: GitHubClient, owner: str, short: str, bas
     return base_sha
 
 
-def _check_protected_gate(
+def _check_protected_gate_v3(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
     full_repo: str, head_sha: str, revision_changed: bool, *, agile: AgileClient | None = None,
-) -> tuple[list[str], str, dict[str, Any] | None]:
+) -> tuple[list[str], str, dict[str, Any] | None, dict[str, Any] | None]:
     patches = gh_read.list_pr_file_patches(owner, short, target.pr_number)
     if not patches:
-        return [], "", _res(ok=False, action="held", reason="no_changed_files", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+        return [], "", _res(ok=False, action="held", reason="no_changed_files", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha), None
     if not (protected := _protected_paths(patches)):
-        return [], "", None
+        return [], "", None, None
     if agile is not None:
         base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
         cmp_base = _resolve_routine_cmp_base(gh_read, owner, short, base_sha, head_sha)
@@ -325,11 +328,21 @@ def _check_protected_gate(
             trusted_origin_author=target.origin_author,
         )
         if v3["ok"]:
-            return protected, str(v3["approved_by"]), None
-        return protected, "", _res(ok=False, action="held", reason=str(v3["reason"]), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed)
+            return protected, str(v3["approved_by"]), None, v3
+        return protected, "", _res(ok=False, action="held", reason=str(v3["reason"]), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed), v3
     if (approver := resolve_pr_human_gate_approver(gh_read, owner, short, pr, head_sha)):
-        return protected, approver, None
-    return protected, "", _res(ok=False, action="held", reason="protected_path_requires_exact_head_human_approval", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, revision_changed=revision_changed)
+        return protected, approver, None, None
+    return protected, "", _res(ok=False, action="held", reason="protected_path_requires_exact_head_human_approval", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, revision_changed=revision_changed), None
+
+
+def _check_protected_gate(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
+    full_repo: str, head_sha: str, revision_changed: bool, *, agile: AgileClient | None = None,
+) -> tuple[list[str], str, dict[str, Any] | None]:
+    protected, approver, prot_hold, _ = _check_protected_gate_v3(
+        gh_read, owner, short, target, pr, full_repo, head_sha, revision_changed, agile=agile,
+    )
+    return protected, approver, prot_hold
 
 
 def _check_mergeability(
@@ -469,7 +482,7 @@ def _current_human_approval_ts(gh_read: GitHubClient, owner: str, short: str, pr
     return approver, (max(ts_vals) if ts_vals else None)
 
 
-_GUARD_STEP_TOKENS = ("gate-guard", "gate tamper", "approval guard")
+_GUARD_STEP_TOKENS = ("gate-guard", "gate guard", "gate tamper", "approval guard")
 
 
 def _job_failed_only_for_gate_guard(job: dict[str, Any]) -> bool:
@@ -500,13 +513,40 @@ def _find_stale_approval_run(runs: list[dict[str, Any]]) -> tuple[bool, int]:
     return False, (int(max(failed_runs, key=lambda r: int(r.get("id") or 0))["id"]) if failed_runs else 0)
 
 
+def _verified_app_policy_approval_ts(
+    checks: list[dict[str, Any]], *, policy_class: str, head_sha: str, base_sha: str, digest: str, app_id: int,
+) -> tuple[str, datetime.datetime | None]:
+    ok, _ = has_verified_policy_gate_check(
+        checks, repo_class=policy_class, head_sha=head_sha, base_sha=base_sha, digest=digest, app_id=app_id,
+    )
+    if not ok:
+        return "", None
+    latest = _latest_check(checks, POLICY_CHECK_NAME, app_id)
+    if latest is None:
+        return "", None
+    return f"app:{app_id}", _parse_iso_ts(latest.get("completed_at"))
+
+
+def _resolve_stale_rerun_approval(
+    gh_read: GitHubClient, owner: str, short: str, pr: dict[str, Any], head_sha: str,
+    app_approval: tuple[str, datetime.datetime | None] | None,
+) -> tuple[str, datetime.datetime | None]:
+    approver, approved_at = _current_human_approval_ts(gh_read, owner, short, pr, head_sha)
+    if approver and approved_at is not None:
+        return approver, approved_at
+    if app_approval is not None and app_approval[0] and app_approval[1] is not None:
+        return app_approval
+    return "", None
+
+
 def _maybe_rerun_stale_approval_ci(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any], full_repo: str, head_sha: str,
     protected: list[str], state: dict[str, Any], *, ci_rerun_client: GitHubClient | None, dry_run: bool,
+    app_approval: tuple[str, datetime.datetime | None] | None = None,
 ) -> dict[str, Any] | None:
     if not protected or not hasattr(gh_read, "list_workflow_runs_for_sha") or not hasattr(gh_read, "list_workflow_run_jobs"):
         return None
-    approver, approved_at = _current_human_approval_ts(gh_read, owner, short, pr, head_sha)
+    approver, approved_at = _resolve_stale_rerun_approval(gh_read, owner, short, pr, head_sha, app_approval)
     if not approver or approved_at is None:
         return None
     active, run_id = _find_stale_approval_run(gh_read.list_workflow_runs_for_sha(owner, short, head_sha))
@@ -525,6 +565,8 @@ def _maybe_rerun_stale_approval_ci(
         client.rerun_failed_jobs(owner, short, run_id)
     except HttpClientError as exc:
         return _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
+    except (OSError, TimeoutError) as exc:
+        return _res(ok=False, action="held", reason=f"ci_rerun_transient:{type(exc).__name__}", retryable=True, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
     reruns[rerun_key] = {"head_sha": head_sha, "run_id": run_id, "approved_by": approver, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
     state["ci_reruns"] = dict(list(reruns.items())[-20:])
     return _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
@@ -548,6 +590,25 @@ def _build_required_check_map(
     return req
 
 
+def _handle_failed_ci_rerun(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
+    full_repo: str, head_sha: str, protected: list[str], checks: list[dict[str, Any]],
+    v3_res: dict[str, Any] | None, state: dict[str, Any], *,
+    ci_rerun_client: GitHubClient | None, dry_run: bool,
+) -> dict[str, Any] | None:
+    app_approval: tuple[str, datetime.datetime | None] | None = None
+    if isinstance(v3_res, dict) and v3_res.get("ok"):
+        base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+        app_approval = _verified_app_policy_approval_ts(
+            checks, policy_class=str(v3_res["policy_class"]), head_sha=head_sha,
+            base_sha=base_sha, digest=str(v3_res["protected_blob_digest"]), app_id=target.review_app_id,
+        )
+    return _maybe_rerun_stale_approval_ci(
+        gh_read, owner, short, target, pr, full_repo, head_sha, protected, state,
+        ci_rerun_client=ci_rerun_client, dry_run=dry_run, app_approval=app_approval,
+    )
+
+
 def _reconcile_locked(
     target: RoutinePRTarget, ci_checks: tuple[str, ...], owner: str, short: str, full_repo: str,
     *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]],
@@ -560,7 +621,7 @@ def _reconcile_locked(
     head_sha = validate_sha(str((pr.get("head") or {}).get("sha") or ""))
     rev_changed = bool(state.get("last_head_sha")) and state["last_head_sha"] != head_sha
     state["last_head_sha"] = head_sha
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile)
+    protected, approver, prot_hold, v3_res = _check_protected_gate_v3(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile)
     if prot_hold is not None:
         return prot_hold
     if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router, dry_run=dry_run)) is not None:
@@ -570,7 +631,7 @@ def _reconcile_locked(
     if ci_state == "pending":
         return _res(ok=True, action="waiting", reason=f"waiting_for_ci:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, revision_changed=rev_changed)
     if ci_state == "failed":
-        if (rerun_res := _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run)) is not None:
+        if (rerun_res := _handle_failed_ci_rerun(gh_read, owner, short, target, pr, full_repo, head_sha, protected, checks, v3_res, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run)) is not None:
             return rerun_res
         return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items, dedupe_reason="ci_failed", dry_run=dry_run)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)
@@ -980,6 +1041,114 @@ def consume_merge_ready_handoffs(
     return {"ok": all(bool(r.get("ok")) or r.get("action") in ("held", "rejected") for r in results), "action": "consume_completed", "processed": len(results), "results": results}
 
 
+def _ensure_policy_gate_check(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, checks: list[dict[str, Any]],
+    *, head_sha: str, base_sha: str, v3: dict[str, Any], dry_run: bool,
+) -> tuple[bool, datetime.datetime | None]:
+    pclass = str(v3["policy_class"])
+    digest = str(v3["protected_blob_digest"])
+    who, ts = _verified_app_policy_approval_ts(
+        checks, policy_class=pclass, head_sha=head_sha, base_sha=base_sha, digest=digest, app_id=target.review_app_id,
+    )
+    if who and ts is not None:
+        return False, ts
+    if dry_run:
+        return False, datetime.datetime.now(datetime.UTC)
+    summary = format_policy_gate_summary(
+        policy_class=pclass, head_sha=head_sha, base_sha=base_sha, digest=digest,
+        reason=str(v3["reason"]), approved_by=str(v3["approved_by"]),
+    )
+    created = gh_read.create_check_run(
+        owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="success",
+        title=f"Policy v3 Class {pclass} verified", summary=summary,
+    )
+    pub_ts = _parse_iso_ts((created or {}).get("completed_at")) if isinstance(created, dict) else None
+    return True, (pub_ts or datetime.datetime.now(datetime.UTC))
+
+
+def _policy_wake_preflight(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str,
+) -> tuple[dict[str, Any], str, str, list[str], dict[str, Any] | None]:
+    pr = gh_read.get_pr(owner, short, target.pr_number)
+    if (elig := _check_pr_eligibility(pr, target, full_repo)) is not None:
+        return pr, "", "", [], {**elig, "model_calls": 0}
+    head_sha = validate_sha(str((pr.get("head") or {}).get("sha") or ""))
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+    patches = gh_read.list_pr_file_patches(owner, short, target.pr_number)
+    if not patches:
+        return pr, head_sha, base_sha, [], _res(ok=False, action="held", reason="no_changed_files", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, model_calls=0)
+    if not (protected := _protected_paths(patches)):
+        return pr, head_sha, base_sha, [], _res(ok=True, action="noop", reason="no_protected_files", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, model_calls=0)
+    pr_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+    if not resolve_actual_author_principal(pr_login, trusted_origin_author=target.origin_author):
+        return pr, head_sha, base_sha, protected, _res(ok=False, action="held", reason="missing_or_bot_pr_author_id", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, model_calls=0)
+    return pr, head_sha, base_sha, protected, None
+
+
+def _run_policy_wake_locked(
+    gh_read: GitHubClient, agile: AgileClient, owner: str, short: str, target: RoutinePRTarget,
+    full_repo: str, key: str, state_dir: Path | None, *, ci_rerun_client: GitHubClient | None, dry_run: bool,
+) -> dict[str, Any]:
+    p = (state_dir / f"{key}.json") if state_dir is not None else None
+    raw = json.loads(p.read_text(encoding="utf-8")) if (p is not None and p.is_file()) else None
+    state = raw if isinstance(raw, dict) else {"last_head_sha": "", "routed": {}, "history": []}
+    pr, head_sha, base_sha, protected, early = _policy_wake_preflight(gh_read, owner, short, target, full_repo)
+    if early is not None:
+        return early
+    cmp_base = _resolve_routine_cmp_base(gh_read, owner, short, base_sha, head_sha)
+    pr_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+    v3 = evaluate_v3_policy_gate(
+        repo_slug=full_repo, pr_number=target.pr_number, pr_author_id=pr_login,
+        head_sha=head_sha, base_sha=base_sha, protected_files=protected,
+        fetch_base_file=lambda rel: _read_github_blob(gh_read, owner, short, cmp_base, rel),
+        fetch_head_file=lambda rel: _read_github_blob(gh_read, owner, short, head_sha, rel),
+        fetch_handoffs=_routine_handoff_fetcher(agile),
+        trusted_origin_author=target.origin_author,
+    )
+    if not v3.get("ok"):
+        return _res(ok=False, action="held", reason=str(v3.get("reason") or "policy_v3_blocked"), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3.get("policy_class"), model_calls=0)
+    checks = gh_read.list_check_runs(owner, short, head_sha)
+    published, approved_at = _ensure_policy_gate_check(gh_read, owner, short, target, checks, head_sha=head_sha, base_sha=base_sha, v3=v3, dry_run=dry_run)
+    return _finish_policy_wake(gh_read, owner, short, target, pr, full_repo, head_sha, protected, checks, v3, state, key, state_dir, published=published, approved_at=approved_at, ci_rerun_client=ci_rerun_client, dry_run=dry_run)
+
+
+def _finish_policy_wake(
+    gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
+    full_repo: str, head_sha: str, protected: list[str], checks: list[dict[str, Any]], v3: dict[str, Any],
+    state: dict[str, Any], key: str, state_dir: Path | None, *,
+    published: bool, approved_at: datetime.datetime | None, ci_rerun_client: GitHubClient | None, dry_run: bool,
+) -> dict[str, Any]:
+    app_approval = (f"app:{target.review_app_id}", approved_at) if approved_at is not None else None
+    ci_state, ci_items = _evaluate_ci(checks, target.required_ci_checks, target.trusted_ci_app_id)
+    if ci_state != "failed":
+        return _res(ok=True, action="policy_published" if published else "policy_verified", reason=str(v3.get("reason") or "policy_v3_verified"), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3.get("policy_class"), policy_check_published=published, model_calls=0)
+    rerun_res = _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run, app_approval=app_approval)
+    if rerun_res is None:
+        return _res(ok=False, action="held", reason=f"ci_failed_non_stale:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, policy_check_published=published, policy_class=v3.get("policy_class"), model_calls=0)
+    out = {**rerun_res, "policy_check_published": published, "policy_class": v3.get("policy_class"), "model_calls": 0}
+    if not dry_run:
+        _save_state(state_dir, key, state, out)
+    return out
+
+
+def reconcile_policy_only_wake(
+    repo_slug: str, pr_number: int, *, assignments: dict[tuple[str, int], RoutinePRTarget],
+    enrolled: dict[str, Any], gh_read: GitHubClient, agile: AgileClient | None,
+    state_dir: Path | None = None, ci_rerun_client: GitHubClient | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Deterministic pre-CI policy-only wake: binds App check and triggers at most one stale gate-guard rerun (0 model calls, 0 merges)."""
+    target = assignments.get((repo_slug.strip().lower(), int(pr_number)))
+    if target is None:
+        return _res(ok=False, action="rejected", reason="unassigned_or_revoked_target", repo=repo_slug, pr_number=int(pr_number), model_calls=0)
+    owner, short = assert_direct_review_repo(target.repo, enrolled)
+    full_repo = f"{owner}/{short}"
+    if agile is None:
+        return _res(ok=False, action="held", reason="policy_v3_agile_client_required", repo=full_repo, pr_number=target.pr_number, model_calls=0)
+    key = f"{owner}__{short}__{target.pr_number}"
+    with _target_lock(state_dir, key):
+        return _run_policy_wake_locked(gh_read, agile, owner, short, target, full_repo, key, state_dir, ci_rerun_client=ci_rerun_client, dry_run=dry_run)
+
+
 def _parse_routine_cli(argv: list[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="sov-qa-routine-pr")
     for flag, kw in (
@@ -997,9 +1166,24 @@ def _parse_routine_cli(argv: list[str] | None) -> argparse.Namespace:
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"default": ""}),
         ("--merge-ready-recipient", {"default": ""}), ("--consume-merge-ready", {"action": "store_true"}),
         ("--handoff-id", {"default": ""}), ("--allowed-merge-sender", {"action": "append", "default": []}),
+        ("--policy-only-wake", {"action": "store_true"}),
     ):
         ap.add_argument(flag, **kw)  # type: ignore[arg-type]
     return ap.parse_args(argv)
+
+
+def _dispatch_policy_wake_cli(
+    args: argparse.Namespace, *, enrolled: dict[str, Any], gh_read: GitHubClient,
+    ci_rerun: GitHubClient | None, agile: AgileClient | None,
+) -> dict[str, Any]:
+    if not (args.assignments_file and args.repo and args.pr):
+        raise SystemExit("--policy-only-wake requires --assignments-file, --repo, and --pr")
+    return reconcile_policy_only_wake(
+        args.repo, args.pr, assignments=load_routine_assignments(args.assignments_file),
+        enrolled=enrolled, gh_read=gh_read, agile=agile,
+        state_dir=Path(args.state_dir) if args.state_dir else None,
+        ci_rerun_client=ci_rerun, dry_run=bool(args.dry_run),
+    )
 
 
 def _dispatch_cli_mode(
@@ -1037,7 +1221,12 @@ def main(argv: list[str] | None = None) -> int:
     agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
     notifier = agile_architect_ci_notifier(agile) if agile is not None else None
     merge_ready = agile_merge_ready_notifier(agile, recipient=args.merge_ready_recipient) if (agile is not None and args.merge_ready_recipient) else None
-    res = _dispatch_cli_mode(args, enrolled=load_direct_review_repos(args.enrolled_repos), gh_read=gh_read, gh_merge=gh_merge, ci_rerun=ci_rerun, runner=runner, agile=agile, notifier=notifier, merge_ready=merge_ready)
+    enrolled = load_direct_review_repos(args.enrolled_repos)
+    res = (
+        _dispatch_policy_wake_cli(args, enrolled=enrolled, gh_read=gh_read, ci_rerun=ci_rerun, agile=agile)
+        if args.policy_only_wake
+        else _dispatch_cli_mode(args, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, ci_rerun=ci_rerun, runner=runner, agile=agile, notifier=notifier, merge_ready=merge_ready)
+    )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
