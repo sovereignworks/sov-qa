@@ -283,7 +283,7 @@ def _check_matches_target(chk: Any, head_sha: str, expected_app_id: int | None) 
     if chk_sha and chk_sha != head_sha:
         return ""
     app_id = _check_app_id(chk)
-    if expected_app_id is not None and app_id is not None and app_id != expected_app_id:
+    if expected_app_id is not None and app_id != expected_app_id:
         return ""
     return name
 
@@ -291,12 +291,14 @@ def _check_matches_target(chk: Any, head_sha: str, expected_app_id: int | None) 
 def _latest_matching_checks(
     checks: list[dict[str, Any]], head_sha: str, expected_app_id: int | None,
 ) -> dict[str, dict[str, Any]]:
-    latest: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
+    latest: dict[str, tuple[tuple[int, str], dict[str, Any]]] = {}
     for chk in checks:
         name = _check_matches_target(chk, head_sha, expected_app_id)
         if not name:
             continue
-        key = (str(chk.get("completed_at") or chk.get("started_at") or ""), int(chk.get("id") or 0))
+        # Check-run IDs are monotonic in GitHub API; a newer queued/in-progress run with
+        # completed_at="" must always supersede an older completed green run.
+        key = (int(chk.get("id") or 0), str(chk.get("completed_at") or chk.get("started_at") or ""))
         prev = latest.get(name)
         if prev is None or key >= prev[0]:
             latest[name] = (key, chk)

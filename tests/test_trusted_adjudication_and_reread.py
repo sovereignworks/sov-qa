@@ -75,8 +75,8 @@ class _FakeGH:
         self.shas = shas
         self.files = files or ["tools/runner.py"]
         self.checks = list(checks) if checks is not None else [
-            {"id": 101, "name": "gate-guard", "status": "completed", "conclusion": "success"},
-            {"id": 102, "name": "test", "status": "completed", "conclusion": "success"},
+            {"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success"},
+            {"id": 102, "name": "test", "app_id": 15368, "status": "completed", "conclusion": "success"},
         ]
         self.reviews = list(reviews or [])
         self.labels = list(labels or [])
@@ -261,7 +261,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             ("duplicate_json_key", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(raw_body='{"verdict":"REJECT","verdict":"APPROVE"}')]), "duplicate_json_key"),
             ("swapped_head_in_handoff", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(head_sha="f" * 40)]), "handoff_body_ref_mismatch:head_sha"),
             ("missing_approve_word", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(verdict="HOLD")]), "handoff_receipt_verdict_invalid"),
-            ("caller_omits_required_test", self._disp(ci_required_checks=[{"name": "gate-guard", "id": 101}]), _FakeGH(self.shas, checks=[{"id": 101, "name": "gate-guard", "status": "completed", "conclusion": "success"}]), good_agile, "required_ci_check_not_green:test"),
+            ("caller_omits_required_test", self._disp(ci_required_checks=[{"name": "gate-guard", "id": 101}]), _FakeGH(self.shas, checks=[{"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success"}]), good_agile, "required_ci_check_not_green:test"),
             ("untrusted_adjudicator", self._disp(adjudicator="neon"), _FakeGH(self.shas), good_agile, "untrusted_adjudicator"),
             ("tree_mismatch", self._disp(tree_sha="a" * 40), _FakeGH(self.shas), _FakeAgile([self._handoff_row()]), "handoff_body_ref_mismatch:tree_sha"),
             ("missing_finding", self._disp(resolved_findings=[{"finding": self.findings[0], "status": "resolved"}]), _FakeGH(self.shas), good_agile, "unresolved_findings"),
@@ -354,6 +354,34 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         )
         self.assertFalse(res_sup["ok"])
         self.assertEqual(res_sup["reason"], "required_ci_check_not_green:test")
+
+        # 2b. Newer queued run with empty completed_at supersedes older green; app_id=None rejected.
+        pending_checks = [
+            {"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success", "completed_at": "2026-12-23T12:00:00Z"},
+            {"id": 1, "name": "test", "app_id": 15368, "status": "completed", "conclusion": "success", "completed_at": "2026-12-23T12:00:00Z"},
+            {"id": 2, "name": "test", "app_id": 15368, "status": "queued", "conclusion": "", "completed_at": ""},
+        ]
+        res_pend = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled={"sovereignworks/sov-qa": {}}, gh=_FakeGH(self.shas, checks=pending_checks),
+            agile=_FakeAgile([self._handoff_row()]), ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_pend["ok"])
+        self.assertEqual(res_pend["reason"], "required_ci_check_not_green:test")
+
+        no_app_checks = [
+            {"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success"},
+            {"id": 102, "name": "test", "app_id": None, "status": "completed", "conclusion": "success"},
+        ]
+        res_noapp = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled={"sovereignworks/sov-qa": {}}, gh=_FakeGH(self.shas, checks=no_app_checks),
+            agile=_FakeAgile([self._handoff_row()]), ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_noapp["ok"])
+        self.assertEqual(res_noapp["reason"], "required_ci_check_not_green:test")
 
         # 3. sov-workflow (no Actions CI) dry-run passes ONLY with receipt-bound evidence_sha256.
         wf_root = self.td / "wf_mirrors"
