@@ -87,6 +87,7 @@ class _FakeGH:
     def get_pr(self, owner: str, repo: str, number: int) -> dict[str, Any]:
         return {
             "state": self.state, "merged": False, "labels": self.labels,
+            "user": {"login": "sovworks-builder[bot]"},
             "head": {"sha": self.shas["head_sha"]}, "base": {"sha": self.shas["base_sha"], "ref": "main"},
         }
 
@@ -105,7 +106,7 @@ class _FakeGH:
         rec = {
             "id": cid, "name": kw["name"], "app_id": SOVWORKS_REVIEWER_APP_ID,
             "status": "completed", "conclusion": kw["conclusion"],
-            "output": {"title": kw["title"], "summary": kw["summary"]},
+            "output_summary": kw["summary"],
         }
         self.posted_checks.append(rec)
         self.checks.append(rec)
@@ -158,6 +159,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         ref_id: str = "adjudication:sovereignworks/sov-qa#117", verdict: str = "APPROVE",
         pr_number: int | str = 117, head_sha: str | None = None,
         raw_body: str | None = None, no_new_findings: bool = True,
+        resolved_fingerprints: list[str] | None = None,
     ) -> dict[str, Any]:
         payload = {
             "schema": "sov-qa.adjudication/1",
@@ -171,6 +173,9 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "parent_sha": self.shas["r2_sha"],
             "expected_prior_round_sha": self.shas["r2_sha"],
             "no_new_findings": no_new_findings,
+            "resolved_fingerprints": (
+                resolved_fingerprints if resolved_fingerprints is not None else [_finding_fingerprint(f) for f in self.findings]
+            ),
         }
         return {
             "id": "154d182702ed4418843c588a7b5f33cd",
@@ -268,17 +273,36 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             ("new_findings_open", self._disp(no_new_findings=False), _FakeGH(self.shas), good_agile, "new_findings_not_cleared"),
             ("hold_label", self._disp(), _FakeGH(self.shas, labels=[{"name": "hold"}]), good_agile, "hold_label_present"),
             ("protected_unapproved", self._disp(), _FakeGH(self.shas, files=["sov_qa/adjudication.py"]), good_agile, "protected_approval_required"),
+            ("receipt_missing_finding_fp", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(resolved_fingerprints=[_finding_fingerprint(self.findings[0])])]), "handoff_receipt_findings_mismatch"),
+            ("self_adjudication_origin", self._disp(), _FakeGH(self.shas), good_agile, "self_adjudication_forbidden"),
         )
         for name, disp, gh, agile, needle in cases:
             with self.subTest(case=name):
+                origin = "sovworks_architect" if name == "self_adjudication_origin" else ""
                 res = adjudicate_pr_round_cap(
                     repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=disp,
                     enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
                     mirror_root=self.mirror_root, task_key=self.task_key,
+                    trusted_origin_author=origin,
                 )
                 self.assertFalse(res["ok"] or res["approved"])
                 self.assertIn(needle, res["reason"])
                 self.assertEqual(gh.posted_checks, [])
+
+        # Missing origin author identity fails closed.
+        class _NoUserGH(_FakeGH):
+            def get_pr(self, owner: str, repo: str, number: int) -> dict[str, Any]:
+                d = super().get_pr(owner, repo, number)
+                d.pop("user", None)
+                return d
+        gh_nouser = _NoUserGH(self.shas)
+        res_nouser = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=enrolled, gh=gh_nouser, agile=good_agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_nouser["ok"])
+        self.assertEqual(res_nouser["reason"], "author_identity_missing")
 
         # Protected file with exact-head @markcromwell approval passes.
         gh_ok = _FakeGH(self.shas, files=["sov_qa/adjudication.py"], reviews=[{"state": "APPROVED", "commit_id": self.shas["head_sha"], "user": {"login": "markcromwell"}}])
@@ -411,7 +435,9 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "schema": "sov-qa.adjudication/1", "verdict": "APPROVE", "repo": "sovereignworks/sov-workflow",
             "pr_number": 51, "task_key": wf_key, "head_sha": wf_shas["head_sha"], "tree_sha": wf_shas["tree_sha"],
             "base_sha": wf_shas["base_sha"], "parent_sha": wf_shas["r2_sha"],
-            "expected_prior_round_sha": wf_shas["r2_sha"], "no_new_findings": True, "test_evidence": ev_good,
+            "expected_prior_round_sha": wf_shas["r2_sha"], "no_new_findings": True,
+            "resolved_fingerprints": [_finding_fingerprint(f) for f in self.findings],
+            "test_evidence": ev_good,
         }
         wf_agile = _FakeAgile([{
             "id": "wf-h1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
