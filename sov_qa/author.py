@@ -366,10 +366,23 @@ def _author_timeout_result(
     }
 
 
+def build_author_idempotency_key(
+    *, operation_id: str, step_id: str, story_id: str, round_idx: int, attempt_nonce: str = "",
+) -> str:
+    """Build opaque broker idempotency key from durable workflow/step/story/round identity (zero prompt or patch data)."""
+    material = json.dumps(
+        [str(operation_id).strip(), str(step_id).strip(), str(story_id).strip(), int(round_idx), str(attempt_nonce).strip()],
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+    return f"qa-author:{digest}"
+
+
 def _build_author_call_payload(
     *, prompt: str, short: str, full_repo: str, branch: str, base_branch: str, story_id: str,
     pr_number: int | None, prior_patch: str, prior_base_sha: str, select: dict | None,
     parent_commit_sha: str = "", timeout_s: int = DEFAULT_AUTHOR_TIMEOUT_S,
+    operation_id: str = "", step_id: str = "", round_idx: int = 1, attempt_nonce: str = "",
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "prompt": prompt,
@@ -383,6 +396,11 @@ def _build_author_call_payload(
         "timeout_s": _clamp_author_timeout_s(timeout_s),
         "wait_s": 60,
     }
+    if operation_id:
+        payload["idempotency_key"] = build_author_idempotency_key(
+            operation_id=operation_id, step_id=step_id, story_id=story_id,
+            round_idx=round_idx, attempt_nonce=attempt_nonce,
+        )
     if prior_patch:
         payload["workspace_patch"] = prior_patch
     if select:
@@ -486,6 +504,9 @@ def author_story(
     branch_name: str = "",
     require_red_green: bool = False,
     call_timeout_s: int | None = None,
+    operation_id: str = "",
+    step_id: str = "",
+    attempt_nonce: str = "",
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run deterministic gates locally, then commit/push/PR."""
     if execution_mode not in EXECUTION_MODES:
@@ -510,6 +531,7 @@ def author_story(
             prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
             story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
             select=select, parent_commit_sha=pinned_parent, timeout_s=eff_timeout_s,
+            operation_id=operation_id, step_id=step_id, round_idx=round_idx, attempt_nonce=attempt_nonce,
         )
         run, call_id, final_reason = _call_and_reconcile_author(agent, call_payload, timeout_s=eff_timeout_s)
         usage_calls.append(extract_run_usage(run))
