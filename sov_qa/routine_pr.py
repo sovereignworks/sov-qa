@@ -539,37 +539,128 @@ def _resolve_stale_rerun_approval(
     return "", None
 
 
+MAX_KNOWN_RERUN_REFUSALS = 2
+
+
+def _run_attempt_of(runs: list[dict[str, Any]], run_id: int) -> int:
+    match = next((r for r in runs if int(r.get("id") or 0) == run_id), None)
+    if not isinstance(match, dict):
+        return 1
+    try:
+        return max(1, int(match.get("run_attempt") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _persist_rerun_record(
+    state: dict[str, Any], state_dir: Path | None, state_key: str,
+    rerun_key: str, record: dict[str, Any], res: dict[str, Any],
+) -> None:
+    reruns = dict(state.get("ci_reruns") or {})
+    reruns[rerun_key] = record
+    state["ci_reruns"] = dict(list(reruns.items())[-20:])
+    if state_dir is not None and state_key:
+        _save_state(state_dir, state_key, state, res)
+
+
+def _reconcile_prior_rerun(
+    prior: Any, *, runs: list[dict[str, Any]], run_id: int, full_repo: str,
+    pr_number: int, head_sha: str, approver: str,
+) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+    if not isinstance(prior, dict):
+        return True, None, None
+    status = str(prior.get("status") or "triggered")
+    if status == "triggered":
+        return False, None, None
+    if status == "pending_unknown":
+        cur_attempt = _run_attempt_of(runs, run_id)
+        if cur_attempt > int(prior.get("pre_run_attempt") or 1):
+            updated = {**prior, "status": "triggered", "confirmed_attempt": cur_attempt, "confirmed_ts": datetime.datetime.now(datetime.UTC).isoformat()}
+            return False, _res(ok=True, action="waiting", reason="ci_rerun_confirmed_active", repo=full_repo, pr_number=pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver), updated
+        return False, _res(ok=False, action="held", reason="ci_rerun_outcome_unknown", repo=full_repo, pr_number=pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver), None
+    if status == "refused":
+        if int(prior.get("attempts") or 1) >= MAX_KNOWN_RERUN_REFUSALS:
+            return False, _res(ok=False, action="held", reason="ci_rerun_refusal_cap_reached", repo=full_repo, pr_number=pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver), None
+        return True, None, prior
+    return False, None, None
+
+
+def _execute_rerun_post(
+    client: GitHubClient, owner: str, short: str, target: RoutinePRTarget, full_repo: str,
+    head_sha: str, run_id: int, approver: str, pre_attempt: int, prior_attempts: int,
+    state: dict[str, Any], state_dir: Path | None, state_key: str, rerun_key: str,
+) -> dict[str, Any]:
+    now_ts = datetime.datetime.now(datetime.UTC).isoformat()
+    attempts = prior_attempts + 1
+    pending_rec = {
+        "status": "pending_unknown", "head_sha": head_sha, "run_id": run_id,
+        "pre_run_attempt": pre_attempt, "attempts": attempts, "approved_by": approver, "ts": now_ts,
+    }
+    pending_res = _res(ok=False, action="held", reason="ci_rerun_outcome_unknown", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
+    _persist_rerun_record(state, state_dir, state_key, rerun_key, pending_rec, pending_res)
+    try:
+        client.rerun_failed_jobs(owner, short, run_id)
+    except HttpClientError as exc:
+        if exc.status >= 500:
+            return _res(ok=False, action="held", reason=f"ci_rerun_outcome_unknown:http_{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
+        ref_rec = {**pending_rec, "status": "refused", "http_status": exc.status}
+        ref_res = _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
+        _persist_rerun_record(state, state_dir, state_key, rerun_key, ref_rec, ref_res)
+        return ref_res
+    except (OSError, TimeoutError) as exc:
+        return _res(ok=False, action="held", reason=f"ci_rerun_outcome_unknown:{type(exc).__name__}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
+    ok_rec = {**pending_rec, "status": "triggered"}
+    ok_res = _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
+    _persist_rerun_record(state, state_dir, state_key, rerun_key, ok_rec, ok_res)
+    return ok_res
+
+
+def _resolve_rerun_client(ci_rerun_client: GitHubClient | None, gh_read: GitHubClient) -> GitHubClient | None:
+    client = ci_rerun_client or gh_read
+    return client if hasattr(client, "rerun_failed_jobs") else None
+
+
+def _can_inspect_workflow_runs(gh_read: GitHubClient, protected: list[str]) -> bool:
+    return bool(protected) and hasattr(gh_read, "list_workflow_runs_for_sha") and hasattr(gh_read, "list_workflow_run_jobs")
+
+
 def _maybe_rerun_stale_approval_ci(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any], full_repo: str, head_sha: str,
     protected: list[str], state: dict[str, Any], *, ci_rerun_client: GitHubClient | None, dry_run: bool,
     app_approval: tuple[str, datetime.datetime | None] | None = None,
+    state_dir: Path | None = None, state_key: str = "",
 ) -> dict[str, Any] | None:
-    if not protected or not hasattr(gh_read, "list_workflow_runs_for_sha") or not hasattr(gh_read, "list_workflow_run_jobs"):
+    if not _can_inspect_workflow_runs(gh_read, protected):
         return None
     approver, approved_at = _resolve_stale_rerun_approval(gh_read, owner, short, pr, head_sha, app_approval)
     if not approver or approved_at is None:
         return None
-    active, run_id = _find_stale_approval_run(gh_read.list_workflow_runs_for_sha(owner, short, head_sha))
+    runs = gh_read.list_workflow_runs_for_sha(owner, short, head_sha)
+    active, run_id = _find_stale_approval_run(runs)
     if active:
         return _res(ok=True, action="waiting", reason="ci_run_active", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, human_approved_by=approver)
-    reruns = dict(state.get("ci_reruns") or {})
+    if not run_id:
+        return None
     rerun_key = f"{head_sha}:{run_id}"
-    if not run_id or reruns.get(rerun_key) or not _is_sole_stale_approval_failure(gh_read.list_workflow_run_jobs(owner, short, run_id), approved_at):
+    allow, prior_res, updated_rec = _reconcile_prior_rerun(
+        dict(state.get("ci_reruns") or {}).get(rerun_key), runs=runs, run_id=run_id,
+        full_repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, approver=approver,
+    )
+    if not allow:
+        if updated_rec is not None and prior_res is not None and not dry_run:
+            _persist_rerun_record(state, state_dir, state_key, rerun_key, updated_rec, prior_res)
+        return prior_res
+    if not _is_sole_stale_approval_failure(gh_read.list_workflow_run_jobs(owner, short, run_id), approved_at):
         return None
     if dry_run:
         return _res(ok=True, action="would_rerun_stale_approval_ci", reason="dry_run_stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
-    client = ci_rerun_client or gh_read
-    if not hasattr(client, "rerun_failed_jobs"):
+    if (client := _resolve_rerun_client(ci_rerun_client, gh_read)) is None:
         return None
-    try:
-        client.rerun_failed_jobs(owner, short, run_id)
-    except HttpClientError as exc:
-        return _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
-    except (OSError, TimeoutError) as exc:
-        return _res(ok=False, action="held", reason=f"ci_rerun_transient:{type(exc).__name__}", retryable=True, repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
-    reruns[rerun_key] = {"head_sha": head_sha, "run_id": run_id, "approved_by": approver, "ts": datetime.datetime.now(datetime.UTC).isoformat()}
-    state["ci_reruns"] = dict(list(reruns.items())[-20:])
-    return _res(ok=True, action="ci_rerun_triggered", reason="stale_approval_gate_rerun", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id, human_approved_by=approver)
+    prior_attempts = int(updated_rec.get("attempts") or 0) if isinstance(updated_rec, dict) else 0
+    return _execute_rerun_post(
+        client, owner, short, target, full_repo, head_sha, run_id, approver,
+        _run_attempt_of(runs, run_id), prior_attempts, state, state_dir, state_key, rerun_key,
+    )
 
 
 def _merge_missing_hold(
@@ -595,6 +686,7 @@ def _handle_failed_ci_rerun(
     full_repo: str, head_sha: str, protected: list[str], checks: list[dict[str, Any]],
     v3_res: dict[str, Any] | None, state: dict[str, Any], *,
     ci_rerun_client: GitHubClient | None, dry_run: bool,
+    state_dir: Path | None = None, state_key: str = "",
 ) -> dict[str, Any] | None:
     app_approval: tuple[str, datetime.datetime | None] | None = None
     if isinstance(v3_res, dict) and v3_res.get("ok"):
@@ -606,6 +698,7 @@ def _handle_failed_ci_rerun(
     return _maybe_rerun_stale_approval_ci(
         gh_read, owner, short, target, pr, full_repo, head_sha, protected, state,
         ci_rerun_client=ci_rerun_client, dry_run=dry_run, app_approval=app_approval,
+        state_dir=state_dir, state_key=state_key,
     )
 
 
@@ -614,6 +707,7 @@ def _reconcile_locked(
     *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]],
     failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
     ci_rerun_client: GitHubClient | None = None, agile: AgileClient | None = None,
+    state_dir: Path | None = None, state_key: str = "",
 ) -> dict[str, Any]:
     pr = gh_read.get_pr(owner, short, target.pr_number)
     if (elig := _check_pr_eligibility(pr, target, full_repo)) is not None:
@@ -631,7 +725,7 @@ def _reconcile_locked(
     if ci_state == "pending":
         return _res(ok=True, action="waiting", reason=f"waiting_for_ci:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, revision_changed=rev_changed)
     if ci_state == "failed":
-        if (rerun_res := _handle_failed_ci_rerun(gh_read, owner, short, target, pr, full_repo, head_sha, protected, checks, v3_res, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run)) is not None:
+        if (rerun_res := _handle_failed_ci_rerun(gh_read, owner, short, target, pr, full_repo, head_sha, protected, checks, v3_res, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run, state_dir=state_dir, state_key=state_key)) is not None:
             return rerun_res
         return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items, dedupe_reason="ci_failed", dry_run=dry_run)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)
@@ -663,7 +757,7 @@ def reconcile_routine_pr(
         p = (state_dir / f"{key}.json") if state_dir is not None else None
         raw = json.loads(p.read_text(encoding="utf-8")) if (p is not None and p.is_file()) else None
         state = raw if isinstance(raw, dict) else {"last_head_sha": "", "routed": {}, "history": []}
-        res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile)
+        res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile, state_dir=state_dir, state_key=key)
         if not dry_run:
             _save_state(state_dir, key, state, res)
         return res
@@ -1122,7 +1216,7 @@ def _finish_policy_wake(
     ci_state, ci_items = _evaluate_ci(checks, target.required_ci_checks, target.trusted_ci_app_id)
     if ci_state != "failed":
         return _res(ok=True, action="policy_published" if published else "policy_verified", reason=str(v3.get("reason") or "policy_v3_verified"), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3.get("policy_class"), policy_check_published=published, model_calls=0)
-    rerun_res = _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run, app_approval=app_approval)
+    rerun_res = _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run, app_approval=app_approval, state_dir=state_dir, state_key=key)
     if rerun_res is None:
         return _res(ok=False, action="held", reason=f"ci_failed_non_stale:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, policy_check_published=published, policy_class=v3.get("policy_class"), model_calls=0)
     out = {**rerun_res, "policy_check_published": published, "policy_class": v3.get("policy_class"), "model_calls": 0}

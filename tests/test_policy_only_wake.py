@@ -187,28 +187,67 @@ class TestPolicyOnlyWake(unittest.TestCase):
             r_rout = reconcile_routine_pr(_target(), enrolled=ENROLLED, gh_read=gh_rev, gh_merge=gh_rev, review_runner=lambda *a, **k: self.fail("model review must not run"), state_dir=Path(td), agile=_FakeAgile())
             self.assertEqual((r_rout["ok"], r_rout["reason"], gh_rev.rerun_calls), (False, "missing_distinct_pair:revoked_by:hq", []))
 
-    def test_interrupted_retry_recovers_without_poisoning_dedupe_state(self) -> None:
+    def test_lost_response_persists_before_post_prevents_duplicate_and_reconciles_attempt(self) -> None:
         asgn = {("sovereignworks/sov-qa", 118): _target()}
-        gh_err = _FakeGH(checks=_failed_ci_checks(), workflow_runs=[{"id": 880, "status": "completed", "conclusion": "failure"}], workflow_jobs=_stale_guard_jobs(), rerun_error=TimeoutError("network hiccup"))
+
+        class _AcceptThenTimeoutGH(_FakeGH):
+            def rerun_failed_jobs(self, owner: str, repo: str, run_id: int) -> None:
+                self.rerun_calls.append(run_id)
+                raise TimeoutError("response lost after GitHub accepted POST")
+
+        gh_lost = _AcceptThenTimeoutGH(
+            checks=_failed_ci_checks(),
+            workflow_runs=[{"id": 51424731537, "status": "completed", "conclusion": "failure", "run_attempt": 1}],
+            workflow_jobs=_stale_guard_jobs(),
+        )
         with tempfile.TemporaryDirectory() as td, patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=_v3_ok()):
             sd = Path(td)
-            r_tr = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_err, agile=_FakeAgile(), state_dir=sd)
-            self.assertEqual((r_tr["ok"], r_tr["retryable"], r_tr["reason"], gh_err.rerun_calls), (False, True, "ci_rerun_transient:TimeoutError", []))
-            # Retry succeeds and records dedupe key cleanly
-            r_ok = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_err, agile=_FakeAgile(), state_dir=sd)
-            self.assertEqual((r_ok["ok"], r_ok["action"], r_ok["policy_check_published"], gh_err.rerun_calls), (True, "ci_rerun_triggered", False, [880]))
-            # Verify state recorded the rerun key
+            # Wake 1 accepts server-side then loses response -> persisted pending_unknown before POST
+            r1 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_lost, agile=_FakeAgile(), state_dir=sd)
+            self.assertEqual((r1["ok"], r1["action"], r1["reason"], gh_lost.rerun_calls), (False, "held", "ci_rerun_outcome_unknown:TimeoutError", [51424731537]))
+            # Wakes 2 and 3 with still-stale GET send ZERO duplicate POSTs!
+            r2 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_lost, agile=_FakeAgile(), state_dir=sd)
+            r3 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_lost, agile=_FakeAgile(), state_dir=sd)
+            self.assertEqual((r2["reason"], r3["reason"], gh_lost.rerun_calls), ("ci_rerun_outcome_unknown", "ci_rerun_outcome_unknown", [51424731537]))
             st = json.loads((sd / "sovereignworks__sov-qa__118.json").read_text(encoding="utf-8"))
-            self.assertIn(f"{SHA1}:880", st["ci_reruns"])
+            self.assertEqual((st["ci_reruns"][f"{SHA1}:51424731537"]["status"], st["ci_reruns"][f"{SHA1}:51424731537"]["pre_run_attempt"]), ("pending_unknown", 1))
+            # Once live GET shows run_attempt incremented (1 -> 2), reconcile confirms triggered with 0 extra POSTs!
+            gh_lost.workflow_runs = [{"id": 51424731537, "status": "completed", "conclusion": "failure", "run_attempt": 2}]
+            r4 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_lost, agile=_FakeAgile(), state_dir=sd)
+            self.assertEqual((r4["ok"], r4["action"], r4["reason"], gh_lost.rerun_calls), (True, "waiting", "ci_rerun_confirmed_active", [51424731537]))
+            st2 = json.loads((sd / "sovereignworks__sov-qa__118.json").read_text(encoding="utf-8"))
+            self.assertEqual((st2["ci_reruns"][f"{SHA1}:51424731537"]["status"], st2["ci_reruns"][f"{SHA1}:51424731537"]["confirmed_attempt"]), ("triggered", 2))
 
-        # HTTP 403 also does not poison dedupe state
-        gh_403 = _FakeGH(checks=_failed_ci_checks(), workflow_runs=[{"id": 881, "status": "completed", "conclusion": "failure"}], workflow_jobs=_stale_guard_jobs(), rerun_error=HttpClientError(403, "actions_write_required"))
+        # HTTP 5xx is also treated as ambiguous (no blind retry)
+        gh_502 = _FakeGH(checks=_failed_ci_checks(), workflow_runs=[{"id": 882, "status": "completed", "conclusion": "failure", "run_attempt": 1}], workflow_jobs=_stale_guard_jobs(), rerun_error=HttpClientError(502, "bad_gateway"))
+        with tempfile.TemporaryDirectory() as td, patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=_v3_ok()):
+            sd = Path(td)
+            r_502a = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_502, agile=_FakeAgile(), state_dir=sd)
+            r_502b = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_502, agile=_FakeAgile(), state_dir=sd)
+            self.assertEqual((r_502a["reason"], r_502b["reason"], gh_502.rerun_calls), ("ci_rerun_outcome_unknown:http_502", "ci_rerun_outcome_unknown", []))
+
+        # Known HTTP 403 refusal is bounded (retries up to cap=2, then holds deterministically)
+        gh_403 = _FakeGH(checks=_failed_ci_checks(), workflow_runs=[{"id": 881, "status": "completed", "conclusion": "failure", "run_attempt": 1}], workflow_jobs=_stale_guard_jobs(), rerun_error=HttpClientError(403, "actions_write_required"))
         with tempfile.TemporaryDirectory() as td, patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=_v3_ok()):
             sd = Path(td)
             r_403 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_403, agile=_FakeAgile(), state_dir=sd)
             self.assertEqual((r_403["ok"], r_403["reason"], gh_403.rerun_calls), (False, "ci_rerun_refused:403", []))
             r_403_retry = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_403, agile=_FakeAgile(), state_dir=sd)
             self.assertEqual((r_403_retry["ok"], r_403_retry["action"], gh_403.rerun_calls), (True, "ci_rerun_triggered", [881]))
+
+        # Persistent HTTP 403 hits refusal cap=2 and stops calling POST
+        class _Always403GH(_FakeGH):
+            def rerun_failed_jobs(self, owner: str, repo: str, run_id: int) -> None:
+                self.rerun_calls.append(run_id)
+                raise HttpClientError(403, "actions_write_required")
+
+        gh_cap = _Always403GH(checks=_failed_ci_checks(), workflow_runs=[{"id": 883, "status": "completed", "conclusion": "failure", "run_attempt": 1}], workflow_jobs=_stale_guard_jobs())
+        with tempfile.TemporaryDirectory() as td, patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=_v3_ok()):
+            sd = Path(td)
+            c1 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_cap, agile=_FakeAgile(), state_dir=sd)
+            c2 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_cap, agile=_FakeAgile(), state_dir=sd)
+            c3 = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_cap, agile=_FakeAgile(), state_dir=sd)
+            self.assertEqual((c1["reason"], c2["reason"], c3["reason"], len(gh_cap.rerun_calls)), ("ci_rerun_refused:403", "ci_rerun_refused:403", "ci_rerun_refusal_cap_reached", 2))
 
     def test_routine_pr_reruns_with_verified_app_policy_check_without_human_review(self) -> None:
         now_iso = datetime.datetime.now(datetime.UTC).isoformat()
