@@ -137,7 +137,12 @@ def select_active_sprint(sprints: list[dict], *, bound_sprint_id: str | None = N
     active = [s for s in sprints if isinstance(s, dict) and s.get("status") == "active"]
     if bound_sprint_id:
         match = next((s for s in active if s.get("id") == bound_sprint_id), None)
-        return (match, "ok") if match is not None else (None, f"bound_sprint_not_active:{bound_sprint_id}")
+        if match is not None:
+            return match, "ok"
+        bound = next((s for s in sprints if isinstance(s, dict) and s.get("id") == bound_sprint_id), None)
+        if bound is not None and bound.get("status") == "paused":
+            return None, f"bound_sprint_paused:{bound_sprint_id}"
+        return None, f"bound_sprint_not_active:{bound_sprint_id}"
     if not active:
         return None, "no_active_approved_sprint"
     if len(active) > 1:
@@ -254,7 +259,9 @@ def run_active_sprint(
     sprints = agile.rpc("list_sprints", program_code=program_code)
     sprint, sprint_reason = select_active_sprint(sprints, bound_sprint_id=bound_sprint_id)
     if sprint is None:
-        return {"ok": sprint_reason == "no_active_approved_sprint", "idle": sprint_reason == "no_active_approved_sprint", "reason": sprint_reason}
+        is_paused = sprint_reason.startswith("bound_sprint_paused:")
+        is_idle = sprint_reason == "no_active_approved_sprint" or is_paused
+        return {"ok": is_idle, "idle": is_idle, "paused": is_paused, "reason": sprint_reason}
     sprint_id = sprint["id"]
     stories = agile.rpc("list_sprint_stories", sprint_id=sprint_id)
     sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}

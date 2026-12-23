@@ -271,10 +271,62 @@ def _apply_and_capture_patch(
     return actual_files, (combined or patch)
 
 
+DEFAULT_AUTHOR_TIMEOUT_S = 600
+MIN_AUTHOR_TIMEOUT_S = 60
+MAX_AUTHOR_TIMEOUT_S = 1800
+
+
+def _clamp_author_timeout_s(raw_timeout_s: float | None) -> int:
+    if raw_timeout_s is None:
+        return DEFAULT_AUTHOR_TIMEOUT_S
+    try:
+        val = int(raw_timeout_s)
+    except (TypeError, ValueError):
+        return DEFAULT_AUTHOR_TIMEOUT_S
+    return max(MIN_AUTHOR_TIMEOUT_S, min(MAX_AUTHOR_TIMEOUT_S, val))
+
+
+def _is_timeout_run(run: dict) -> bool:
+    detail = f"{run.get('error') or ''} {run.get('state') or ''}".lower()
+    return "timeout" in detail or "timed out" in detail
+
+
+def _reconcile_timed_out_call(agent: AgentClient, run: dict) -> dict:
+    call_id = str(run.get("id") or "").strip()
+    if not call_id or not hasattr(agent, "get_call"):
+        return run
+    try:
+        latest = agent.get_call(call_id)
+    except Exception:  # noqa: BLE001
+        return run
+    return latest if isinstance(latest, dict) else run
+
+
+def _author_timeout_result(
+    *, full_repo: str, story_id: str, execution_mode: str, round_idx: int,
+    usage_calls: list[dict], last_error: str, call_id: str, call_state: str, prior_patch: str,
+) -> dict:
+    timed_out_ids = [call_id] if call_id else []
+    return {
+        "ok": False, "repo": full_repo, "story_id": story_id, "reason": "author_call_timeout",
+        "last_error": last_error, "rounds": round_idx, "execution_mode": execution_mode,
+        "usage": usage_calls, "timed_out_call_ids": timed_out_ids,
+        "blocker": {
+            "reason": "author_call_timeout",
+            "last_error": last_error,
+            "next_owner": "architect" if execution_mode == "architect_direct" else "operator",
+            "preserved_patch_sha": hashlib.sha256(prior_patch.encode("utf-8")).hexdigest() if prior_patch else "",
+            "last_call_id": call_id,
+            "last_call_state": call_state,
+            "timed_out_call_ids": timed_out_ids,
+        },
+    }
+
+
 def _build_author_call_payload(
     *, prompt: str, short: str, full_repo: str, branch: str, base_branch: str, story_id: str,
     pr_number: int | None, prior_patch: str, prior_base_sha: str, select: dict | None,
-    parent_commit_sha: str = "",
+    parent_commit_sha: str = "", timeout_s: int = DEFAULT_AUTHOR_TIMEOUT_S,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "prompt": prompt,
@@ -285,7 +337,7 @@ def _build_author_call_payload(
         "target_repo": full_repo,
         "target_branch": branch,
         "story_id": story_id,
-        "timeout_s": 600,
+        "timeout_s": _clamp_author_timeout_s(timeout_s),
         "wait_s": 60,
     }
     if prior_patch:
@@ -390,6 +442,7 @@ def author_story(
     parent_commit_sha: str = "",
     branch_name: str = "",
     require_red_green: bool = False,
+    call_timeout_s: int | None = None,
 ) -> dict:
     """Author a story in a real writable bwrap workspace, run deterministic gates locally, then commit/push/PR."""
     if execution_mode not in EXECUTION_MODES:
@@ -412,13 +465,21 @@ def author_story(
         call_payload = _build_author_call_payload(
             prompt=prompt, short=short, full_repo=full_repo, branch=branch, base_branch=base_branch,
             story_id=story_id, pr_number=pr_number, prior_patch=prior_patch, prior_base_sha=prior_base_sha,
-            select=select, parent_commit_sha=pinned_parent,
+            select=select, parent_commit_sha=pinned_parent, timeout_s=_clamp_author_timeout_s(call_timeout_s),
         )
         run = agent.call_and_wait(call_payload)
+        if run.get("state") != "done" and _is_timeout_run(run):
+            run = _reconcile_timed_out_call(agent, run)
         call_id = str(run.get("id") or "")
         usage_calls.append(extract_run_usage(run))
         if run.get("state") != "done":
             last_error = feedback = f"agent_call_failed:{run.get('error') or run.get('state')}"
+            if _is_timeout_run(run):
+                return _author_timeout_result(
+                    full_repo=full_repo, story_id=story_id, execution_mode=execution_mode,
+                    round_idx=round_idx, usage_calls=usage_calls, last_error=last_error,
+                    call_id=call_id, call_state=str(run.get("state") or "unknown"), prior_patch=prior_patch,
+                )
             continue
 
         patch, changed_files = str(run.get("workspace_patch") or ""), list(run.get("changed_files") or [])
