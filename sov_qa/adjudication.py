@@ -839,16 +839,16 @@ def _load_enrolled_repos(path: str | Path) -> dict[str, Any]:
     raise ValueError("invalid_enrolled_repos")
 
 
-def _find_raw_assignment_entry(path: Path, repo_slug: str, pr_number: int) -> dict[str, Any] | None:
+def _collect_raw_assignment_entries(path: Path, repo_slug: str, pr_number: int) -> list[dict[str, Any]]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     items = raw.get("assignments") if isinstance(raw, dict) else raw
     if not isinstance(items, list):
-        return None
+        raise TypeError("invalid_assignments_file")
     want_repo = repo_slug.strip().lower()
-    for it in items:
-        if isinstance(it, dict) and str(it.get("repo") or "").strip().lower() == want_repo and int(it.get("pr_number") or 0) == int(pr_number):
-            return it
-    return None
+    return [
+        it for it in items
+        if isinstance(it, dict) and str(it.get("repo") or "").strip().lower() == want_repo and int(it.get("pr_number") or 0) == int(pr_number)
+    ]
 
 
 def _pr_nested_field(pr_meta: dict[str, Any] | None, section: str, key: str) -> str:
@@ -883,8 +883,11 @@ def _load_assignment_provenance(
 ) -> tuple[str, str | None]:
     path = Path(assignments_path)
     try:
+        matches = _collect_raw_assignment_entries(path, repo_slug, pr_number)
+        if len(matches) > 1:
+            return "", "assignment_duplicate_entry"
+        raw_entry = matches[0] if matches else None
         assignments = load_routine_assignments(path)
-        raw_entry = _find_raw_assignment_entry(path, repo_slug, pr_number)
     except (OSError, ValueError, TypeError):
         return "", "assignment_file_unavailable"
     target = assignments.get((repo_slug.strip().lower(), int(pr_number)))

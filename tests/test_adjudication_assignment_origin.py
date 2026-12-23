@@ -223,6 +223,7 @@ class TestAdjudicationAssignmentOrigin(unittest.TestCase):
                 ("conflicting_task_key", self._write_assignments([self._good_item(task_key="sovereignworks/sov-workflow#99")], "badtk.json"), "assignment_task_key_conflict"),
                 ("conflicting_base_ref", self._write_assignments([self._good_item(base_ref="release")], "badbase.json"), "assignment_base_ref_conflict"),
                 ("stale_head_sha", self._write_assignments([self._good_item(expected_head_sha=self.shas["r2_sha"])], "stale.json"), "assignment_head_sha_stale"),
+                ("duplicate_entries", self._write_assignments([self._good_item(origin_author="other"), self._good_item(origin_author="neon")], "dup.json"), "assignment_duplicate_entry"),
             )
             for name, asgn_path, expected in cases:
                 with self.subTest(case=name):
