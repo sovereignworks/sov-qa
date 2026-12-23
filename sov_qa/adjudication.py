@@ -45,12 +45,14 @@ RECEIPT_KEYS = frozenset({
 })
 HOLD_LABELS = frozenset({"hold", "do-not-merge", "wip", "needs-human-decision", "blocked"})
 DISPOSITION_SCHEMA_VERSION = 1
+GITHUB_ACTIONS_APP_ID = 15368
+TRUSTED_NO_CI_REPOS: frozenset[str] = frozenset({"sovereignworks/sov-workflow"})
 TRUSTED_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
     "sovereignworks/sov-qa": ("gate-guard", "test"),
-    "sovereignworks/sov-workflow": ("test",),
     "sovereignworks/sov-agent": ("test-pg17",),
     "sovereignworks/sov-canary": ("test",),
 }
+_HEX64_CHARS = frozenset("0123456789abcdef")
 
 
 def _norm_finding(text: str) -> str:
@@ -78,13 +80,19 @@ def _validate_sha_map(disp: dict[str, Any]) -> tuple[dict[str, str] | None, str 
     return shas, None
 
 
-def _valid_test_evidence(test_ev: Any, head_sha: str) -> bool:
+def _valid_hex64(value: Any) -> bool:
+    raw = str(value or "").strip().lower()
+    return len(raw) == 64 and all(ch in _HEX64_CHARS for ch in raw)
+
+
+def _valid_test_evidence(test_ev: Any, head_sha: str, *, require_digest: bool = False) -> bool:
     if not isinstance(test_ev, dict):
         return False
     passed_ok = type(test_ev.get("passed")) is int and test_ev["passed"] > 0
     cmd_ok = bool(str(test_ev.get("command") or "").strip())
     sha_ok = str(test_ev.get("head_sha") or "").strip().lower() == head_sha
-    return passed_ok and test_ev.get("failed") == 0 and cmd_ok and sha_ok
+    digest_ok = (not require_digest) or _valid_hex64(test_ev.get("evidence_sha256"))
+    return passed_ok and test_ev.get("failed") == 0 and cmd_ok and sha_ok and digest_ok
 
 
 def _validate_adjudication_identity(disp: dict[str, Any]) -> tuple[str, str, str | None]:
@@ -147,9 +155,24 @@ def _parse_strict_receipt_json(body: str) -> tuple[dict[str, Any] | None, str | 
         obj = json.loads(body, object_pairs_hook=_no_duplicate_keys)
     except ValueError as exc:
         return None, f"handoff_body_invalid_json:{exc}"
-    if not isinstance(obj, dict) or set(obj) != RECEIPT_KEYS:
+    if not isinstance(obj, dict):
+        return None, "handoff_receipt_keys_mismatch"
+    keys = set(obj)
+    if keys != RECEIPT_KEYS and keys != (RECEIPT_KEYS | {"test_evidence"}):
         return None, "handoff_receipt_keys_mismatch"
     return obj, None
+
+
+def _verify_receipt_test_evidence(obj: dict[str, Any], parsed: dict[str, Any], full_repo: str) -> str | None:
+    if "test_evidence" in obj:
+        rec_ev = obj["test_evidence"]
+        if not isinstance(rec_ev, dict) or rec_ev != parsed["test_evidence"]:
+            return "handoff_receipt_test_evidence_mismatch"
+        if not _valid_test_evidence(rec_ev, parsed["head_sha"], require_digest=(full_repo in TRUSTED_NO_CI_REPOS)):
+            return "handoff_receipt_test_evidence_invalid"
+    elif full_repo in TRUSTED_NO_CI_REPOS:
+        return "handoff_receipt_test_evidence_required"
+    return None
 
 
 def _verify_receipt_fields(obj: dict[str, Any], full_repo: str, pr_number: int, resolved_tk: str, parsed: dict[str, Any]) -> str | None:
@@ -164,7 +187,7 @@ def _verify_receipt_fields(obj: dict[str, Any], full_repo: str, pr_number: int, 
     for field in ("head_sha", "tree_sha", "base_sha", "parent_sha", "expected_prior_round_sha"):
         if obj[field] != parsed[field]:
             return f"handoff_body_ref_mismatch:{field}"
-    return None
+    return _verify_receipt_test_evidence(obj, parsed, full_repo)
 
 
 def _check_handoff_envelope(match: dict[str, Any] | None, ref_id: str, adjudicator: str) -> str | None:
@@ -232,31 +255,78 @@ def _verify_git_refs(mirror_dir: Path, parsed: dict[str, Any]) -> str | None:
     return None
 
 
-def _check_one_required(name: str, req_id: Any, green: dict[str, dict[str, Any]]) -> str | None:
-    if not name or name not in green:
+def _check_one_required(name: str, req_id: Any, latest: dict[str, dict[str, Any]]) -> str | None:
+    chk = latest.get(name) if name else None
+    if chk is None or chk.get("status") != "completed" or chk.get("conclusion") != "success":
         return f"required_ci_check_not_green:{name or 'unnamed'}"
-    if req_id is not None and int(green[name].get("id") or 0) != int(req_id):
+    if req_id is not None and int(chk.get("id") or 0) != int(req_id):
         return f"required_ci_check_id_mismatch:{name}"
     return None
 
 
+def _check_app_id(chk: dict[str, Any]) -> int | None:
+    if isinstance(chk.get("app_id"), int):
+        return int(chk["app_id"])
+    app = chk.get("app")
+    if isinstance(app, dict) and isinstance(app.get("id"), int):
+        return int(app["id"])
+    return None
+
+
+def _check_matches_target(chk: Any, head_sha: str, expected_app_id: int | None) -> str:
+    if not isinstance(chk, dict):
+        return ""
+    name = str(chk.get("name") or "")
+    if not name or name == REVIEW_CHECK_NAME:
+        return ""
+    chk_sha = str(chk.get("head_sha") or "").strip().lower()
+    if chk_sha and chk_sha != head_sha:
+        return ""
+    app_id = _check_app_id(chk)
+    if expected_app_id is not None and app_id is not None and app_id != expected_app_id:
+        return ""
+    return name
+
+
+def _latest_matching_checks(
+    checks: list[dict[str, Any]], head_sha: str, expected_app_id: int | None,
+) -> dict[str, dict[str, Any]]:
+    latest: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
+    for chk in checks:
+        name = _check_matches_target(chk, head_sha, expected_app_id)
+        if not name:
+            continue
+        key = (str(chk.get("completed_at") or chk.get("started_at") or ""), int(chk.get("id") or 0))
+        prev = latest.get(name)
+        if prev is None or key >= prev[0]:
+            latest[name] = (key, chk)
+    return {name: pair[1] for name, pair in latest.items()}
+
+
 def _verify_required_checks(
-    checks: list[dict[str, Any]], trusted_names: tuple[str, ...], caller_pins: list[Any],
+    checks: list[dict[str, Any]],
+    trusted_names: tuple[str, ...],
+    caller_pins: list[Any],
+    *,
+    full_repo: str = "",
+    head_sha: str = "",
+    test_evidence: dict[str, Any] | None = None,
+    expected_app_id: int | None = GITHUB_ACTIONS_APP_ID,
 ) -> str | None:
     if not trusted_names:
+        if full_repo in TRUSTED_NO_CI_REPOS:
+            if _valid_test_evidence(test_evidence, head_sha, require_digest=True):
+                return None
+            return "no_ci_test_evidence_digest_required"
         return "trusted_required_checks_missing"
-    green = {
-        str(chk.get("name") or ""): chk
-        for chk in checks
-        if isinstance(chk, dict) and chk.get("status") == "completed" and chk.get("conclusion") == "success"
-    }
+    latest = _latest_matching_checks(checks, head_sha, expected_app_id)
     pin_ids = {
         str(r.get("name") or "").strip(): r.get("id")
         for r in caller_pins
         if isinstance(r, dict) and str(r.get("name") or "").strip()
     }
     for name in trusted_names:
-        if (err := _check_one_required(name, pin_ids.get(name), green)) is not None:
+        if (err := _check_one_required(name, pin_ids.get(name), latest)) is not None:
             return err
     return None
 
@@ -286,7 +356,16 @@ def _verify_live_pr_and_checks(
     if not files:
         return {}, [], [], "pr_files_empty"
     checks = gh.list_check_runs(owner, short, parsed["head_sha"])
-    if (chk_err := _verify_required_checks(checks, trusted_names, parsed["ci_required_checks"])) is not None:
+    if (
+        chk_err := _verify_required_checks(
+            checks,
+            trusted_names,
+            parsed["ci_required_checks"],
+            full_repo=f"{owner}/{short}",
+            head_sha=parsed["head_sha"],
+            test_evidence=parsed["test_evidence"],
+        )
+    ) is not None:
         return {}, [], [], chk_err
     return {**pr, "number": int(pr.get("number") or pr_number)}, checks, files, None
 
@@ -318,7 +397,7 @@ def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: 
         return "prior_round_not_ancestor"
     policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
     if not policy_paths:
-        return None
+        return "prior_policy_paths_missing"
     diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{prior_sha}..{head_sha}")
     if diff_p.returncode != 0:
         return "repair_diff_unavailable"
@@ -561,6 +640,7 @@ def adjudicate_pr_round_cap(
     mirror_root: Path | None = None,
     task_key: str | None = None,
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Verify an authenticated Architect handoff against exact refs/CI/ledger and publish sov-qa/review idempotently."""
     parsed, shape_err = _validate_disposition_shape(disposition)
@@ -588,6 +668,14 @@ def adjudicate_pr_round_cap(
         if (scope_err := _verify_narrow_repair_scope(mirror_dir, prev, parsed)) is not None:
             return _fail(scope_err)
         proof_sha = _compute_proof_sha256(parsed, f"{owner}/{short}", pr_number, resolved_fps, handoff_sha, trusted_names)
+        if dry_run:
+            return {
+                "ok": True, "approved": True, "dry_run": True, "repo": f"{owner}/{short}",
+                "pr_number": pr_number, "task_key": resolved_tk, "head_sha": parsed["head_sha"],
+                "tree_sha": parsed["tree_sha"], "base_sha": parsed["base_sha"], "parent_sha": parsed["parent_sha"],
+                "handoff_id": parsed["handoff_id"], "proof_sha256": proof_sha,
+                "resolved_findings_count": len(resolved_fps), "model_calls": 0,
+            }
         check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id)
         _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id)
     return {

@@ -140,6 +140,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "task_key": self.task_key, "pr_key": self.pr_key, "status": "awaiting_architect_decision",
             "author_family": "google", "attempts": 2, "rounds_completed": 2, "max_rounds": 2,
             "base_sha": self.shas["base_sha"], "last_reviewed_sha": self.shas["r2_sha"],
+            "policy_paths": ["tools/runner.py"],
             "dissent_history": [
                 {"round": 1, "head_sha": self.shas["r1_sha"], "approved": False, "findings": ["r1 issue"]},
                 {"round": 2, "head_sha": self.shas["r2_sha"], "approved": False, "findings": self.findings},
@@ -322,6 +323,113 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         self.assertFalse(res_bad["ok"] or res_bad["approved"])
         self.assertIn("unrelated_repair_path:tools/runner.py", res_bad["reason"])
         self.assertEqual(gh2.posted_checks, [])
+
+    def test_workflow_no_ci_contract_latest_check_and_missing_policy_paths(self) -> None:
+        # 1. Missing policy_paths fails closed (no silent skip).
+        no_pp_ledger = self.td / "ledger_nopp.json"
+        entry = json.loads(self.ledger.read_text(encoding="utf-8"))[self.task_key]
+        entry.pop("policy_paths", None)
+        no_pp_ledger.write_text(json.dumps({self.task_key: entry, self.pr_key: entry}), encoding="utf-8")
+        gh_nopp = _FakeGH(self.shas)
+        res_nopp = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled={"sovereignworks/sov-qa": {}}, gh=gh_nopp, agile=_FakeAgile([self._handoff_row()]),
+            ledger_path=no_pp_ledger, mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_nopp["ok"])
+        self.assertEqual(res_nopp["reason"], "prior_policy_paths_missing")
+
+        # 2. Superseded green check followed by newer failure is rejected; wrong app/sha ignored.
+        superseded_checks = [
+            {"id": 101, "name": "gate-guard", "status": "completed", "conclusion": "success", "completed_at": "2026-12-23T10:00:00Z", "head_sha": self.shas["head_sha"], "app_id": 15368},
+            {"id": 102, "name": "test", "status": "completed", "conclusion": "success", "completed_at": "2026-12-23T10:00:00Z", "head_sha": self.shas["head_sha"], "app_id": 15368},
+            {"id": 103, "name": "test", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-23T10:05:00Z", "head_sha": self.shas["head_sha"], "app_id": 15368},
+            {"id": 104, "name": "test", "status": "completed", "conclusion": "success", "completed_at": "2026-12-23T10:10:00Z", "head_sha": self.shas["head_sha"], "app_id": 99999},
+        ]
+        res_sup = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled={"sovereignworks/sov-qa": {}}, gh=_FakeGH(self.shas, checks=superseded_checks),
+            agile=_FakeAgile([self._handoff_row()]), ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_sup["ok"])
+        self.assertEqual(res_sup["reason"], "required_ci_check_not_green:test")
+
+        # 3. sov-workflow (no Actions CI) dry-run passes ONLY with receipt-bound evidence_sha256.
+        wf_root = self.td / "wf_mirrors"
+        _, wf_shas = _make_pr_mirror(wf_root)
+        wf_git = wf_root / "sov-workflow.git"
+        wf_git.parent.mkdir(exist_ok=True)
+        (wf_root / "sov-qa.git").rename(wf_git)
+        wf_key = "sovereignworks/sov-workflow#51"
+        wf_ledger = self.td / "wf_ledger.json"
+        wf_entry = {
+            "task_key": wf_key, "pr_key": wf_key, "status": "awaiting_architect_decision",
+            "author_family": "google", "attempts": 2, "rounds_completed": 2, "max_rounds": 2,
+            "base_sha": wf_shas["base_sha"], "base_ref": "main", "last_reviewed_sha": wf_shas["r2_sha"],
+            "policy_paths": ["tools/runner.py"],
+            "rejected_sha": wf_shas["r2_sha"], "rejected_shas": [wf_shas["r1_sha"], wf_shas["r2_sha"]],
+            "findings": self.findings, "finding_fingerprints": [_finding_fingerprint(f) for f in self.findings],
+            "dissent_history": [
+                {"round": 1, "head_sha": wf_shas["r1_sha"], "approved": False, "findings": ["r1"]},
+                {"round": 2, "head_sha": wf_shas["r2_sha"], "approved": False, "findings": self.findings},
+            ],
+            "architect_decision": {"reason": "round_2_needs_more_work", "prior_sha": wf_shas["r2_sha"], "stop_automatic_calls": True},
+            "alias_keys": [wf_key],
+        }
+        wf_ledger.write_text(json.dumps({wf_key: wf_entry}), encoding="utf-8")
+        ev_good = {"passed": 15, "failed": 0, "command": "unittest tests/test_shared_event_queue.py", "head_sha": wf_shas["head_sha"], "evidence_sha256": "a" * 64}
+        wf_receipt = {
+            "schema": "sov-qa.adjudication/1", "verdict": "APPROVE", "repo": "sovereignworks/sov-workflow",
+            "pr_number": 51, "task_key": wf_key, "head_sha": wf_shas["head_sha"], "tree_sha": wf_shas["tree_sha"],
+            "base_sha": wf_shas["base_sha"], "parent_sha": wf_shas["r2_sha"],
+            "expected_prior_round_sha": wf_shas["r2_sha"], "no_new_findings": True, "test_evidence": ev_good,
+        }
+        wf_agile = _FakeAgile([{
+            "id": "wf-h1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
+            "ref_id": "adjudication:sovereignworks/sov-workflow#51", "body": json.dumps(wf_receipt, separators=(",", ":")),
+        }])
+        wf_disp = {
+            "schema_version": 1, "verdict": "APPROVE", "handoff_id": "wf-h1", "adjudicator": "sovworks_architect",
+            "repo": "sovereignworks/sov-workflow", "pr_number": 51, "task_key": wf_key,
+            "head_sha": wf_shas["head_sha"], "tree_sha": wf_shas["tree_sha"], "base_sha": wf_shas["base_sha"],
+            "parent_sha": wf_shas["r2_sha"], "expected_prior_round_sha": wf_shas["r2_sha"], "no_new_findings": True,
+            "resolved_findings": [_finding_fingerprint(f) for f in self.findings], "test_evidence": ev_good,
+            "ci_required_checks": [],
+        }
+        wf_gh = _FakeGH(wf_shas, checks=[])
+        res_dry = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-workflow", pr_number=51, disposition=wf_disp,
+            enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-workflow"]},
+            gh=wf_gh, agile=wf_agile, ledger_path=wf_ledger, mirror_root=wf_root, task_key=wf_key, dry_run=True,
+        )
+        self.assertTrue(res_dry["ok"] and res_dry["approved"] and res_dry["dry_run"], res_dry)
+        self.assertEqual(wf_gh.posted_checks, [])
+        self.assertEqual(json.loads(wf_ledger.read_text(encoding="utf-8"))[wf_key]["status"], "awaiting_architect_decision")
+
+        # Missing evidence_sha256 fails closed on no-CI repo.
+        ev_nodig = {k: v for k, v in ev_good.items() if k != "evidence_sha256"}
+        wf_receipt_nodig = {**wf_receipt, "test_evidence": ev_nodig}
+        wf_agile_nodig = _FakeAgile([{
+            "id": "wf-h1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
+            "ref_id": "adjudication:sovereignworks/sov-workflow#51", "body": json.dumps(wf_receipt_nodig, separators=(",", ":")),
+        }])
+        res_nodig = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-workflow", pr_number=51, disposition={**wf_disp, "test_evidence": ev_nodig},
+            enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-workflow"]},
+            gh=wf_gh, agile=wf_agile_nodig, ledger_path=wf_ledger, mirror_root=wf_root, task_key=wf_key, dry_run=True,
+        )
+        self.assertFalse(res_nodig["ok"])
+        self.assertEqual(res_nodig["reason"], "handoff_receipt_test_evidence_invalid")
+
+        # Extra enrolled required_checks on sov-workflow are still enforced against live CI.
+        res_extra = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-workflow", pr_number=51, disposition=wf_disp,
+            enrolled={"sovereignworks/sov-workflow": {"required_checks": ["custom-ci"]}},
+            gh=wf_gh, agile=wf_agile, ledger_path=wf_ledger, mirror_root=wf_root, task_key=wf_key, dry_run=True,
+        )
+        self.assertFalse(res_extra["ok"])
+        self.assertEqual(res_extra["reason"], "required_ci_check_not_green:custom-ci")
 
     def test_bounded_stale_head_reread_resolves_or_stops_cleanly(self) -> None:
         sleeps: list[float] = []
