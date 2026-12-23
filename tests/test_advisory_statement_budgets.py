@@ -206,20 +206,31 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             _git(repo, "commit", "--no-gpg-sign", "-m", "symlink budget")
             self.assertFalse(check_gate_tamper(repo, base)["ok"])
 
-            # 3. Self-hosting protection: gate implementation files require approval; unrelated app/non-gate files do NOT
+            # 3. Self-hosting protection: gate/sov_qa files require approval; unrelated app files do NOT
             _git(repo, "reset", "--hard", base)
-            (repo / "sov_qa").mkdir()
-            (repo / "sov_qa" / "plan.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "app").mkdir(exist_ok=True)
+            (repo / "app" / "plan.py").write_text("x = 1\n", encoding="utf-8")
             _git(repo, "add", "-A")
             _git(repo, "commit", "--no-gpg-sign", "-m", "unrelated non-gate file")
             self.assertTrue(check_gate_tamper(repo, base)["ok"])
 
+            _git(repo, "reset", "--hard", base)
+            (repo / "sov_qa").mkdir()
+            (repo / "sov_qa" / "plan.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "--no-gpg-sign", "-m", "protected sov_qa module")
+            res_plan = check_gate_tamper(repo, base)
+            self.assertFalse(res_plan["ok"])
+            self.assertEqual(res_plan["tampered_files"], ["sov_qa/plan.py"])
+
+            _git(repo, "reset", "--hard", base)
+            (repo / "sov_qa").mkdir()
             (repo / "sov_qa" / "ast_metrics.py").write_text("# tampered classifier\n", encoding="utf-8")
             _git(repo, "add", "-A")
             _git(repo, "commit", "--no-gpg-sign", "-m", "edit gate classifier")
             res_self = check_gate_tamper(repo, base)
             self.assertFalse(res_self["ok"])
-            self.assertIn("sov_qa/ast_metrics.py", res_self["tampered_files"])
+            self.assertEqual(res_self["tampered_files"], ["sov_qa/ast_metrics.py"])
 
             # 4. Legacy sov-program.toml repo behavior remains unchanged (hard line cap still fails)
             leg = root / "legacy"

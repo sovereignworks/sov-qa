@@ -12,6 +12,12 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from .approval_gate import (
+    AGILE_HANDOFF_FETCH_LIMIT,
+    POLICY_CHECK_NAME,
+    evaluate_v3_policy_gate,
+    format_policy_gate_summary,
+)
 from .base_revalidation import (
     DEFAULT_APPROVED_DESTINATION_REF,
     SOVWORKS_REVIEWER_APP_ID,
@@ -23,6 +29,7 @@ from .base_revalidation import (
 )
 from .http_util import (
     AgentClient,
+    AgileClient,
     GitHubClient,
     HttpClientError,
     load_token_file,
@@ -796,6 +803,17 @@ def _format_advisory_budget_lines(
     return lines, rep
 
 
+def _agile_handoff_fetcher(agile: AgileClient | None) -> Callable[[str], list[dict]] | None:
+    if agile is None:
+        return None
+
+    def _fetch(ref_id: str) -> list[dict]:
+        rows = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=ref_id, limit=AGILE_HANDOFF_FETCH_LIMIT)
+        return [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+
+    return _fetch
+
+
 def _check_direct_tamper_gate(
     gh: GitHubClient,
     owner: str,
@@ -804,12 +822,39 @@ def _check_direct_tamper_gate(
     head_sha: str,
     patches: list[dict],
     mirror_root: Path | None,
+    *,
+    agile: AgileClient | None = None,
+    trusted_origin_author: str = "",
 ) -> tuple[dict | None, bool]:
     raw_tampered = find_gate_tamper_paths(patches)
     tampered, advisory_budget_edit = _filter_advisory_budget_tamper(
         gh, owner, short, pr, head_sha, patches, mirror_root, raw_tampered,
     )
-    if tampered and not _has_human_gate_approval(gh, owner, short, pr, head_sha, tampered, mirror_root=mirror_root):
+    if not tampered:
+        return None, advisory_budget_edit
+    if agile is not None:
+        base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+        cmp_base = _resolve_pr_merge_base(gh, owner, short, mirror_root, base_sha, head_sha) or base_sha
+        author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+        v3 = evaluate_v3_policy_gate(
+            repo_slug=f"{owner}/{short}", pr_number=int(pr["number"]), pr_author_id=author_login,
+            head_sha=head_sha, base_sha=base_sha, protected_files=tampered,
+            fetch_base_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, cmp_base, rel),
+            fetch_head_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, head_sha, rel),
+            fetch_handoffs=_agile_handoff_fetcher(agile),
+            trusted_origin_author=trusted_origin_author,
+        )
+        pclass = str(v3["policy_class"])
+        summary = format_policy_gate_summary(
+            policy_class=pclass, head_sha=head_sha, base_sha=base_sha,
+            digest=str(v3["protected_blob_digest"]), reason=str(v3["reason"]), approved_by=str(v3["approved_by"]),
+        )
+        if v3["ok"]:
+            gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="success", title=f"Policy v3 Class {pclass} verified", summary=summary)
+            return None, advisory_budget_edit
+        gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="failure", title=f"Policy v3 Class {pclass} blocked", summary=summary)
+        return {"ok": False, "approved": False, "reason": str(v3["reason"]), "policy_class": pclass, "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
+    if not _has_human_gate_approval(gh, owner, short, pr, head_sha, tampered, mirror_root=mirror_root):
         summary = f"Gate/budget/CI config self-edit blocked (requires @markcromwell approval on `{head_sha[:12]}`): {', '.join(tampered)}"
         gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Gate config self-edit requires human approval", summary=summary)
         return {"ok": False, "approved": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
@@ -1143,6 +1188,8 @@ def review_direct_pr(
     sleep_fn: Callable[[float], None] = time.sleep,
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
     approved_destination_ref: str = DEFAULT_APPROVED_DESTINATION_REF,
+    agile: AgileClient | None = None,
+    trusted_origin_author: str = "",
 ) -> dict:
     """Run a read-only bounded two-round cross-family review of a direct PR and stamp sov-qa/review."""
     clean_author = author_family.strip().lower()
@@ -1157,7 +1204,10 @@ def review_direct_pr(
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     patches = gh.list_pr_file_patches(owner, short, pr_number)
     files, policy_paths = _collect_policy_paths(patches)
-    blocked, advisory_budget_edit = _check_direct_tamper_gate(gh, owner, short, pr, head_sha, patches, mirror_root)
+    blocked, advisory_budget_edit = _check_direct_tamper_gate(
+        gh, owner, short, pr, head_sha, patches, mirror_root,
+        agile=agile, trusted_origin_author=trusted_origin_author,
+    )
     if blocked is not None:
         return blocked
 
@@ -1201,9 +1251,13 @@ def main(argv: list[str] | None = None) -> int:
         ("--task-key", {"default": None}),
         ("--review-profile", {"default": "standard", "choices": ("standard", "synthetic_prototype")}),
         ("--expected-head-sha", {"default": None}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}),
+        ("--agile-token-file", {"default": ""}),
+        ("--origin-author", {"default": ""}),
     ):
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = parser.parse_args(argv)
+    agile_client = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None
 
     result = review_direct_pr(
         repo_slug=args.repo,
@@ -1218,6 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
         task_key=args.task_key,
         review_profile=args.review_profile,
         expected_head_sha=args.expected_head_sha,
+        agile=agile_client,
+        trusted_origin_author=args.origin_author,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("approved") else (2 if result.get("retryable") else 1)

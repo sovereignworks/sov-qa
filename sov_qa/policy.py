@@ -9,6 +9,7 @@ import sys
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from .quality_gate import (
     HUMAN_GATE_APPROVERS,  # noqa: F401
@@ -23,8 +24,8 @@ from .quality_gate import (
     latest_unrevoked_human_approval,  # noqa: F401
     owner_workflow_push_approver,  # noqa: F401
     pyproject_gate_sections_equal,  # noqa: F401
-    read_git_regular_file,  # noqa: F401
-    resolve_merge_base,  # noqa: F401
+    read_git_regular_file,
+    resolve_merge_base,
     summarize_git_statement_growth,  # noqa: F401
 )
 
@@ -426,6 +427,35 @@ def apply_contract_amendments(
     return applied, needs_review_applied
 
 
+def check_gate_tamper_v3(repo_dir: str | Path, base_ref: str, head_ref: str = "HEAD") -> dict[str, Any]:
+    """Run v3 deterministic policy check using trusted-baseline classifier and App 6105695 check run."""
+    import subprocess
+
+    from .approval_gate import verify_ci_v3_gate
+
+    root = Path(repo_dir).resolve()
+    prelim = check_gate_tamper(root, base_ref, head_ref, human_approved_by="")
+    tampered = [str(x) for x in (prelim.get("tampered_files") or [])]
+    if prelim.get("ok") or prelim.get("reason") == "gate_guard_git_diff_failed":
+        return prelim
+    cmp_base = resolve_merge_base(root, base_ref, head_ref, strict=True) or base_ref
+
+    def _sha(p: Path, ref: str) -> str:
+        proc = subprocess.run(["git", "rev-parse", ref], cwd=str(p), capture_output=True, text=True, check=False, timeout=15)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    verdict = verify_ci_v3_gate(
+        root, base_ref, head_ref, tampered,
+        repo_slug=os.environ.get("GITHUB_REPOSITORY", "").strip(),
+        fetch_base_file=lambda rel: read_git_regular_file(root, cmp_base, rel),
+        fetch_head_file=lambda rel: read_git_regular_file(root, head_ref, rel),
+        resolve_sha=_sha,
+        token=os.environ.get("GITHUB_TOKEN", "").strip(),
+        api_base=os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+    )
+    return check_gate_tamper(root, base_ref, head_ref, v3_policy_verdict=verdict)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-policy")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -434,13 +464,15 @@ def main(argv: list[str] | None = None) -> int:
     for fl, df in (("--repo", "."), ("--base", ""), ("--head", "HEAD"), ("--human-approver", "")):
         gg.add_argument(fl, default=df, required=(fl == "--base"))
     gg.add_argument("--github-pr-approver", action="store_true")
+    gg.add_argument("--policy-v3", action="store_true")
     args = parser.parse_args(argv)
-    approver = args.human_approver if args.cmd != "size-gate" else ""
-    if args.cmd == "gate-guard" and not approver and args.github_pr_approver:
-        approver = github_pr_human_approver(Path(args.repo).resolve(), args.head)
-    report = check_size_gate(args.repo) if args.cmd == "size-gate" else check_gate_tamper(
-        args.repo, args.base, args.head, human_approved_by=approver
-    )
+    if args.cmd == "size-gate":
+        report = check_size_gate(args.repo)
+    elif args.policy_v3:
+        report = check_gate_tamper_v3(args.repo, args.base, args.head)
+    else:
+        approver = args.human_approver or (github_pr_human_approver(Path(args.repo).resolve(), args.head) if args.github_pr_approver else "")
+        report = check_gate_tamper(args.repo, args.base, args.head, human_approved_by=approver)
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

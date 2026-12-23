@@ -1,0 +1,86 @@
+{
+  "schema_version": 3,
+  "class_a_max_raise_ratio": 0.25,
+  "signoff_transport": {
+    "mode": "existing_reviewer_app_agile_receipt",
+    "app_id": 6105695,
+    "check_name": "sov-qa/policy-gate",
+    "receipt_schema": "sov-qa.policy-approval/1",
+    "recipient": "sovworks-review",
+    "ref_id_prefix": "policy-approval:"
+  },
+  "two_key": {
+    "primary_deciders": [
+      "sovworks_architect"
+    ],
+    "secondary_deciders": [
+      "hq",
+      "helm"
+    ],
+    "cooling_off_hours": 24,
+    "receipt_schema": "sov-qa.two-key-approval/1",
+    "recipient": "sovworks-review",
+    "ref_id_prefix": "two-key:"
+  },
+  "legacy_ceilings": {
+    "sovereignworks/sov-canary": {
+      "max_src_lines": 1000,
+      "max_test_lines": 4000
+    },
+    "sovereignworks/sov-agent": {
+      "max_src_lines": 3800,
+      "max_test_lines": 2500
+    }
+  },
+  "class_b_non_gate_exact": [
+    "sov_qa/audit_run.py",
+    "sov_qa/audit_smells.py"
+  ],
+  "class_b_non_gate_prefixes": [
+    "docs/"
+  ],
+  "class_c_explicit_prefixes": [
+    ".github/",
+    ".sovworks/",
+    ".sov-qa/",
+    "skills/",
+    "rules/",
+    "governance_pack/",
+    "review_pack/"
+  ],
+  "class_c_explicit_exact": [
+    "CODEOWNERS",
+    "docs/CODEOWNERS",
+    "AGENTS.md",
+    "sov_qa/approval_policy.json",
+    "sov_qa/approval_gate.py",
+    "sov_qa/two_key_gate.py",
+    "sov_qa/policy.py",
+    "sov_qa/ast_metrics.py",
+    "sov_qa/review.py",
+    "sov_qa/review_direct.py",
+    "sov_qa/adjudication.py",
+    "sov_qa/base_revalidation.py",
+    "sov_qa/routine_pr.py",
+    "sov_qa/http_util.py",
+    "sov_qa/quality_gate.py",
+    "sov_qa/ship.py",
+    "sov_qa/author.py",
+    "sov_qa/loop.py",
+    "sov_qa/oracle.py",
+    "scripts/quality_gate.py"
+  ],
+  "approval_labels": {
+    "A": "auto_pass",
+    "B": "architect",
+    "C": "two_key"
+  },
+  "notes": [
+    "v3 policy (Mark direct decision 2026-12-19T19:06Z): routine Class A auto-passes with real CI + independent review.",
+    "Class B requires authenticated exact sovworks_architect receipt (sov-qa.policy-approval/1) bound to head/base/blob.",
+    "Class C requires two distinct non-author authenticated approvals (sovworks_architect + hq or helm), verified by App 6105695.",
+    "Trust-root changes enforce 24h cooling-off from the later verified receipt, reset by any revision or base change.",
+    "Revocations, base/head, distinct identity, CI, and policy are rechecked at merge time; no self-approval or bypasses.",
+    "Strictest change across all protected files in a PR wins (C > B > A)."
+  ]
+}
