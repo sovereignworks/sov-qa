@@ -208,7 +208,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         res1 = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
             enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
         )
         self.assertTrue(res1["ok"] and res1["approved"] and res1["model_calls"] == 0)
         self.assertFalse(res1["idempotent_retry"])
@@ -225,7 +225,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         res2 = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
             enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
         )
         self.assertTrue(res2["ok"] and res2["approved"] and res2["idempotent_retry"])
         self.assertEqual((res2["check_run_id"], len(gh.posted_checks)), (res1["check_run_id"], 1))
@@ -241,13 +241,13 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             adjudicate_pr_round_cap(
                 repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
                 enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
-                mirror_root=self.mirror_root, task_key=self.task_key,
+                mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
             )
         self.assertEqual(len(gh.posted_checks), 1)
         res = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
             enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
         )
         self.assertTrue(res["ok"] and res["approved"] and res["idempotent_retry"])
         self.assertEqual((res["check_run_id"], len(gh.posted_checks)), (gh.posted_checks[0]["id"], 1))
@@ -278,7 +278,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         )
         for name, disp, gh, agile, needle in cases:
             with self.subTest(case=name):
-                origin = "sovworks_architect" if name == "self_adjudication_origin" else ""
+                origin = "sovworks_architect" if name == "self_adjudication_origin" else "neon"
                 res = adjudicate_pr_round_cap(
                     repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=disp,
                     enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
@@ -304,13 +304,13 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         self.assertFalse(res_nouser["ok"])
         self.assertEqual(res_nouser["reason"], "author_identity_missing")
 
-        # Protected file with exact-head @markcromwell approval passes.
+        # Protected file with exact-head @markcromwell approval passes (narrow missing-receipt fallback).
         gh_ok = _FakeGH(self.shas, files=["sov_qa/adjudication.py"], reviews=[{"state": "APPROVED", "commit_id": self.shas["head_sha"], "user": {"login": "markcromwell"}}])
         res_ok = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117,
             disposition=self._disp(resolved_findings=[_finding_fingerprint(f) for f in self.findings]),
             enrolled=enrolled, gh=gh_ok, agile=good_agile, ledger_path=self.ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
         )
         self.assertTrue(res_ok["ok"] and res_ok["approved"])
 
@@ -326,7 +326,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         res = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
             enrolled=real_enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
         )
         self.assertTrue(res["ok"] and res["approved"], res)
 
@@ -342,7 +342,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         res_bad = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
             enrolled=real_enrolled, gh=gh2, agile=agile, ledger_path=bad_ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
         )
         self.assertFalse(res_bad["ok"] or res_bad["approved"])
         self.assertIn("unrelated_repair_path:tools/runner.py", res_bad["reason"])
@@ -359,6 +359,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
             enrolled={"sovereignworks/sov-qa": {}}, gh=gh_nopp, agile=_FakeAgile([self._handoff_row()]),
             ledger_path=no_pp_ledger, mirror_root=self.mirror_root, task_key=self.task_key,
+            trusted_origin_author="neon",
         )
         self.assertFalse(res_nopp["ok"])
         self.assertEqual(res_nopp["reason"], "prior_policy_paths_missing")
@@ -455,7 +456,8 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         res_dry = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-workflow", pr_number=51, disposition=wf_disp,
             enrolled={"owner": "sovereignworks", "external_product_repos": ["sov-workflow"]},
-            gh=wf_gh, agile=wf_agile, ledger_path=wf_ledger, mirror_root=wf_root, task_key=wf_key, dry_run=True,
+            gh=wf_gh, agile=wf_agile, ledger_path=wf_ledger, mirror_root=wf_root, task_key=wf_key,
+            dry_run=True, trusted_origin_author="neon",
         )
         self.assertTrue(res_dry["ok"] and res_dry["approved"] and res_dry["dry_run"], res_dry)
         self.assertEqual(wf_gh.posted_checks, [])
@@ -484,6 +486,106 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         )
         self.assertFalse(res_extra["ok"])
         self.assertEqual(res_extra["reason"], "required_ci_check_not_green:custom-ci")
+
+    def test_bot_origin_alias_self_adjudication_and_readonly_v3_gate(self) -> None:
+        enrolled = {"sovereignworks/sov-qa": {}}
+        agile = _FakeAgile([self._handoff_row()])
+
+        # (a1) Bot-only submitter (sovworks-builder[bot]) without trusted origin fails closed with 0 writes.
+        gh_bot = _FakeGH(self.shas)
+        res_bot = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=enrolled, gh=gh_bot, agile=agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_bot["ok"] or res_bot["approved"])
+        self.assertEqual(res_bot["reason"], "author_identity_missing")
+        self.assertEqual(gh_bot.posted_checks, [])
+
+        # (a2) Alias self-adjudication (architect vs sovworks_architect) fails closed with 0 writes.
+        gh_alias = _FakeGH(self.shas)
+        res_alias = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=enrolled, gh=gh_alias, agile=agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="architect",
+        )
+        self.assertFalse(res_alias["ok"] or res_alias["approved"])
+        self.assertEqual(res_alias["reason"], "self_adjudication_forbidden")
+        self.assertEqual(gh_alias.posted_checks, [])
+
+        # (b1) dry_run=True on protected v3-approved PR performs ZERO check-run writes.
+        v3_ok = {
+            "ok": True, "policy_class": "B", "protected_blob_digest": "d" * 64,
+            "reason": "policy_v3_architect_approved", "approved_by": "sovworks_architect",
+        }
+        with patch("sov_qa.adjudication.evaluate_v3_policy_gate", return_value=v3_ok):
+            gh_dry = _FakeGH(self.shas, files=["sov_qa/adjudication.py"])
+            res_dry = adjudicate_pr_round_cap(
+                repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+                enrolled=enrolled, gh=gh_dry, agile=agile, ledger_path=self.ledger,
+                mirror_root=self.mirror_root, task_key=self.task_key,
+                dry_run=True, trusted_origin_author="neon",
+            )
+            self.assertTrue(res_dry["ok"] and res_dry["dry_run"], res_dry)
+            self.assertEqual(gh_dry.posted_checks, [])
+
+            # (b2) Rejected path (self-adjudication / missing origin / bad findings) performs ZERO writes.
+            for label, disp_ov, origin, expected in (
+                ("missing_origin", {}, "", "missing_or_bot_pr_author_id"),
+                ("self_alias", {}, "architect", "self_adjudication_forbidden"),
+                ("unresolved_findings", {"resolved_findings": []}, "neon", "unresolved_findings"),
+            ):
+                with self.subTest(rejected=label):
+                    gh_rej = _FakeGH(self.shas, files=["sov_qa/adjudication.py"])
+                    if label == "missing_origin":
+                        with patch("sov_qa.adjudication.evaluate_v3_policy_gate", return_value={"ok": False, "reason": "missing_or_bot_pr_author_id"}):
+                            res_rej = adjudicate_pr_round_cap(
+                                repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(**disp_ov),
+                                enrolled=enrolled, gh=gh_rej, agile=agile, ledger_path=self.ledger,
+                                mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author=origin,
+                            )
+                    else:
+                        res_rej = adjudicate_pr_round_cap(
+                            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(**disp_ov),
+                            enrolled=enrolled, gh=gh_rej, agile=agile, ledger_path=self.ledger,
+                            mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author=origin,
+                        )
+                    self.assertFalse(res_rej["ok"] or res_rej["approved"])
+                    self.assertIn(expected, res_rej["reason"])
+                    self.assertEqual(gh_rej.posted_checks, [])
+
+            # (b3) Non-dry approved path publishes policy check only after all checks pass.
+            gh_pub = _FakeGH(self.shas, files=["sov_qa/adjudication.py"])
+            res_pub = adjudicate_pr_round_cap(
+                repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+                enrolled=enrolled, gh=gh_pub, agile=agile, ledger_path=self.ledger,
+                mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
+            )
+            self.assertTrue(res_pub["ok"] and res_pub["approved"], res_pub)
+            self.assertEqual(len(gh_pub.posted_checks), 2)
+            self.assertEqual(gh_pub.posted_checks[1]["name"], REVIEW_CHECK_NAME)
+
+        # (b4) Failed non-missing v3 decisions NEVER fall back to legacy @markcromwell approval.
+        legacy_reviews = [{"state": "APPROVED", "commit_id": self.shas["head_sha"], "user": {"login": "markcromwell"}}]
+        for bad_reason in (
+            "policy_receipt_revoked_by:markcromwell",
+            "cooling_off_active:3600s",
+            "policy_receipt_ref_or_blob_mismatch",
+            "missing_distinct_pair:policy_receipt_revoked_by:markcromwell",
+        ):
+            with (
+                self.subTest(v3_fail=bad_reason),
+                patch("sov_qa.adjudication.evaluate_v3_policy_gate", return_value={"ok": False, "reason": bad_reason}),
+            ):
+                gh_fb = _FakeGH(self.shas, files=["sov_qa/adjudication.py"], reviews=legacy_reviews)
+                res_fb = adjudicate_pr_round_cap(
+                    repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+                    enrolled=enrolled, gh=gh_fb, agile=agile, ledger_path=self.ledger,
+                    mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="neon",
+                )
+                self.assertFalse(res_fb["ok"] or res_fb["approved"])
+                self.assertEqual(res_fb["reason"], bad_reason)
+                self.assertEqual(gh_fb.posted_checks, [])
 
     def test_bounded_stale_head_reread_resolves_or_stops_cleanly(self) -> None:
         sleeps: list[float] = []

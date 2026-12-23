@@ -39,6 +39,9 @@ from .review import (
     _save_ledger,
     _store_aliased_entry,
 )
+from .two_key_gate import resolve_actual_author_principal
+
+ADJUDICATOR_ALIASES: frozenset[str] = frozenset({"sovworks_architect", "architect"})
 
 ALLOWED_ADJUDICATORS = frozenset({"sovworks_architect"})
 ADJUDICATION_RECIPIENT = "sovworks-review"
@@ -401,9 +404,9 @@ def _agile_handoff_fetcher(agile: AgileClient | None) -> Any:
 
 
 def _try_v3_protected_gate(
-    gh: GitHubClient, owner: str, short: str, pr: dict[str, Any], mirror_dir: Path,
+    pr: dict[str, Any], mirror_dir: Path, owner: str, short: str,
     files: list[str], head_sha: str, base_sha: str, agile: AgileClient, trusted_origin_author: str,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, dict[str, str] | None]:
     author_login = str(trusted_origin_author or ((pr.get("user") or {}).get("login")) or "").strip()
     v3 = evaluate_v3_policy_gate(
         repo_slug=f"{owner}/{short}", pr_number=int(pr.get("number") or 0), pr_author_id=author_login,
@@ -414,42 +417,47 @@ def _try_v3_protected_gate(
         trusted_origin_author=trusted_origin_author,
     )
     if v3.get("ok"):
-        summary = format_policy_gate_summary(
-            policy_class=str(v3["policy_class"]), head_sha=head_sha, base_sha=base_sha,
-            digest=str(v3["protected_blob_digest"]), reason=str(v3["reason"]), approved_by=str(v3["approved_by"]),
-        )
-        gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="success", title=f"Policy v3 Class {v3['policy_class']} verified", summary=summary)
-        return True, None
+        pending = {
+            "policy_class": str(v3["policy_class"]),
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "digest": str(v3["protected_blob_digest"]),
+            "reason": str(v3["reason"]),
+            "approved_by": str(v3["approved_by"]),
+        }
+        return True, None, pending
     reason = str(v3.get("reason") or "")
-    return ("revoked" in reason), (reason if "revoked" in reason else None)
+    # Narrow fallback ONLY when no v3 receipt exists at all; never mask revoked/cooling/invalid v3 decisions.
+    missing_receipt = reason in {"policy_receipt_missing", "missing_distinct_pair:insufficient_receipts"}
+    return (not missing_receipt), (None if missing_receipt else (reason or "policy_v3_blocked")), None
 
 
 def _verify_protected_approvals(
     gh: GitHubClient, owner: str, short: str, pr: dict[str, Any],
     files: list[str], head_sha: str, *, mirror_root: Path | None = None,
     agile: AgileClient | None = None, trusted_origin_author: str = "",
-) -> str | None:
+) -> tuple[str | None, dict[str, str] | None]:
     if not any(is_protected_path(f) for f in files):
-        return None
+        return None, None
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip().lower()
     mirror_dir = (mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git"
     if agile is not None and mirror_dir.is_dir():
-        decided, err = _try_v3_protected_gate(gh, owner, short, pr, mirror_dir, files, head_sha, base_sha, agile, trusted_origin_author)
+        decided, err, pending = _try_v3_protected_gate(pr, mirror_dir, owner, short, files, head_sha, base_sha, agile, trusted_origin_author)
         if decided:
-            return err
-    # Retain existing valid legacy @markcromwell approvals during migration.
+            return err, pending
+    # Retain existing valid legacy @markcromwell approvals during migration when no v3 receipt exists.
     reviews = gh.list_pr_reviews(owner, short, int(pr.get("number") or 0))
     login, approved_sha = latest_unrevoked_human_approval(reviews)
     if login.lower() == "markcromwell" and approved_sha == head_sha:
-        return None
+        return None, None
     if (
         login.lower() == "markcromwell"
         and len(base_sha) == 40
         and mirror_dir.is_dir()
         and git_unchanged_protected_approval(mirror_dir, base_sha, head_sha, reviews).lower() == "markcromwell"
     ):
-        return None
-    return "protected_approval_required"
+        return None, None
+    return "protected_approval_required", None
 
 
 def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
@@ -548,8 +556,9 @@ def _find_replay_record(prev: dict[str, Any], parsed: dict[str, Any]) -> tuple[d
 
 
 def _resolve_origin_author(prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str) -> str:
-    pr_login = ((pr or {}).get("user") or {}).get("login") if isinstance(pr, dict) else ""
-    return str(trusted_origin_author or prev.get("trusted_origin_author") or prev.get("author_login") or pr_login or "").strip()
+    pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
+    trusted = str(trusted_origin_author or prev.get("trusted_origin_author") or prev.get("author_login") or "").strip()
+    return resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
 
 
 def _check_replay_or_hold(
@@ -575,7 +584,10 @@ def _check_replay_or_hold(
     origin = _resolve_origin_author(prev, pr, trusted_origin_author)
     if not origin:
         return None, "author_identity_missing"
-    return (None, "self_adjudication_forbidden") if origin.lower() == parsed["adjudicator"].lower() else (None, None)
+    adj = parsed["adjudicator"].lower()
+    if origin.lower() == adj or (origin.lower() in ADJUDICATOR_ALIASES and adj in ADJUDICATOR_ALIASES):
+        return None, "self_adjudication_forbidden"
+    return None, None
 
 
 def _publish_check_idempotent(
@@ -689,23 +701,37 @@ def _run_external_checks(
     gh: GitHubClient, agile: AgileClient | None, owner: str, short: str, pr_number: int,
     resolved_tk: str, parsed: dict[str, Any], enrolled: dict[str, Any], mirror_root: Path | None,
     *, trusted_origin_author: str = "",
-) -> tuple[str, list[str], tuple[str, ...], list[dict[str, Any]], dict[str, Any], str | None, bool]:
+) -> tuple[str, list[str], tuple[str, ...], list[dict[str, Any]], dict[str, Any], dict[str, str] | None, str | None, bool]:
     full_repo = f"{owner}/{short}"
     handoff_sha, receipt_fps, prov_err = _verify_handoff_provenance(agile, full_repo, pr_number, resolved_tk, parsed)
     if prov_err is not None:
-        return "", [], (), [], {}, prov_err, False
+        return "", [], (), [], {}, None, prov_err, False
     trusted_names = _trusted_required_checks(full_repo, enrolled)
     if (git_err := _verify_git_refs((mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git", parsed)) is not None:
-        return "", [], (), [], {}, git_err, False
+        return "", [], (), [], {}, None, git_err, False
     try:
         pr, checks, files, live_err = _verify_live_pr_and_checks(gh, owner, short, pr_number, parsed, trusted_names)
     except (HttpClientError, TimeoutError, OSError):
-        return "", [], (), [], {}, "adjudication_github_transient_error", True
+        return "", [], (), [], {}, None, "adjudication_github_transient_error", True
     if live_err is not None:
-        return "", [], (), [], {}, live_err, False
-    if (prot_err := _verify_protected_approvals(gh, owner, short, pr, files, parsed["head_sha"], mirror_root=mirror_root, agile=agile, trusted_origin_author=trusted_origin_author)) is not None:
-        return "", [], (), [], {}, prot_err, False
-    return handoff_sha, receipt_fps, trusted_names, checks, pr, None, False
+        return "", [], (), [], {}, None, live_err, False
+    prot_err, pending_policy = _verify_protected_approvals(gh, owner, short, pr, files, parsed["head_sha"], mirror_root=mirror_root, agile=agile, trusted_origin_author=trusted_origin_author)
+    if prot_err is not None:
+        return "", [], (), [], {}, None, prot_err, False
+    return handoff_sha, receipt_fps, trusted_names, checks, pr, pending_policy, None, False
+
+
+def _publish_pending_policy_check(gh: GitHubClient, owner: str, short: str, pending: dict[str, str] | None) -> None:
+    if pending is None:
+        return
+    summary = format_policy_gate_summary(
+        policy_class=pending["policy_class"], head_sha=pending["head_sha"], base_sha=pending["base_sha"],
+        digest=pending["digest"], reason=pending["reason"], approved_by=pending["approved_by"],
+    )
+    gh.create_check_run(
+        owner, short, name=POLICY_CHECK_NAME, head_sha=pending["head_sha"],
+        conclusion="success", title=f"Policy v3 Class {pending['policy_class']} verified", summary=summary,
+    )
 
 
 def adjudicate_pr_round_cap(
@@ -730,7 +756,7 @@ def adjudicate_pr_round_cap(
     owner, short, resolved_tk, pr_key, tgt_err = _preflight_target(repo_slug, pr_number, parsed, enrolled, task_key)
     if tgt_err is not None:
         return _fail(tgt_err)
-    handoff_sha, receipt_fps, trusted_names, checks, pr, ext_err, retryable = _run_external_checks(
+    handoff_sha, receipt_fps, trusted_names, checks, pr, pending_policy, ext_err, retryable = _run_external_checks(
         gh, agile, owner, short, pr_number, resolved_tk, parsed, enrolled, mirror_root,
         trusted_origin_author=trusted_origin_author,
     )
@@ -760,6 +786,7 @@ def adjudicate_pr_round_cap(
                 "handoff_id": parsed["handoff_id"], "proof_sha256": proof_sha,
                 "resolved_findings_count": len(resolved_fps), "model_calls": 0,
             }
+        _publish_pending_policy_check(gh, owner, short, pending_policy)
         check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id)
         _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id)
     return {

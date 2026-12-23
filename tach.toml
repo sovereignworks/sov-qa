@@ -43,7 +43,7 @@ depends_on = ["sov_qa.http_util", "sov_qa.policy"]
 
 [[modules]]
 path = "sov_qa.adjudication"
-depends_on = ["sov_qa.approval_gate", "sov_qa.base_revalidation", "sov_qa.http_util", "sov_qa.policy", "sov_qa.review"]
+depends_on = ["sov_qa.approval_gate", "sov_qa.base_revalidation", "sov_qa.http_util", "sov_qa.policy", "sov_qa.review", "sov_qa.two_key_gate"]
 
 [[modules]]
 path = "sov_qa.base_revalidation"
