@@ -39,7 +39,7 @@ from .review import (
     _save_ledger,
     _store_aliased_entry,
 )
-from .routine_pr import load_routine_assignments
+from .routine_pr import RoutinePRTarget, _validate_target
 from .two_key_gate import BOT_SUBMITTER_LOGINS, resolve_actual_author_principal
 
 DEFAULT_ASSIGNMENTS_PATH = Path("/etc/sovworks/routine_prs/assignments.json")
@@ -839,16 +839,38 @@ def _load_enrolled_repos(path: str | Path) -> dict[str, Any]:
     raise ValueError("invalid_enrolled_repos")
 
 
-def _collect_raw_assignment_entries(path: Path, repo_slug: str, pr_number: int) -> list[dict[str, Any]]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def _extract_single_assignment_row(path: Path, repo_slug: str, pr_number: int) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, "assignment_file_unavailable"
     items = raw.get("assignments") if isinstance(raw, dict) else raw
     if not isinstance(items, list):
-        raise TypeError("invalid_assignments_file")
+        return None, "assignment_file_unavailable"
     want_repo = repo_slug.strip().lower()
-    return [
+    matches = [
         it for it in items
         if isinstance(it, dict) and str(it.get("repo") or "").strip().lower() == want_repo and int(it.get("pr_number") or 0) == int(pr_number)
     ]
+    if len(matches) > 1:
+        return None, "assignment_duplicate_entry"
+    if not matches or matches[0].get("enabled") is False:
+        return None, "assignment_missing_or_disabled"
+    return matches[0], None
+
+
+def _resolve_unambiguous_head_pin(entry: dict[str, Any]) -> tuple[str, str | None]:
+    exp_sha = str(entry.get("expected_head_sha") or "").strip().lower()
+    head_sha = str(entry.get("head_sha") or "").strip().lower()
+    if exp_sha and head_sha and exp_sha != head_sha:
+        return "", "assignment_head_sha_conflict"
+    pin = exp_sha or head_sha
+    if not pin:
+        return "", "assignment_head_sha_missing"
+    try:
+        return validate_sha(pin), None
+    except ValueError:
+        return "", "assignment_head_sha_invalid"
 
 
 def _pr_nested_field(pr_meta: dict[str, Any] | None, section: str, key: str) -> str:
@@ -859,7 +881,7 @@ def _pr_nested_field(pr_meta: dict[str, Any] | None, section: str, key: str) -> 
 
 
 def _check_assignment_revision_evidence(
-    raw_entry: dict[str, Any] | None, target_task_key: str, target_base_ref: str,
+    raw_entry: dict[str, Any], target_task_key: str, target_base_ref: str,
     disp: dict[str, Any], pr_meta: dict[str, Any] | None,
 ) -> str | None:
     disp_tk = str(disp.get("task_key") or "").strip()
@@ -868,31 +890,44 @@ def _check_assignment_revision_evidence(
     base_ref = _pr_nested_field(pr_meta, "base", "ref")
     if base_ref and target_base_ref and base_ref != target_base_ref:
         return "assignment_base_ref_conflict"
-    entry = raw_entry if isinstance(raw_entry, dict) else {}
-    pinned_sha = str(entry.get("expected_head_sha") or entry.get("head_sha") or "").strip().lower()
-    if not pinned_sha:
-        return None
+    pinned_sha, pin_err = _resolve_unambiguous_head_pin(raw_entry)
+    if pin_err is not None:
+        return pin_err
     disp_sha = str(disp.get("head_sha") or "").strip().lower()
     live_sha = _pr_nested_field(pr_meta, "head", "sha").lower()
     return "assignment_head_sha_stale" if (disp_sha and pinned_sha != disp_sha) or (live_sha and pinned_sha != live_sha) else None
+
+
+def _build_target_from_row(row: dict[str, Any]) -> tuple[RoutinePRTarget | None, str | None]:
+    try:
+        target = RoutinePRTarget(
+            repo=str(row["repo"]).strip(), pr_number=int(row["pr_number"]),
+            required_ci_checks=tuple(str(c).strip() for c in (row.get("required_ci_checks") or ()) if str(c).strip()),
+            base_ref=str(row.get("base_ref") or "main").strip(),
+            author_family=str(row.get("author_family") or "google").strip(),
+            engineering_owner=str(row.get("engineering_owner") or "neon").strip(),
+            use_merge_queue=bool(row.get("use_merge_queue")),
+            task_key=str(row.get("task_key") or "").strip(),
+            review_profile=str(row.get("review_profile") or "standard").strip(),
+            origin_author=str(row.get("origin_author") or "").strip(),
+        )
+        _validate_target(target)
+    except (KeyError, ValueError, TypeError):
+        return None, "assignment_file_unavailable"
+    return target, None
 
 
 def _load_assignment_provenance(
     assignments_path: str | Path, repo_slug: str, pr_number: int, disp: dict[str, Any],
     *, pr_meta: dict[str, Any] | None = None,
 ) -> tuple[str, str | None]:
-    path = Path(assignments_path)
-    try:
-        matches = _collect_raw_assignment_entries(path, repo_slug, pr_number)
-        if len(matches) > 1:
-            return "", "assignment_duplicate_entry"
-        raw_entry = matches[0] if matches else None
-        assignments = load_routine_assignments(path)
-    except (OSError, ValueError, TypeError):
-        return "", "assignment_file_unavailable"
-    target = assignments.get((repo_slug.strip().lower(), int(pr_number)))
-    if target is None:
-        return "", "assignment_missing_or_disabled"
+    # Read ONCE into a single snapshot; require exactly one enabled match and validate everything on that row.
+    row, row_err = _extract_single_assignment_row(Path(assignments_path), repo_slug, pr_number)
+    if row_err is not None or row is None:
+        return "", row_err or "assignment_missing_or_disabled"
+    target, tgt_err = _build_target_from_row(row)
+    if tgt_err is not None or target is None:
+        return "", tgt_err or "assignment_file_unavailable"
     # Never default origin_author to engineering_owner.
     explicit_origin = str(target.origin_author or "").strip()
     if not explicit_origin:
@@ -900,7 +935,7 @@ def _load_assignment_provenance(
     resolved = resolve_actual_author_principal("", trusted_origin_author=explicit_origin)
     if not resolved:
         return "", "assignment_origin_invalid"
-    if (rev_err := _check_assignment_revision_evidence(raw_entry, target.task_key, target.base_ref, disp, pr_meta)) is not None:
+    if (rev_err := _check_assignment_revision_evidence(row, target.task_key, target.base_ref, disp, pr_meta)) is not None:
         return "", rev_err
     return resolved, None
 

@@ -223,6 +223,10 @@ class TestAdjudicationAssignmentOrigin(unittest.TestCase):
                 ("conflicting_task_key", self._write_assignments([self._good_item(task_key="sovereignworks/sov-workflow#99")], "badtk.json"), "assignment_task_key_conflict"),
                 ("conflicting_base_ref", self._write_assignments([self._good_item(base_ref="release")], "badbase.json"), "assignment_base_ref_conflict"),
                 ("stale_head_sha", self._write_assignments([self._good_item(expected_head_sha=self.shas["r2_sha"])], "stale.json"), "assignment_head_sha_stale"),
+                ("missing_head_sha_pin", self._write_assignments([{k: v for k, v in self._good_item().items() if k != "expected_head_sha"}], "nopin.json"), "assignment_head_sha_missing"),
+                ("conflicting_head_sha_fields", self._write_assignments([self._good_item(head_sha=self.shas["r2_sha"])], "conflictpin.json"), "assignment_head_sha_conflict"),
+                ("disabled_plus_enabled_stale", self._write_assignments([self._good_item(enabled=False), self._good_item(expected_head_sha=self.shas["r2_sha"], enabled=True)], "dupdis.json"), "assignment_duplicate_entry"),
+                ("enabled_other_plus_enabled_stale_neon", self._write_assignments([self._good_item(origin_author="other"), self._good_item(origin_author="neon", expected_head_sha=self.shas["r2_sha"])], "dupother.json"), "assignment_duplicate_entry"),
                 ("duplicate_entries", self._write_assignments([self._good_item(origin_author="other"), self._good_item(origin_author="neon")], "dup.json"), "assignment_duplicate_entry"),
             )
             for name, asgn_path, expected in cases:
