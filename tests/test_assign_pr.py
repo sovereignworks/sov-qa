@@ -63,7 +63,7 @@ class TestAssignPr(unittest.TestCase):
         build = {
             "id": "br1", "sender_id": "neon", "recipient": "sovworks_architect",
             "created_at": "2026-12-21T17:41:23Z", "topic": "JOB2 PR #51 open",
-            "body": f"Opened sovereignworks/sov-workflow#51 head {HEAD_SHA[:12]}.",
+            "body": f"Opened sovereignworks/sov-workflow#51 head {HEAD_SHA}.",
         }
         ev2, err2 = verify_origin_handoff_evidence(
             [intake, build], repo_slug="sovereignworks/sov-workflow", pr_number=51,
@@ -93,6 +93,19 @@ class TestAssignPr(unittest.TestCase):
                 {"id": "in1", "sender_id": "sovworks_architect", "recipient": "neon", "created_at": "2026-12-21T15:00:00Z", "body": "JOB2 intake"},
                 {"id": "br1", "sender_id": "neon", "recipient": "sovworks_architect", "created_at": "2026-12-21T17:41:23Z", "body": f"sovereignworks/sov-workflow#51 {OTHER_SHA}"},
             ], "in1", "br1", "origin_build_receipt_head_sha_mismatch"),
+            ("two_pr_ambiguous_message", [
+                {"id": "a1", "sender_id": "sovworks_architect", "recipient": "neon", "created_at": "2026-12-23T19:00:00Z", "body": f"sovereignworks/sov-workflow#51 {OTHER_SHA} and sovereignworks/sov-qa#118 {HEAD_SHA}"},
+            ], "a1", "", "origin_target_mismatch"),
+            ("same_8char_prefix_diff_full_sha", [
+                {"id": "a1", "sender_id": "sovworks_architect", "recipient": "neon", "created_at": "2026-12-23T19:00:00Z", "body": f"sovereignworks/sov-workflow#51 {HEAD_SHA[:8]}{'0' * 32}"},
+            ], "a1", "", "origin_head_sha_mismatch"),
+            ("short_12char_prefix_only_rejected", [
+                {"id": "a1", "sender_id": "sovworks_architect", "recipient": "neon", "created_at": "2026-12-23T19:00:00Z", "body": f"sovereignworks/sov-workflow#51 {HEAD_SHA[:12]}"},
+            ], "a1", "", "origin_build_receipt_required"),
+            ("build_receipt_two_pr_ambiguous", [
+                {"id": "in1", "sender_id": "sovworks_architect", "recipient": "neon", "created_at": "2026-12-21T15:00:00Z", "body": "JOB2 intake"},
+                {"id": "br1", "sender_id": "neon", "recipient": "sovworks_architect", "created_at": "2026-12-21T17:41:23Z", "body": f"sovereignworks/sov-workflow#51 {OTHER_SHA} and sovereignworks/sov-qa#118 {HEAD_SHA}"},
+            ], "in1", "br1", "origin_build_receipt_target_mismatch"),
         )
         for name, rows, aid, bid, expected in cases:
             with self.subTest(case=name):

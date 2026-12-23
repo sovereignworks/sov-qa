@@ -21,6 +21,7 @@ AUDIT_PATH = Path("/etc/sovworks/routine_prs/assignments_audit.jsonl")
 TRUSTED_ASSIGNERS = frozenset({"sovworks_architect", "hq", "helm", "markcromwell"})
 _PR_NUM_RE = re.compile(r"(?:#|pr\s+#?)(\d+)", re.IGNORECASE)
 _REPO_SLUG_RE = re.compile(r"\b([a-z0-9_.-]+/[a-z0-9_.-]+)\b", re.IGNORECASE)
+_FULL_SHA_RE = re.compile(r"\b([0-9a-f]{40})\b", re.IGNORECASE)
 
 
 def _load_doc(path: Path) -> list[dict[str, Any]]:
@@ -49,25 +50,29 @@ def _text_of(row: dict[str, Any]) -> str:
 
 
 def _mentions_exact_target(text: str, repo_slug: str, pr_number: int) -> tuple[bool, bool]:
-    """Return (matches_repo_and_pr, has_target_mismatch)."""
+    """Return (matches_exact_single_repo_and_pr, has_mismatch_or_ambiguity)."""
     want_repo = repo_slug.strip().lower()
-    short = want_repo.split("/", 1)[1] if "/" in want_repo else want_repo
-    lower = text.lower()
     slugs = {m.lower() for m in _REPO_SLUG_RE.findall(text)}
     pr_nums = {int(m) for m in _PR_NUM_RE.findall(text)}
-    has_repo = want_repo in lower or bool(re.search(rf"\b{re.escape(short)}\b", lower))
-    if pr_nums and pr_number not in pr_nums:
+    # Hold multi-PR / multi-repo / mismatched historical evidence fail-closed (no retroactive inference).
+    if len(slugs) > 1 or len(pr_nums) > 1:
         return False, True
-    if slugs and want_repo not in slugs and not any(s.endswith(f"/{short}") for s in slugs):
+    if slugs and slugs != {want_repo}:
         return False, True
-    return (has_repo and pr_number in pr_nums), False
+    if pr_nums and pr_nums != {pr_number}:
+        return False, True
+    return (slugs == {want_repo} and pr_nums == {pr_number}), False
 
 
-def _mentions_head_sha(text: str, head_sha: str) -> bool:
+def _mentions_exact_full_sha(text: str, head_sha: str) -> tuple[bool, bool]:
+    """Return (matches_exact_single_full_40_hex_sha, has_mismatch_or_ambiguity)."""
     want = head_sha.strip().lower()
-    if want in text.lower():
-        return True
-    return want[:8] in text.lower() or want[:12] in text.lower()
+    shas = {m.lower() for m in _FULL_SHA_RE.findall(text)}
+    if not shas:
+        return False, False
+    if shas != {want}:
+        return False, True
+    return True, False
 
 
 def _find_handoff(rows: list[dict[str, Any]], handoff_id: str) -> dict[str, Any] | None:
@@ -94,7 +99,8 @@ def _verify_build_receipt(
     matched, mismatch = _mentions_exact_target(text, repo_slug, pr_number)
     if mismatch or not matched:
         return None, "origin_build_receipt_target_mismatch"
-    if not _mentions_head_sha(text, expected_head_sha):
+    sha_ok, sha_bad = _mentions_exact_full_sha(text, expected_head_sha)
+    if sha_bad or not sha_ok:
         return None, "origin_build_receipt_head_sha_mismatch"
     return row, None
 
@@ -103,7 +109,7 @@ def verify_origin_handoff_evidence(
     rows: list[dict[str, Any]], *, repo_slug: str, pr_number: int, expected_head_sha: str,
     origin_handoff_id: str, build_receipt_handoff_id: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Derive non-bot origin_author strictly from verified Agile assignment (plus optional linked build receipt)."""
+    """Derive non-bot origin_author strictly from verified single-target Agile assignment (+ optional build receipt)."""
     head_sha = validate_sha(expected_head_sha)
     assign = _find_handoff(rows, origin_handoff_id)
     if assign is None:
@@ -119,7 +125,10 @@ def verify_origin_handoff_evidence(
     matched, mismatch = _mentions_exact_target(text, repo_slug, pr_number)
     if mismatch:
         return None, "origin_target_mismatch"
-    if matched and _mentions_head_sha(text, head_sha):
+    sha_ok, sha_bad = _mentions_exact_full_sha(text, head_sha)
+    if sha_bad:
+        return None, "origin_head_sha_mismatch"
+    if matched and sha_ok:
         return {
             "origin_author": principal, "origin_handoff_id": str(assign["id"]),
             "origin_build_receipt_id": "", "origin_handoff_sender": sender,
