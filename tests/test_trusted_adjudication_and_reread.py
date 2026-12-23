@@ -289,6 +289,40 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         )
         self.assertTrue(res_ok["ok"] and res_ok["approved"])
 
+    def test_real_enrolled_repos_schema_and_unrelated_repair_path_rejected(self) -> None:
+        real_enrolled = {
+            "owner": "sovereignworks",
+            "external_product_repos": ["sov-workflow"],
+            "council_readonly_repos": ["sov-qa"],
+        }
+        gh = _FakeGH(self.shas)
+        agile = _FakeAgile([self._handoff_row()])
+        # Real enrolled-repos.json format is recognized (no repo_not_enrolled false rejection).
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=real_enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertTrue(res["ok"] and res["approved"], res)
+
+        # Unrelated repair file outside ledger policy_paths is rejected fail-closed (fresh ledger/no replay).
+        bad_ledger = self.td / "ledger_bad.json"
+        entry = json.loads(self.ledger.read_text(encoding="utf-8"))[self.task_key]
+        entry["status"] = "awaiting_architect_decision"
+        entry["adjudication_history"] = []
+        entry["architect_decision"] = {"reason": "round_2_needs_more_work", "prior_sha": self.shas["r2_sha"], "stop_automatic_calls": True}
+        entry["policy_paths"] = ["tools/other.py"]
+        bad_ledger.write_text(json.dumps({self.task_key: entry, self.pr_key: entry}), encoding="utf-8")
+        gh2 = _FakeGH(self.shas)
+        res_bad = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+            enrolled=real_enrolled, gh=gh2, agile=agile, ledger_path=bad_ledger,
+            mirror_root=self.mirror_root, task_key=self.task_key,
+        )
+        self.assertFalse(res_bad["ok"] or res_bad["approved"])
+        self.assertIn("unrelated_repair_path:tools/runner.py", res_bad["reason"])
+        self.assertEqual(gh2.posted_checks, [])
+
     def test_bounded_stale_head_reread_resolves_or_stops_cleanly(self) -> None:
         sleeps: list[float] = []
         gh_lag = _StaleThenFreshGH([self.shas["r2_sha"], self.shas["r2_sha"], self.shas["head_sha"]])

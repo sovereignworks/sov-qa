@@ -17,7 +17,13 @@ from .http_util import (
     load_token_file,
     validate_sha,
 )
-from .policy import DEFAULT_ENROLLED_REPOS_PATH, is_protected_path
+from .policy import (
+    DEFAULT_ENROLLED_REPOS_PATH,
+    git_unchanged_protected_approval,
+    is_protected_path,
+    latest_unrevoked_human_approval,
+    parse_repo_slug,
+)
 from .review import (
     DEFAULT_REVIEW_LEDGER_PATH,
     REVIEW_CHECK_NAME,
@@ -271,34 +277,58 @@ def _check_pr_header(pr: dict[str, Any], parsed: dict[str, Any]) -> str | None:
 def _verify_live_pr_and_checks(
     gh: GitHubClient, owner: str, short: str, pr_number: int,
     parsed: dict[str, Any], trusted_names: tuple[str, ...],
-) -> tuple[list[dict[str, Any]], list[str], str | None]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str], str | None]:
     pr = gh.get_pr(owner, short, pr_number)
     if (hdr_err := _check_pr_header(pr, parsed)) is not None:
-        return [], [], hdr_err
+        return {}, [], [], hdr_err
     patches = gh.list_pr_file_patches(owner, short, pr_number)
     files = [str(p.get("filename") or "") for p in patches if isinstance(p, dict) and p.get("filename")]
     if not files:
-        return [], [], "pr_files_empty"
+        return {}, [], [], "pr_files_empty"
     checks = gh.list_check_runs(owner, short, parsed["head_sha"])
     if (chk_err := _verify_required_checks(checks, trusted_names, parsed["ci_required_checks"])) is not None:
-        return [], [], chk_err
-    return checks, files, None
+        return {}, [], [], chk_err
+    return {**pr, "number": int(pr.get("number") or pr_number)}, checks, files, None
 
 
 def _verify_protected_approvals(
-    gh: GitHubClient, owner: str, short: str, pr_number: int, files: list[str], head_sha: str,
+    gh: GitHubClient, owner: str, short: str, pr: dict[str, Any],
+    files: list[str], head_sha: str, *, mirror_root: Path | None = None,
 ) -> str | None:
     if not any(is_protected_path(f) for f in files):
         return None
-    reviews = gh.list_pr_reviews(owner, short, pr_number)
-    approved = any(
-        isinstance(r, dict)
-        and str(r.get("state") or "").upper() == "APPROVED"
-        and str(r.get("commit_id") or "").strip().lower() == head_sha
-        and str((r.get("user") or {}).get("login") or "").strip().lower() == "markcromwell"
-        for r in (reviews or [])
-    )
-    return None if approved else "protected_approval_required"
+    reviews = gh.list_pr_reviews(owner, short, int(pr.get("number") or 0))
+    login, approved_sha = latest_unrevoked_human_approval(reviews)
+    if login.lower() == "markcromwell" and approved_sha == head_sha:
+        return None
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip().lower()
+    mirror_dir = (mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git"
+    if login.lower() == "markcromwell" and len(base_sha) == 40 and mirror_dir.is_dir():
+        carried = git_unchanged_protected_approval(mirror_dir, base_sha, head_sha, reviews)
+        if carried.lower() == "markcromwell":
+            return None
+    return "protected_approval_required"
+
+
+def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
+    prior_sha = parsed["expected_prior_round_sha"]
+    head_sha = parsed["head_sha"]
+    anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha)
+    if anc.returncode != 0:
+        return "prior_round_not_ancestor"
+    policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
+    if not policy_paths:
+        return None
+    diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{prior_sha}..{head_sha}")
+    if diff_p.returncode != 0:
+        return "repair_diff_unavailable"
+    changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
+    if not changed:
+        return "repair_diff_empty"
+    unrelated = [p for p in changed if p not in policy_paths]
+    if unrelated:
+        return f"unrelated_repair_path:{unrelated[0]}"
+    return None
 
 
 def _one_covered_fp(item: Any) -> tuple[str, str | None]:
@@ -427,11 +457,34 @@ def _fail(reason: str, *, retryable: bool = False) -> dict[str, Any]:
     return out
 
 
+def _add_enrolled_entries(found: set[str], owner: str, entries: Any) -> None:
+    if not isinstance(entries, list):
+        return
+    for entry in entries:
+        if isinstance(entry, str):
+            entry_owner, short = parse_repo_slug(entry, default_owner=owner)
+            if entry_owner.lower() == owner.lower():
+                found.add(f"{owner}/{short}")
+
+
+def _enrolled_repo_set(enrolled: dict[str, Any]) -> set[str]:
+    if not isinstance(enrolled, dict):
+        return set()
+    owner_raw = enrolled.get("owner")
+    if isinstance(owner_raw, str) and ("external_product_repos" in enrolled or "council_readonly_repos" in enrolled):
+        owner = parse_repo_slug(f"{owner_raw.strip()}/probe")[0]
+        found: set[str] = set()
+        for key in ("external_product_repos", "council_readonly_repos", "direct_review_repos"):
+            _add_enrolled_entries(found, owner, enrolled.get(key))
+        return found
+    return set(enrolled.get("repos") or enrolled.keys())
+
+
 def _preflight_target(
     repo_slug: str, pr_number: int, parsed: dict[str, Any], enrolled: dict[str, Any], task_key: str | None,
 ) -> tuple[str, str, str, str, str | None]:
     full_repo = str(repo_slug or "").strip()
-    allowed = set(enrolled.get("repos") or enrolled.keys()) if isinstance(enrolled, dict) else set()
+    allowed = _enrolled_repo_set(enrolled)
     if full_repo not in allowed or "/" not in full_repo:
         return "", "", "", "", "repo_not_enrolled"
     owner, short = full_repo.split("/", 1)
@@ -486,12 +539,12 @@ def _run_external_checks(
     if (git_err := _verify_git_refs((mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git", parsed)) is not None:
         return "", (), [], git_err, False
     try:
-        checks, files, live_err = _verify_live_pr_and_checks(gh, owner, short, pr_number, parsed, trusted_names)
+        pr, checks, files, live_err = _verify_live_pr_and_checks(gh, owner, short, pr_number, parsed, trusted_names)
     except (HttpClientError, TimeoutError, OSError):
         return "", (), [], "adjudication_github_transient_error", True
     if live_err is not None:
         return "", (), [], live_err, False
-    if (prot_err := _verify_protected_approvals(gh, owner, short, pr_number, files, parsed["head_sha"])) is not None:
+    if (prot_err := _verify_protected_approvals(gh, owner, short, pr, files, parsed["head_sha"], mirror_root=mirror_root)) is not None:
         return "", (), [], prot_err, False
     return handoff_sha, trusted_names, checks, None, False
 
@@ -531,6 +584,9 @@ def adjudicate_pr_round_cap(
         resolved_fps, find_err = _verify_findings_resolved(prev, parsed["resolved_findings"])
         if find_err is not None:
             return _fail(find_err)
+        mirror_dir = (mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git"
+        if (scope_err := _verify_narrow_repair_scope(mirror_dir, prev, parsed)) is not None:
+            return _fail(scope_err)
         proof_sha = _compute_proof_sha256(parsed, f"{owner}/{short}", pr_number, resolved_fps, handoff_sha, trusted_names)
         check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id)
         _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id)
