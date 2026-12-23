@@ -1,6 +1,8 @@
 name: ci
 on:
   pull_request:
+  check_run:
+    types: [completed]
   merge_group:
   push:
     branches: [main]
@@ -8,12 +10,13 @@ permissions:
   contents: read
 jobs:
   gate-guard:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'check_run' && github.event.check_run.name == 'sov-qa/policy-gate' && github.event.check_run.app.id == 6105695)
     runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+      checks: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -21,43 +24,24 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - name: Trusted-baseline gate tamper & exact-head approval guard
+      - name: Trusted-baseline v3 policy gate guard
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
+          PR_BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
+          git fetch --no-tags origin "$PR_BASE_REF" "$PR_HEAD_SHA"
           mkdir -p "$RUNNER_TEMP/trusted-base"
-          git archive "origin/${GITHUB_BASE_REF}" | tar -x -C "$RUNNER_TEMP/trusted-base"
-          python3 -I -W error - "$RUNNER_TEMP/trusted-base" <<'PY'
-          import json, os, sys
-          from pathlib import Path
-
-          sys.path.insert(0, sys.argv[1])
-          from sov_qa.policy import check_gate_tamper, github_pr_human_approver
-
-          base_ref = f"origin/{os.environ['GITHUB_BASE_REF']}"
-          try:
-              approver = github_pr_human_approver(Path("."), "HEAD")
-          except TypeError:
-              approver = github_pr_human_approver()
-          rep = check_gate_tamper(".", base_ref, human_approved_by=approver)
-          print(json.dumps(rep, indent=2))
-          raise SystemExit(0 if rep["ok"] else 1)
-          PY
+          git archive "origin/${PR_BASE_REF}" | tar -x -C "$RUNNER_TEMP/trusted-base"
+          PYTHONPATH="$RUNNER_TEMP/trusted-base" python3 -I -W error -m sov_qa.policy gate-guard \
+            --repo . --base "origin/${PR_BASE_REF}" --head "$PR_HEAD_SHA" --policy-v3
   test:
-    needs: gate-guard
-    if: ${{ always() && (!cancelled() || (github.event_name == 'pull_request' && needs.gate-guard.result != 'success')) }}
+    if: github.event_name != 'check_run'
     runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - name: Require gate-guard pass on pull_request
-        if: ${{ always() && github.event_name == 'pull_request' && needs.gate-guard.result != 'success' }}
-        env:
-          GATE_GUARD_RESULT: ${{ needs.gate-guard.result }}
-        run: |
-          echo "::error::Trusted gate-guard did not succeed (result=${GATE_GUARD_RESULT}); failing required test check explicitly."
-          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0

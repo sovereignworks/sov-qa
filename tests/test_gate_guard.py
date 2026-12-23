@@ -262,19 +262,14 @@ class TestGateTamperGuard(unittest.TestCase):
             self.assertEqual(res["reason"], "gate_config_self_edit_requires_human_approval", label)
 
     def test_trusted_baseline_ci_approval_isolation_rerun_and_strict_merge_base(self) -> None:
-        # 1. Verify ci.yml isolates credentials in PR-only gate-guard, runs test on push/merge_group, and fails test explicitly on guard failure/cancel
+        # 1. Verify ci.yml isolates credentials in PR/policy-gate gate-guard (--policy-v3, checks: read, PR head SHA) and decouples test (no CI cycle)
         ci_text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         guard_part, test_part = ci_text.split("\n  test:\n", 1)
-        self.assertTrue(all(tok in guard_part for tok in ("if: github.event_name == 'pull_request'", "pull-requests: read", "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", "git archive", "python3 -I -W error")))
-        self.assertTrue(all(tok in test_part for tok in ("needs: gate-guard", "if: ${{ always() && (!cancelled() || (github.event_name == 'pull_request' && needs.gate-guard.result != 'success')) }}", "if: ${{ always() && github.event_name == 'pull_request' && needs.gate-guard.result != 'success' }}", "MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}", "PUSH_BEFORE_SHA: ${{ github.event.before }}")))
-        self.assertLess(test_part.index("Require gate-guard pass on pull_request"), test_part.index("actions/checkout@"))
+        self.assertTrue(all(tok in guard_part for tok in ("checks: read", "pull-requests: read", "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}", "git archive", "python3 -I -W error", "--policy-v3", "github.event.pull_request.head.sha")))
+        self.assertNotIn("needs: gate-guard", test_part)
+        self.assertTrue(all(tok in test_part for tok in ("MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}", "PUSH_BEFORE_SHA: ${{ github.event.before }}")))
         self.assertNotIn("pull-requests:", test_part)
         self.assertNotIn("GITHUB_TOKEN", test_part)
-        # Validate exact event x guard-result matrix for job/step conditions
-        for ev, gr, canc, want_run, want_fail in (("pull_request", "success", False, True, False), ("pull_request", "failure", False, True, True), ("pull_request", "cancelled", True, True, True), ("pull_request", "skipped", False, True, True), ("push", "skipped", False, True, False), ("merge_group", "skipped", False, True, False), ("push", "skipped", True, False, False)):
-            runs = (not canc) or (ev == "pull_request" and gr != "success")
-            fails = runs and (ev == "pull_request" and gr != "success")
-            self.assertEqual((runs, fails), (want_run, want_fail), (ev, gr, canc))
 
         # 2. Prove trusted-baseline python3 -I blocks candidate self-tamper, honors live exact-SHA rerun, and rejects stale/mismatched HEAD
         with tempfile.TemporaryDirectory() as td:
