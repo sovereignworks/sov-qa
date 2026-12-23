@@ -218,13 +218,28 @@ class TestPolicyOnlyWake(unittest.TestCase):
             st2 = json.loads((sd / "sovereignworks__sov-qa__118.json").read_text(encoding="utf-8"))
             self.assertEqual((st2["ci_reruns"][f"{SHA1}:51424731537"]["status"], st2["ci_reruns"][f"{SHA1}:51424731537"]["confirmed_attempt"]), ("triggered", 2))
 
-        # HTTP 5xx is also treated as ambiguous (no blind retry)
-        gh_502 = _FakeGH(checks=_failed_ci_checks(), workflow_runs=[{"id": 882, "status": "completed", "conclusion": "failure", "run_attempt": 1}], workflow_jobs=_stale_guard_jobs(), rerun_error=HttpClientError(502, "bad_gateway"))
-        with tempfile.TemporaryDirectory() as td, patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=_v3_ok()):
-            sd = Path(td)
-            r_502a = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_502, agile=_FakeAgile(), state_dir=sd)
-            r_502b = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_502, agile=_FakeAgile(), state_dir=sd)
-            self.assertEqual((r_502a["reason"], r_502b["reason"], gh_502.rerun_calls), ("ci_rerun_outcome_unknown:http_502", "ci_rerun_outcome_unknown", []))
+        # HTTP 5xx and status=0 (wrapped URLError/TimeoutError from http_util.http_json) stay pending_unknown (no blind retry)
+        for err, run_id, expected in (
+            (HttpClientError(502, "bad_gateway"), 882, "ci_rerun_outcome_unknown:http_502"),
+            (HttpClientError(0, "timed out"), 884, "ci_rerun_outcome_unknown:http_0"),
+        ):
+            with self.subTest(status=err.status):
+                class _ErrOnceCountGH(_FakeGH):
+                    def __init__(self, exc: HttpClientError, **kw: Any) -> None:
+                        super().__init__(**kw)
+                        self._exc = exc
+
+                    def rerun_failed_jobs(self, owner: str, repo: str, rid: int) -> None:
+                        self.rerun_calls.append(rid)
+                        raise self._exc
+
+                gh_amb = _ErrOnceCountGH(err, checks=_failed_ci_checks(), workflow_runs=[{"id": run_id, "status": "completed", "conclusion": "failure", "run_attempt": 1}], workflow_jobs=_stale_guard_jobs())
+                with tempfile.TemporaryDirectory() as td, patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=_v3_ok()):
+                    sd = Path(td)
+                    ra = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_amb, agile=_FakeAgile(), state_dir=sd)
+                    rb = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_amb, agile=_FakeAgile(), state_dir=sd)
+                    rc = reconcile_policy_only_wake("sovereignworks/sov-qa", 118, assignments=asgn, enrolled=ENROLLED, gh_read=gh_amb, agile=_FakeAgile(), state_dir=sd)
+                    self.assertEqual((ra["reason"], rb["reason"], rc["reason"], gh_amb.rerun_calls), (expected, "ci_rerun_outcome_unknown", "ci_rerun_outcome_unknown", [run_id]))
 
         # Known HTTP 403 refusal is bounded (retries up to cap=2, then holds deterministically)
         gh_403 = _FakeGH(checks=_failed_ci_checks(), workflow_runs=[{"id": 881, "status": "completed", "conclusion": "failure", "run_attempt": 1}], workflow_jobs=_stale_guard_jobs(), rerun_error=HttpClientError(403, "actions_write_required"))

@@ -601,7 +601,7 @@ def _execute_rerun_post(
     try:
         client.rerun_failed_jobs(owner, short, run_id)
     except HttpClientError as exc:
-        if exc.status >= 500:
+        if exc.status == 0 or exc.status >= 500:
             return _res(ok=False, action="held", reason=f"ci_rerun_outcome_unknown:http_{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
         ref_rec = {**pending_rec, "status": "refused", "http_status": exc.status}
         ref_res = _res(ok=False, action="held", reason=f"ci_rerun_refused:{exc.status}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, run_id=run_id)
