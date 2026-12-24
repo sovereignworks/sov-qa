@@ -357,6 +357,8 @@ class GitHubClient:
 def _lane_healthy_for_family(spec: Any, target: str, now: float) -> bool:
     if not isinstance(spec, dict) or str(spec.get("family") or "").strip().lower() != target:
         return False
+    if spec.get("auth_ready") is False:
+        return False
     roles = [str(r).strip().lower() for r in (spec.get("allowed_roles") or [])]
     if roles and "review" not in roles:
         return False

@@ -39,6 +39,43 @@ def _rev_check(conclusion: str = "success", *, status: str = "completed", app_id
 
 
 class TestRoutinePRReconciler(unittest.TestCase):
+    def test_origin_must_match_revision_then_resume_same_event_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "targets.json"
+            repo = "sovereignworks/sov-agile"
+            gh = _FakeGH(checks_by_sha={SHA1: [_ci_check("test")]})
+            calls: list[str] = []
+
+            def runner(repo: str, number: int, family: str, *, origin_author: str = "") -> dict[str, Any]:
+                calls.append(origin_author)
+                gh.checks_by_sha[SHA1].append(_rev_check("success"))
+                return {"returncode": 0}
+
+            def tick(pin: str) -> str:
+                row = {"repo": repo, "pr_number": 24, "required_ci_checks": ["test"], "origin_author": "neon", "expected_head_sha": pin}
+                source.write_text(json.dumps({"assignments": [row]}), encoding="utf-8")
+                event = {"repo": repo, "pr_number": 24, "event_id": "same-live-event"}
+                result = dispatch_routine_pr_event(
+                    event, assignments=load_routine_assignments(source), enrolled=ENROLLED,
+                    gh_read=gh, gh_merge=gh, review_runner=runner, state_dir=root,
+                )
+                return str(result["action"])
+
+            for pin in (SHA2, "", SHA1[:8]):
+                self.assertEqual((tick(pin), calls, gh.merge_calls), ("held", [], []))
+            self.assertEqual(tick(SHA1), "merged")
+            self.assertEqual(tick(SHA1), "duplicate_event_ignored")
+            self.assertEqual((calls, len(gh.merge_calls)), (["neon"], 1))
+
+    def test_lane_healthy_for_family_respects_auth_ready_and_absent_field(self) -> None:
+        from sov_qa.http_util import _lane_healthy_for_family
+
+        base = {"family": "openai", "allowed_roles": ["review"], "workers": 2, "paused_until": None}
+        self.assertTrue(_lane_healthy_for_family(base, "openai", 100.0))
+        self.assertTrue(_lane_healthy_for_family({**base, "auth_ready": True}, "openai", 100.0))
+        self.assertFalse(_lane_healthy_for_family({**base, "auth_ready": False}, "openai", 100.0))
+
     def test_routine_pr_waits_ci_triggers_review_merges_and_reconciles_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gh = _FakeGH(mergeable_state="blocked", checks_by_sha={SHA1: [_ci_check("test-pg17", "", status="in_progress")]})

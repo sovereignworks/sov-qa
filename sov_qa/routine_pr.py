@@ -73,6 +73,7 @@ class RoutinePRTarget:
     task_key: str = ""
     review_profile: str = "standard"
     origin_author: str = ""
+    expected_head_sha: str = ""
 
 
 def _validate_target(target: RoutinePRTarget) -> tuple[str, ...]:
@@ -261,6 +262,8 @@ def _check_pr_eligibility(pr: dict[str, Any], target: RoutinePRTarget, full_repo
         return _res(ok=True, action="already_merged", reason="already_merged", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, merged=True, merge_sha=validate_sha(str(pr["merge_commit_sha"])))
     if str(pr.get("state") or "").lower() != "open":
         return _res(ok=False, action="held", reason=f"pr_not_open:{pr.get('state')}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
+    if target.origin_author and target.expected_head_sha != head_sha:
+        return _res(ok=False, action="held", reason="assignment_origin_head_mismatch", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if pr.get("draft") is True:
         return _res(ok=False, action="held", reason="pr_is_draft", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if (holds := sorted({h for lb in (pr.get("labels") or []) if (h := str(lb.get("name") if isinstance(lb, dict) else lb).strip().lower()) in HOLD_LABELS})):
@@ -625,6 +628,7 @@ def load_routine_assignments(path: Path | str) -> dict[tuple[str, int], RoutineP
             engineering_owner=str(it.get("engineering_owner") or "neon").strip(), use_merge_queue=bool(it.get("use_merge_queue")),
             task_key=str(it.get("task_key") or "").strip(), review_profile=str(it.get("review_profile") or "standard").strip(),
             origin_author=str(it.get("origin_author") or "").strip(),
+            expected_head_sha=str(it.get("expected_head_sha") or "").strip(),
         )
         _validate_target(t)
         out[(t.repo.lower(), t.pr_number)] = t
@@ -731,7 +735,9 @@ def _maybe_notify_merge_ready(
 
 def _is_v3_policy_hold(prev: dict[str, Any] | None) -> bool:
     """Re-evaluate unresolved v3 policy holds deterministically (zero LLM cost until policy passes)."""
-    return isinstance(prev, dict) and prev.get("action") == "held" and prev.get("policy_class") in ("A", "B", "C")
+    return isinstance(prev, dict) and prev.get("action") == "held" and (
+        prev.get("policy_class") in ("A", "B", "C") or prev.get("reason") == "assignment_origin_head_mismatch"
+    )
 
 
 def _record_processed_event(st: dict[str, Any], event_id: str, target: RoutinePRTarget, pr_number: int, res: dict[str, Any], notified: bool) -> None:

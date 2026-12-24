@@ -39,7 +39,10 @@ from .review import (
     _save_ledger,
     _store_aliased_entry,
 )
-from .two_key_gate import resolve_actual_author_principal
+from .routine_pr import RoutinePRTarget, _validate_target
+from .two_key_gate import BOT_SUBMITTER_LOGINS, resolve_actual_author_principal
+
+DEFAULT_ASSIGNMENTS_PATH = Path("/etc/sovworks/routine_prs/assignments.json")
 
 ADJUDICATOR_ALIASES: frozenset[str] = frozenset({"sovworks_architect", "architect"})
 
@@ -561,6 +564,42 @@ def _resolve_origin_author(prev: dict[str, Any], pr: dict[str, Any] | None, trus
     return resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
 
 
+def _check_origin_vs_ledger(prev: dict[str, Any], resolved_trusted: str) -> str | None:
+    prev_origin = str(prev.get("trusted_origin_author") or prev.get("author_login") or "").strip()
+    resolved_prev = resolve_actual_author_principal("", trusted_origin_author=prev_origin) if prev_origin else ""
+    if resolved_prev and resolved_prev.casefold() != resolved_trusted.casefold():
+        return "assignment_origin_conflict"
+    return None
+
+
+def _origin_conflict_error(prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str) -> str | None:
+    if not trusted_origin_author:
+        return None
+    resolved_trusted = resolve_actual_author_principal("", trusted_origin_author=trusted_origin_author)
+    if not resolved_trusted:
+        return "author_identity_missing"
+    if (led_err := _check_origin_vs_ledger(prev, resolved_trusted)) is not None:
+        return led_err
+    pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
+    if pr_login and pr_login.lower() not in BOT_SUBMITTER_LOGINS:
+        non_bot_pr = resolve_actual_author_principal(pr_login, trusted_origin_author="") or pr_login
+        if non_bot_pr.casefold() != resolved_trusted.casefold():
+            return "assignment_origin_conflict"
+    return None
+
+
+def _verify_origin_not_self(prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str, adjudicator: str) -> str | None:
+    if (conflict := _origin_conflict_error(prev, pr, trusted_origin_author)) is not None:
+        return conflict
+    origin = _resolve_origin_author(prev, pr, trusted_origin_author)
+    if not origin:
+        return "author_identity_missing"
+    adj = adjudicator.lower()
+    if origin.lower() == adj or (origin.lower() in ADJUDICATOR_ALIASES and adj in ADJUDICATOR_ALIASES):
+        return "self_adjudication_forbidden"
+    return None
+
+
 def _check_replay_or_hold(
     prev: dict[str, Any], parsed: dict[str, Any], *, pr: dict[str, Any] | None = None, trusted_origin_author: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -581,13 +620,7 @@ def _check_replay_or_hold(
         return None, "prior_round_sha_mismatch"
     if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
         return None, "parent_prior_sha_mismatch"
-    origin = _resolve_origin_author(prev, pr, trusted_origin_author)
-    if not origin:
-        return None, "author_identity_missing"
-    adj = parsed["adjudicator"].lower()
-    if origin.lower() == adj or (origin.lower() in ADJUDICATOR_ALIASES and adj in ADJUDICATOR_ALIASES):
-        return None, "self_adjudication_forbidden"
-    return None, None
+    return None, _verify_origin_not_self(prev, pr, trusted_origin_author, parsed["adjudicator"])
 
 
 def _publish_check_idempotent(
@@ -806,29 +839,149 @@ def _load_enrolled_repos(path: str | Path) -> dict[str, Any]:
     raise ValueError("invalid_enrolled_repos")
 
 
-def main(argv: list[str] | None = None) -> int:
+def _extract_single_assignment_row(path: Path, repo_slug: str, pr_number: int) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, "assignment_file_unavailable"
+    items = raw.get("assignments") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return None, "assignment_file_unavailable"
+    want_repo = repo_slug.strip().lower()
+    matches = [
+        it for it in items
+        if isinstance(it, dict) and str(it.get("repo") or "").strip().lower() == want_repo and int(it.get("pr_number") or 0) == int(pr_number)
+    ]
+    if len(matches) > 1:
+        return None, "assignment_duplicate_entry"
+    if not matches or matches[0].get("enabled") is False:
+        return None, "assignment_missing_or_disabled"
+    return matches[0], None
+
+
+def _resolve_unambiguous_head_pin(entry: dict[str, Any]) -> tuple[str, str | None]:
+    exp_sha = str(entry.get("expected_head_sha") or "").strip().lower()
+    head_sha = str(entry.get("head_sha") or "").strip().lower()
+    if exp_sha and head_sha and exp_sha != head_sha:
+        return "", "assignment_head_sha_conflict"
+    pin = exp_sha or head_sha
+    if not pin:
+        return "", "assignment_head_sha_missing"
+    try:
+        return validate_sha(pin), None
+    except ValueError:
+        return "", "assignment_head_sha_invalid"
+
+
+def _pr_nested_field(pr_meta: dict[str, Any] | None, section: str, key: str) -> str:
+    if not isinstance(pr_meta, dict):
+        return ""
+    sub = pr_meta.get(section)
+    return str(sub.get(key) or "").strip() if isinstance(sub, dict) else ""
+
+
+def _check_assignment_revision_evidence(
+    raw_entry: dict[str, Any], target_task_key: str, target_base_ref: str,
+    disp: dict[str, Any], pr_meta: dict[str, Any] | None,
+) -> str | None:
+    disp_tk = str(disp.get("task_key") or "").strip()
+    if target_task_key and disp_tk and target_task_key != disp_tk:
+        return "assignment_task_key_conflict"
+    base_ref = _pr_nested_field(pr_meta, "base", "ref")
+    if base_ref and target_base_ref and base_ref != target_base_ref:
+        return "assignment_base_ref_conflict"
+    pinned_sha, pin_err = _resolve_unambiguous_head_pin(raw_entry)
+    if pin_err is not None:
+        return pin_err
+    disp_sha = str(disp.get("head_sha") or "").strip().lower()
+    live_sha = _pr_nested_field(pr_meta, "head", "sha").lower()
+    return "assignment_head_sha_stale" if (disp_sha and pinned_sha != disp_sha) or (live_sha and pinned_sha != live_sha) else None
+
+
+def _build_target_from_row(row: dict[str, Any]) -> tuple[RoutinePRTarget | None, str | None]:
+    try:
+        target = RoutinePRTarget(
+            repo=str(row["repo"]).strip(), pr_number=int(row["pr_number"]),
+            required_ci_checks=tuple(str(c).strip() for c in (row.get("required_ci_checks") or ()) if str(c).strip()),
+            base_ref=str(row.get("base_ref") or "main").strip(),
+            author_family=str(row.get("author_family") or "google").strip(),
+            engineering_owner=str(row.get("engineering_owner") or "neon").strip(),
+            use_merge_queue=bool(row.get("use_merge_queue")),
+            task_key=str(row.get("task_key") or "").strip(),
+            review_profile=str(row.get("review_profile") or "standard").strip(),
+            origin_author=str(row.get("origin_author") or "").strip(),
+        )
+        _validate_target(target)
+    except (KeyError, ValueError, TypeError):
+        return None, "assignment_file_unavailable"
+    return target, None
+
+
+def _load_assignment_provenance(
+    assignments_path: str | Path, repo_slug: str, pr_number: int, disp: dict[str, Any],
+    *, pr_meta: dict[str, Any] | None = None,
+) -> tuple[str, str | None]:
+    # Read ONCE into a single snapshot; require exactly one enabled match and validate everything on that row.
+    row, row_err = _extract_single_assignment_row(Path(assignments_path), repo_slug, pr_number)
+    if row_err is not None or row is None:
+        return "", row_err or "assignment_missing_or_disabled"
+    target, tgt_err = _build_target_from_row(row)
+    if tgt_err is not None or target is None:
+        return "", tgt_err or "assignment_file_unavailable"
+    # Never default origin_author to engineering_owner.
+    explicit_origin = str(target.origin_author or "").strip()
+    if not explicit_origin:
+        return "", "assignment_origin_missing"
+    resolved = resolve_actual_author_principal("", trusted_origin_author=explicit_origin)
+    if not resolved:
+        return "", "assignment_origin_invalid"
+    if (rev_err := _check_assignment_revision_evidence(row, target.task_key, target.base_ref, disp, pr_meta)) is not None:
+        return "", rev_err
+    return resolved, None
+
+
+def _parse_cli_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="sov-qa-adjudicate")
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--pr", type=int, required=True)
-    parser.add_argument("--disposition-file", required=True)
-    parser.add_argument("--github-token-file", required=True)
-    parser.add_argument("--github-api", default="https://api.github.com")
-    parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    parser.add_argument("--agile-token-file", required=True)
-    parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
-    parser.add_argument("--ledger-file", default=str(DEFAULT_REVIEW_LEDGER_PATH))
-    parser.add_argument("--mirror-root", default="/var/lib/sovworks/mirrors")
-    parser.add_argument("--task-key", default=None)
-    args = parser.parse_args(argv)
+    for flag, kw in (
+        ("--repo", {"required": True}),
+        ("--pr", {"type": int, "required": True}),
+        ("--disposition-file", {"required": True}),
+        ("--github-token-file", {"required": True}),
+        ("--github-api", {"default": "https://api.github.com"}),
+        ("--agile-url", {"default": "http://127.0.0.1:18780"}),
+        ("--agile-token-file", {"required": True}),
+        ("--enrolled-repos", {"default": str(DEFAULT_ENROLLED_REPOS_PATH)}),
+        ("--assignments-file", {"default": str(DEFAULT_ASSIGNMENTS_PATH)}),
+        ("--ledger-file", {"default": str(DEFAULT_REVIEW_LEDGER_PATH)}),
+        ("--mirror-root", {"default": "/var/lib/sovworks/mirrors"}),
+        ("--task-key", {"default": None}),
+        ("--dry-run", {"action": "store_true"}),
+    ):
+        parser.add_argument(flag, **kw)  # type: ignore[arg-type]
+    # Deliberately NO --trusted-origin-author flag: principal comes strictly from service-owned assignments.json.
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_cli_args(argv)
     disp = json.loads(Path(args.disposition_file).read_text(encoding="utf-8"))
-    gh_tok = load_token_file(args.github_token_file)
-    agile_tok = load_token_file(args.agile_token_file)
+    gh = GitHubClient(load_token_file(args.github_token_file), api_base=args.github_api)
+    owner, short = parse_repo_slug(args.repo)
+    try:
+        pr_meta = gh.get_pr(owner, short, int(args.pr))
+    except (HttpClientError, TimeoutError, OSError):
+        print(json.dumps({"ok": False, "approved": False, "reason": "adjudication_github_transient_error"}))
+        return 1
+    origin_author, prov_err = _load_assignment_provenance(args.assignments_file, args.repo, args.pr, disp, pr_meta=pr_meta)
+    if prov_err is not None:
+        print(json.dumps({"ok": False, "approved": False, "reason": prov_err}))
+        return 1
     res = adjudicate_pr_round_cap(
         repo_slug=args.repo, pr_number=args.pr, disposition=disp,
         enrolled=_load_enrolled_repos(args.enrolled_repos),
-        gh=GitHubClient(gh_tok, api_base=args.github_api),
-        agile=AgileClient(agile_tok, base_url=args.agile_url),
-        ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root), task_key=args.task_key,
+        gh=gh, agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url),
+        ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root),
+        task_key=args.task_key, dry_run=bool(args.dry_run), trusted_origin_author=origin_author,
     )
     approved = bool(res.get("ok") and res.get("approved"))
     print("adjudication_approved" if approved else "adjudication_rejected")
