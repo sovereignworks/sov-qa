@@ -68,6 +68,14 @@ class TestRoutinePRReconciler(unittest.TestCase):
             self.assertEqual(tick(SHA1), "duplicate_event_ignored")
             self.assertEqual((calls, len(gh.merge_calls)), (["neon"], 1))
 
+    def test_lane_healthy_for_family_respects_auth_ready_and_absent_field(self) -> None:
+        from sov_qa.http_util import _lane_healthy_for_family
+
+        base = {"family": "openai", "allowed_roles": ["review"], "workers": 2, "paused_until": None}
+        self.assertTrue(_lane_healthy_for_family(base, "openai", 100.0))
+        self.assertTrue(_lane_healthy_for_family({**base, "auth_ready": True}, "openai", 100.0))
+        self.assertFalse(_lane_healthy_for_family({**base, "auth_ready": False}, "openai", 100.0))
+
     def test_routine_pr_waits_ci_triggers_review_merges_and_reconciles_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gh = _FakeGH(mergeable_state="blocked", checks_by_sha={SHA1: [_ci_check("test-pg17", "", status="in_progress")]})
