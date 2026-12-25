@@ -1,42 +1,39 @@
 # SovWorks Test Proof Gate (`v1`) — One-Page Standard
 
-> **Rule:** In every `sovereignworks` repository, a change may land **only** when that repository's own test suite ran on the **exact PR `head_sha`**, collected and passed **more than zero** tests, and had **zero** failures or errors. Missing check, zero tests, all skipped, or proof from an older commit = **refused**.
+> **Rule:** In every `sovereignworks` repository, a change may land **only** when that repository's own test suite ran on the **exact PR `head_sha`**, collected and passed **more than zero** tests, had **zero** failures or errors, and **did not drop** collected or passed counts below the base commit without explicit review.
 >
-> **Links to POTETO.md:** **P3** (every confirmed failure becomes a deterministic check) and **P6** (tests that are tested — CI cannot quietly pass with removed or all-skipped suites).
+> **Links to POTETO.md:** **P3** (every confirmed failure becomes a deterministic check) and **P6** (tests that are tested — CI cannot pass with removed, gutted, or all-skipped suites).
 
-## 1. Machine-Checkable Proof Payload (`sov-test-proof` v1)
+## 1. Why NOT `output.summary` Markers
 
-Each repository's CI test check (pinned to GitHub Actions App ID `15368`) emits a single marker in its check-run `output.summary`:
+HQ's review of draft #1 caught two real defects, both fixed in this revision:
 
-```markdown
-<!-- sov-test-proof: {"v":1,"head_sha":"<40-hex>","collected":227,"passed":216,"failed":0,"errors":0,"skipped":11} -->
-```
+1. **GitHub Actions leaves `output.summary` empty (`len == 0`)** on its own job checks (verified live on `sov-workflow` commit `f63be6bb`). Reading `output.summary` would refuse every real run.
+2. **Self-declared markers can be faked** by a PR editing a workflow to print `collected=1, passed=1` or skipping 226 of 227 tests.
 
-Helper `sov_qa.test_proof.parse_junit_xml_to_proof(xml_path, head_sha=...)` derives the exact payload from `pytest --junitxml=...` without extra dependencies.
+## 2. Trusted Design (`sov_qa.test_proof`)
 
-## 2. Fail-Closed Rules (`sov_qa.test_proof.verify_test_proof`)
-
-A landing is **refused** unless the **latest** completed check run matching the required check name (and pinned App ID `15368`) satisfies **every** rule:
+1. Each repo's CI writes `pytest --junitxml=test-results.xml` and uploads it as Actions artifact **`sov-test-junit`** (`actions/upload-artifact` pinned to commit SHA `ea165f8d...`).
+2. At merge time, the trusted side (`sov-qa-ship` / reviewer) checks:
+   - The **latest** completed `success` check run from pinned **GitHub Actions App ID `15368`** (`details_url` -> `run_id`).
+   - Fetches `/repos/{owner}/{repo}/actions/runs/{run_id}` and requires `run.head_sha == pr_head_sha` (**older SHA refused**).
+   - Downloads the `sov-test-junit` zip directly from that exact `run_id` (capped at `5 MiB`, strips `Authorization` on redirect, rejects `<!DOCTYPE`/`<!ENTITY>` XML).
+   - Enforces every count rule + **base-commit non-regression floor**:
 
 | Check | Refusal code | Catches |
 |---|---|---|
-| Check exists from pinned App ID `15368`, `status=="completed"`, `conclusion=="success"` | `test_proof_missing_or_untrusted` / `test_proof_check_not_success` | Spoofed/pending/failing checks |
-| Valid `<!-- sov-test-proof: {...} -->` JSON (`v == 1`, exact key set, strict `int`, no `bool`) | `test_proof_invalid_payload` | Missing marker, format-only CI, malformed proof |
-| `proof.head_sha == pr_head_sha` (40 lowercase hex) | `test_proof_head_sha_mismatch` | **Result from an older commit** |
+| Pinned App `15368`, completed `success`, valid `run_id` | `test_proof_missing_or_untrusted` / `test_proof_check_not_success` | Spoofed/pending/failing checks |
+| Artifact `sov-test-junit` unique & non-expired | `test_proof_artifact_missing_or_ambiguous` | Format-only CI or missing artifact |
+| `run.head_sha == pr_head_sha` | `test_proof_head_sha_mismatch` | **Result from an older commit** |
 | `collected > 0` | `test_proof_no_tests_collected` | **Tests removed / empty suite** |
-| `passed > 0` | `test_proof_all_tests_skipped` | **All tests skipped (exit 0 in pytest/unittest)** |
-| `failed == 0` and `errors == 0` | `test_proof_failures_present` | Any failing or erroring test |
-| `passed + failed + errors + skipped == collected` | `test_proof_count_mismatch` | Tampered or truncated summary |
+| `passed > 0` | `test_proof_all_tests_skipped` | **All tests skipped (exit 0)** |
+| `failed == 0`, `errors == 0`, sum == `collected` | `test_proof_failures_present` / `test_proof_count_mismatch` | Failures or tampered counts |
+| `collected >= base.collected` & `passed >= base.passed` | `test_proof_collected_dropped` / `test_proof_passed_dropped` | **226/227 skipped or `collected=1, passed=1` gutting** |
 
-## 3. Repository Audit (`github.com/sovereignworks`, 23 repos)
+## 3. Rollout Order: Projects First, Switch Last
 
-The brief referenced 14 projects; the live org currently has **23** non-archived repos (**17** with workflows, **6** without):
+`--test-proof-check` defaults to **`None`** (off) in `sov-qa-ship` so landing this verifier does **not** break existing repos before they emit `sov-test-junit`:
 
-- **Case 1 (draft live):** `sov-workflow` — [PR #60](https://github.com/sovereignworks/sov-workflow/pull/60) runs `227` tests on `ubuntu-latest` (`216 passed, 11 skipped`), proven green → red → green. Next step after this gate lands: emit the `sov-test-proof` marker from `pytest --junitxml`.
-- **Blocked on private deps:** `sov-shell` — tests pass `53/53` locally in `/opt/sovworks/uat/venv`, but `20/21` test files import private `the-infinite-codex` and `sov-cover` at module load; public `ubuntu-latest` needs read-only access or a self-hosted runner (Desk blocker `b88a4c2`).
-- **Other 15 repos with workflows (add marker emitter):** `gateway-checks`, `ninth-charter`, `sov`, `sov-agent`, `sov-agile`, `sov-canary`, `sov-client`, `sov-console`, `sov-control`, `sov-cover`, `sov-expert`, `sov-factory`, `sov-manual`, `sov-pub-kit`, `sov-qa`, `the-infinite-codex`.
-- **Other 5 repos without workflows (add CI + marker):** `gateway-sandbox` (priv), `sov-app-gateway` (priv), `sov-bt` (priv), `sov-templates` (pub, docs/templates), `sovereignworks.dev` (priv).
-
-## 4. Landing Path
-
-`sov_qa/test_proof.py` and `sov_qa/ship.py` are protected factory gate files: this draft lands only via the **normal two-key road** after independent review and CI green (no emergency bypass, no rule/right change). Enforcement defaults ON in `sov-qa-ship` CLI (`--test-proof-check test`).
+1. **Step 1 (now):** Land verifier library + emit `sov-test-junit` in `sov-workflow#60` (first case, 227 tests on `ubuntu-latest`).
+2. **Step 2:** Add `sov-test-junit` upload across the remaining repos (org currently has **23** non-archived repos: 17 with workflows, 6 without; `sov-shell` blocked on private sibling deps `the-infinite-codex` + `sov-cover`, desk blocker `b88a4c2`).
+3. **Step 3 (switch last):** Enable `--test-proof-check test` per repo only **after** `main` produces verified `sov-test-junit` artifacts for the base-commit floor. Protected `.github/workflows/*.yml` edits remain under two-key/Architect review.

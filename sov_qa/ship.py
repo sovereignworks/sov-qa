@@ -28,7 +28,7 @@ from .policy import (
     smoke_live_sha_state,
 )
 from .review import REVIEW_CHECK_NAME, extract_story_id
-from .test_proof import verify_test_proof
+from .test_proof import fetch_junit_proof_from_github_run, verify_test_proof
 
 GITHUB_ACTIONS_APP_ID = 15368
 MERGE_REVOKED_EXIT_CODE = 5
@@ -298,6 +298,8 @@ def ship_pr(
     provenance_dir: str | Path | None = None, use_merge_queue: bool = False,
     merge_queue_timeout_s: float = 300.0, merge_queue_poll_s: float = 5.0,
     test_proof_check: str | None = None,
+    base_test_proof: dict | None = None,
+    test_proof_loader=None,
 ) -> dict:
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -311,9 +313,15 @@ def ship_pr(
     if not checks_ok:
         return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": head_sha}
     if test_proof_check is not None:
+        loader = test_proof_loader or (
+            lambda rid, sha: fetch_junit_proof_from_github_run(
+                owner=owner, repo=short, run_id=rid, expected_head_sha=sha, token=gh.token, api_base=gh.api_base
+            )
+        )
         proof_ok, proof_reason = verify_test_proof(
             check_runs, head_sha=head_sha, check_name=test_proof_check,
             allowed_app_ids=required_checks.get(test_proof_check, set()),
+            artifact_proof_loader=loader, base_proof=base_test_proof,
         )
         if not proof_ok:
             return {"ok": False, "reason": "test_proof_failed", "detail": proof_reason, "head_sha": head_sha}
@@ -399,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--review-app-id", {"type": int, "required": True}),
         ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
         ("--merge-cmd", {"nargs": "+"}), ("--merge-queue", {"action": "store_true"}),
-        ("--test-proof-check", {"default": "test"}),
+        ("--test-proof-check", {"default": None}),
     )
     for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]

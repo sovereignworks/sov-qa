@@ -1,16 +1,19 @@
-"""Unit tests for fail-closed exact-SHA test-execution proof gate (sov_qa.test_proof)."""
+"""Unit tests for artifact-backed exact-SHA test-proof gate (sov_qa.test_proof)."""
 
 from __future__ import annotations
 
-import json
+import io
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID, ship_pr
 from sov_qa.test_proof import (
-    format_test_proof_marker,
+    PROOF_XML_NAME,
+    extract_junit_xml_from_zip,
     parse_junit_xml_to_proof,
+    validate_test_proof,
     verify_test_proof,
 )
 
@@ -19,12 +22,8 @@ OLDER = "22d36509851c6ea54239ec912d2bad97931141f1"
 
 
 def _check(
-    summary: str | None,
-    *,
-    cid: int = 10,
-    app_id: int = GITHUB_ACTIONS_APP_ID,
-    name: str = "test",
-    conclusion: str = "success",
+    *, cid: int = 10, run_id: int = 51815101659, app_id: int = GITHUB_ACTIONS_APP_ID,
+    name: str = "test", conclusion: str = "success",
 ) -> dict:
     return {
         "id": cid,
@@ -32,12 +31,25 @@ def _check(
         "app_id": app_id,
         "status": "completed",
         "conclusion": conclusion,
-        "output": {"summary": summary},
+        "details_url": f"https://github.com/sovereignworks/sov-workflow/actions/runs/{run_id}/job/{cid}",
+        "output": {"summary": "", "text": ""},  # matches real GitHub Actions!
     }
+
+
+def _proof(sha: str = HEAD, *, collected: int = 227, passed: int = 216, failed: int = 0, errors: int = 0, skipped: int = 11) -> dict:
+    return {"v": 1, "head_sha": sha, "collected": collected, "passed": passed, "failed": failed, "errors": errors, "skipped": skipped}
+
+
+def _zip_xml(xml_text: str, *, name: str = PROOF_XML_NAME) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(name, xml_text)
+    return buf.getvalue()
 
 
 class _StubGH:
     token = "unused"
+    api_base = "https://api.github.com"
 
     def __init__(self, head_sha: str, checks: list[dict]) -> None:
         self._head = head_sha
@@ -59,89 +71,70 @@ class _StubGH:
 
 
 class TestProofGateTests(unittest.TestCase):
-    def test_valid_sov_workflow_pr60_proof_passes(self) -> None:
-        marker = format_test_proof_marker(
-            head_sha=HEAD, collected=227, passed=216, failed=0, errors=0, skipped=11
-        )
+    def test_empty_summary_real_actions_check_passes_via_artifact(self) -> None:
+        base = _proof(OLDER)
         ok, reason = verify_test_proof(
-            [_check(f"CI summary\n{marker}")],
+            [_check()],
             head_sha=HEAD,
             check_name="test",
             allowed_app_ids={GITHUB_ACTIONS_APP_ID},
+            artifact_proof_loader=lambda _rid, sha: _proof(sha),
+            base_proof=base,
         )
         self.assertEqual((ok, reason), (True, "ok"))
 
-    def test_three_hq_refusal_cases(self) -> None:
-        # 1. Tests removed / zero collected
-        zero = format_test_proof_marker(head_sha=HEAD, collected=0, passed=0, failed=0, errors=0, skipped=0)
-        self.assertEqual(
-            verify_test_proof([_check(zero)], head_sha=HEAD, check_name="test", allowed_app_ids={GITHUB_ACTIONS_APP_ID}),
-            (False, "test_proof_no_tests_collected"),
-        )
-        # 2. All tests skipped (pytest exits 0!)
-        all_skip = format_test_proof_marker(head_sha=HEAD, collected=11, passed=0, failed=0, errors=0, skipped=11)
-        self.assertEqual(
-            verify_test_proof([_check(all_skip)], head_sha=HEAD, check_name="test", allowed_app_ids={GITHUB_ACTIONS_APP_ID}),
-            (False, "test_proof_all_tests_skipped"),
-        )
-        # 3. Result copied from an older commit SHA
-        old = format_test_proof_marker(head_sha=OLDER, collected=227, passed=216, failed=0, errors=0, skipped=11)
-        self.assertEqual(
-            verify_test_proof([_check(old)], head_sha=HEAD, check_name="test", allowed_app_ids={GITHUB_ACTIONS_APP_ID}),
-            (False, "test_proof_head_sha_mismatch"),
-        )
-
-    def test_refuses_missing_format_only_untrusted_mismatch_bool_and_duplicate(self) -> None:
-        good = format_test_proof_marker(head_sha=HEAD, collected=10, passed=10, failed=0, errors=0, skipped=0)
-        mismatch = format_test_proof_marker(head_sha=HEAD, collected=10, passed=9, failed=0, errors=0, skipped=0)
-        failed = format_test_proof_marker(head_sha=HEAD, collected=10, passed=9, failed=1, errors=0, skipped=0)
-        bool_payload = (
-            '<!-- sov-test-proof: {"v":1,"head_sha":"' + HEAD + '",'
-            '"collected":true,"passed":1,"failed":0,"errors":0,"skipped":0} -->'
-        )
+    def test_three_hq_refusals_plus_anti_gaming_base_floor(self) -> None:
+        base = _proof(OLDER)
         cases = [
-            ("format_only_no_marker", [_check("ruff ok")], "test_proof_invalid_payload"),
-            ("untrusted_app", [_check(good, app_id=99999)], "test_proof_missing_or_untrusted"),
-            ("count_mismatch", [_check(mismatch)], "test_proof_count_mismatch"),
-            ("failures_present", [_check(failed)], "test_proof_failures_present"),
-            ("bool_as_int", [_check(bool_payload)], "test_proof_invalid_payload"),
-            ("duplicate_markers", [_check(f"{good}\n{good}")], "test_proof_invalid_payload"),
-            ("older_green_latest_empty", [_check(good, cid=1), _check("no tests", cid=2)], "test_proof_invalid_payload"),
+            ("zero_collected", _proof(collected=0, passed=0, skipped=0), base, "test_proof_no_tests_collected"),
+            ("all_skipped", _proof(collected=11, passed=0, skipped=11), base, "test_proof_all_tests_skipped"),
+            ("older_head_sha", _proof(OLDER), base, "test_proof_head_sha_mismatch"),
+            ("hand_typed_1_of_1", _proof(collected=1, passed=1, skipped=0), base, "test_proof_collected_dropped"),
+            ("226_of_227_skipped", _proof(collected=227, passed=1, skipped=226), base, "test_proof_passed_dropped"),
+            ("failures_present", _proof(collected=227, passed=215, failed=1, skipped=11), base, "test_proof_failures_present"),
+            ("count_mismatch", _proof(collected=227, passed=200, skipped=11), base, "test_proof_count_mismatch"),
         ]
-        for label, runs, expected in cases:
+        for label, head_proof, bp, expected in cases:
             with self.subTest(label=label):
                 self.assertEqual(
-                    verify_test_proof(runs, head_sha=HEAD, check_name="test", allowed_app_ids={GITHUB_ACTIONS_APP_ID}),
+                    validate_test_proof(head_proof, expected_head_sha=HEAD, base_proof=bp),
                     (False, expected),
                 )
 
-    def test_junit_xml_parser_and_ship_pr_blocks_before_merge(self) -> None:
+    def test_zip_and_xml_hardening_and_untrusted_check_refusal(self) -> None:
+        good_zip = _zip_xml('<testsuites><testsuite tests="227" failures="0" errors="0" skipped="11"/></testsuites>')
+        self.assertEqual(extract_junit_xml_from_zip(good_zip, head_sha=HEAD), _proof(HEAD))
+
+        dtd_zip = _zip_xml('<!DOCTYPE foo [<!ENTITY xxe "bad">]><testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+        with self.assertRaisesRegex(ValueError, "forbidden_dtd_or_entity"):
+            extract_junit_xml_from_zip(dtd_zip, head_sha=HEAD)
+
         with tempfile.TemporaryDirectory() as td:
-            xml_path = Path(td) / "junit.xml"
-            xml_path.write_text(
-                '<testsuites><testsuite tests="227" failures="0" errors="0" skipped="11"/></testsuites>',
-                encoding="utf-8",
-            )
-            proof = parse_junit_xml_to_proof(xml_path, head_sha=HEAD)
-            self.assertEqual(
-                proof,
-                {"v": 1, "head_sha": HEAD, "collected": 227, "passed": 216, "failed": 0, "errors": 0, "skipped": 11},
-            )
-            enrolled = {"owner": "sovereignworks", "external_product_repos": ["demo"]}
-            req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
-            bad_proof = format_test_proof_marker(head_sha=OLDER, collected=5, passed=5, failed=0, errors=0, skipped=0)
-            gh = _StubGH(HEAD, [_check(bad_proof), _check("ok", name="sov-qa/review", app_id=6105695)])
-            res = ship_pr(
-                repo_slug="sovereignworks/demo",
-                pr_number=1,
-                enrolled=enrolled,
-                gh=gh,  # type: ignore[arg-type]
-                mirror_dir=td,
-                required_checks=req,
-                test_proof_check="test",
-            )
-            self.assertFalse(gh.merged)
-            self.assertEqual(res["ok"], False)
-            self.assertEqual(res["reason"], "test_proof_failed")
-            self.assertEqual(res["detail"], "test_proof_head_sha_mismatch")
-            self.assertEqual(json.loads(bad_proof.split(": ", 1)[1].rsplit(" -->", 1)[0])["head_sha"], OLDER)
+            p = Path(td) / PROOF_XML_NAME
+            p.write_text('<testsuite tests="5" failures="0" errors="0" skipped="0"/>', encoding="utf-8")
+            self.assertEqual(parse_junit_xml_to_proof(p, head_sha=HEAD)["passed"], 5)
+
+        # Untrusted App ID and missing run_id fail closed without calling loader.
+        self.assertEqual(
+            verify_test_proof(
+                [_check(app_id=99999)], head_sha=HEAD, check_name="test",
+                allowed_app_ids={GITHUB_ACTIONS_APP_ID},
+                artifact_proof_loader=lambda *_: (_ for _ in ()).throw(AssertionError("must not call")),
+            ),
+            (False, "test_proof_missing_or_untrusted"),
+        )
+        # Missing artifact fails closed in ship_pr before merge_pr.
+        enrolled = {"owner": "sovereignworks", "external_product_repos": ["demo"]}
+        req = {"test": {GITHUB_ACTIONS_APP_ID}, "sov-qa/review": {6105695}}
+        gh = _StubGH(HEAD, [_check(), _check(name="sov-qa/review", app_id=6105695)])
+
+        def _missing(_rid, _sha):
+            raise ValueError("test_proof_artifact_missing_or_ambiguous")
+
+        res = ship_pr(
+            repo_slug="sovereignworks/demo", pr_number=1, enrolled=enrolled, gh=gh,  # type: ignore[arg-type]
+            mirror_dir=".", required_checks=req, test_proof_check="test",
+            base_test_proof=_proof(OLDER), test_proof_loader=_missing,
+        )
+        self.assertFalse(gh.merged)
+        self.assertEqual((res["ok"], res["reason"], res["detail"]), (False, "test_proof_failed", "test_proof_artifact_missing_or_ambiguous"))
