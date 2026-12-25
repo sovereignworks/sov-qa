@@ -89,3 +89,36 @@ class TestNoPersonalApprovalFallback(unittest.TestCase):
             self.assertTrue(sched_res.get("operator_fault"))
             self.assertEqual(sched_res["reason"], "policy_v3_client_required")
             self.assertNotIn("human_approval", sched_res["reason"])
+
+    def test_stale_ci_rerun_uses_verified_policy_app_completion_time(self) -> None:
+        from unittest import mock
+
+        from sov_qa import routine_pr as rp
+        from sov_qa.approval_gate import format_policy_gate_summary
+        from tests import test_routine_pr as fx
+
+        target = rp.RoutinePRTarget(
+            repo="sovereignworks/sov-control", pr_number=16, origin_author="neon", required_ci_checks=("test",)
+        )
+        for when, expect_reruns in (("2026-12-15T10:59:00Z", [701]), ("2026-12-15T11:01:00Z", [])):
+            chk = fx._ci_check(rp.POLICY_CHECK_NAME, app_id=target.review_app_id)
+            chk["output_summary"] = format_policy_gate_summary(
+                policy_class="C", head_sha=fx.SHA1, base_sha="b" * 40, digest="d" * 64,
+                reason="verified", approved_by="sovworks_architect+hq",
+            )
+            gh = fx._FakeGH(
+                head_sha=fx.SHA1,
+                patches=[{"filename": "tach.toml", "patch": "@@ -1 +1 @@"}],
+                checks_by_sha={fx.SHA1: [fx._ci_check("test", "failure"), chk]},
+                workflow_runs=[{"id": 701, "status": "completed", "conclusion": "failure"}],
+                workflow_jobs=[{
+                    "name": "gate-guard", "conclusion": "failure", "completed_at": when,
+                    "steps": [{"name": "gate tamper", "conclusion": "failure"}],
+                }],
+            )
+            with mock.patch.object(rp, "evaluate_v3_policy_gate", return_value=fx._policy_verdict()):
+                rp.reconcile_routine_pr(
+                    target, enrolled=fx.ENROLLED, gh_read=gh, gh_merge=gh, agile=mock.Mock(), state_dir=None
+                )
+            self.assertEqual(gh.merge_calls, [])
+            self.assertEqual(gh.reruns, expect_reruns)

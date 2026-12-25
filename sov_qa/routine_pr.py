@@ -20,6 +20,7 @@ from .approval_gate import (
     AGILE_HANDOFF_FETCH_LIMIT,
     POLICY_CHECK_NAME,
     evaluate_v3_policy_gate,
+    has_verified_policy_gate_check,
 )
 from .http_util import (
     AgileClient,
@@ -304,6 +305,7 @@ def _resolve_routine_cmp_base(gh_read: GitHubClient, owner: str, short: str, bas
 def _check_protected_gate(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
     full_repo: str, head_sha: str, revision_changed: bool, *, agile: AgileClient | None = None,
+    verdict_out: dict[str, Any] | None = None,
 ) -> tuple[list[str], str, dict[str, Any] | None]:
     patches = gh_read.list_pr_file_patches(owner, short, target.pr_number)
     if not patches:
@@ -323,6 +325,8 @@ def _check_protected_gate(
             trusted_origin_author=target.origin_author,
         )
         if v3["ok"]:
+            if verdict_out is not None:
+                verdict_out.update(v3)
             return protected, str(v3["approved_by"]), None
         return protected, "", _res(ok=False, action="held", reason=str(v3["reason"]), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed)
     return protected, "", _res(
@@ -534,13 +538,30 @@ def _build_required_check_map(
     return req
 
 
+def _policy_gate_approved_at(
+    checks: list[dict[str, Any]], target: RoutinePRTarget, pr: dict[str, Any], head_sha: str, v3_meta: dict[str, Any],
+) -> datetime.datetime | None:
+    if not v3_meta:
+        return None
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+    ok_chk, _ = has_verified_policy_gate_check(
+        checks, repo_class=str(v3_meta.get("policy_class") or ""), head_sha=head_sha,
+        base_sha=base_sha, digest=str(v3_meta.get("protected_blob_digest") or ""),
+        app_id=target.review_app_id,
+    )
+    if not ok_chk:
+        return None
+    latest = _latest_check(checks, POLICY_CHECK_NAME, target.review_app_id)
+    return _parse_iso_ts((latest or {}).get("completed_at"))
+
+
 def _handle_failed_ci(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any], full_repo: str,
-    head_sha: str, protected: list[str], approver: str | None, ci_items: list[str], state: dict[str, Any],
-    *, ci_rerun_client: GitHubClient | None, failure_router: Callable[[dict[str, Any]], None] | None,
-    dry_run: bool, agile: AgileClient | None,
+    head_sha: str, protected: list[str], ci_items: list[str], state: dict[str, Any],
+    *, checks: list[dict[str, Any]], v3_meta: dict[str, Any], ci_rerun_client: GitHubClient | None,
+    failure_router: Callable[[dict[str, Any]], None] | None, dry_run: bool, agile: AgileClient | None,
 ) -> dict[str, Any]:
-    approved_at = datetime.datetime.now(datetime.UTC) if (protected and agile is not None and approver) else None
+    approved_at = _policy_gate_approved_at(checks, target, pr, head_sha, v3_meta) if (protected and agile is not None) else None
     if (rerun_res := _maybe_rerun_stale_approval_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, state, ci_rerun_client=ci_rerun_client, dry_run=dry_run, approved_at=approved_at)) is not None:
         return rerun_res
     return _route_failure(state, failure_router, target, full_repo, head_sha, "ci_failed_routed", f"ci_failed:{','.join(ci_items)}", ci_items, dedupe_reason="ci_failed", dry_run=dry_run)
@@ -558,7 +579,8 @@ def _reconcile_locked(
     head_sha = validate_sha(str((pr.get("head") or {}).get("sha") or ""))
     rev_changed = bool(state.get("last_head_sha")) and state["last_head_sha"] != head_sha
     state["last_head_sha"] = head_sha
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile)
+    v3_meta: dict[str, Any] = {}
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile, verdict_out=v3_meta)
     if prot_hold is not None:
         return prot_hold
     if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router, dry_run=dry_run)) is not None:
@@ -568,7 +590,7 @@ def _reconcile_locked(
     if ci_state == "pending":
         return _res(ok=True, action="waiting", reason=f"waiting_for_ci:{','.join(ci_items)}", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, revision_changed=rev_changed)
     if ci_state == "failed":
-        return _handle_failed_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, approver, ci_items, state, ci_rerun_client=ci_rerun_client, failure_router=failure_router, dry_run=dry_run, agile=agile)
+        return _handle_failed_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, ci_items, state, checks=checks, v3_meta=v3_meta, ci_rerun_client=ci_rerun_client, failure_router=failure_router, dry_run=dry_run, agile=agile)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)
     meta = {"protected_files": protected, "human_approved_by": approver, "revision_changed": rev_changed}
     if rev_early is not None:
