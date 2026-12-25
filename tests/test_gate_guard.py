@@ -126,8 +126,9 @@ class TestGateTamperGuard(unittest.TestCase):
         gh_ok = _ReviewStubGH(head_sha=head_sha, base_sha=stale_sha, patches=patch, reviews=[{"state": "APPROVED", "commit_id": head_sha, "user": {"login": "markcromwell"}}])
         with tempfile.TemporaryDirectory() as td:
             r3 = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=99, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent(), author_family="google", ledger_path=Path(td) / "l.json", mirror_root=None)  # type: ignore[arg-type]
-        self.assertFalse(r3["approved"])
-        self.assertEqual(gh_ok.checks[0]["conclusion"], "failure")
+        self.assertTrue(r3["approved"])
+        self.assertEqual(gh_ok.checks[0]["conclusion"], "success")
+        self.assertIn("Emergency", str(gh_ok.checks[0]["title"]))
 
     def test_size_gate_allows_owner_workflow_pr_without_self_review_and_blocks_spoof_mixed_changed_and_ordinary_failures(self) -> None:
         with tempfile.TemporaryDirectory() as td:

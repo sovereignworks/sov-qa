@@ -38,6 +38,7 @@ from .review import REVIEW_CHECK_NAME
 from .review_direct import (
     CANONICAL_FAMILIES,
     assert_direct_review_repo,
+    evaluate_policy_or_emergency,
     load_direct_review_repos,
 )
 from .ship import (
@@ -302,38 +303,50 @@ def _resolve_routine_cmp_base(gh_read: GitHubClient, owner: str, short: str, bas
     return base_sha
 
 
+def _format_protected_hold(outcome: dict[str, Any], full_repo: str, pr_number: int, head_sha: str, protected: list[str], revision_changed: bool) -> dict[str, Any]:
+    if outcome["mode"] == "v3":
+        v3 = outcome["verdict"]
+        return _res(ok=False, action="held", reason=str(v3["reason"]), repo=full_repo, pr_number=pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed)
+    return _res(
+        ok=False, action="held", operator_fault=True, missing_evidence=outcome["missing_evidence"],
+        reason=outcome["reason"], repo=full_repo, pr_number=pr_number,
+        head_sha=head_sha, protected_files=protected, revision_changed=revision_changed,
+    )
+
+
 def _check_protected_gate(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
     full_repo: str, head_sha: str, revision_changed: bool, *, agile: AgileClient | None = None,
-    verdict_out: dict[str, Any] | None = None,
+    verdict_out: dict[str, Any] | None = None, report_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[str], str, dict[str, Any] | None]:
     patches = gh_read.list_pr_file_patches(owner, short, target.pr_number)
     if not patches:
         return [], "", _res(ok=False, action="held", reason="no_changed_files", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if not (protected := _protected_paths(patches)):
         return [], "", None
-    if agile is not None:
-        base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
-        cmp_base = _resolve_routine_cmp_base(gh_read, owner, short, base_sha, head_sha)
-        author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
-        v3 = evaluate_v3_policy_gate(
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+    cmp_base = _resolve_routine_cmp_base(gh_read, owner, short, base_sha, head_sha) if agile is not None else base_sha
+    author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+    outcome = evaluate_policy_or_emergency(
+        gh_read, owner, short, pr, head_sha, protected, agile=agile, report_fn=report_fn,
+        eval_v3_fn=lambda: evaluate_v3_policy_gate(
             repo_slug=full_repo, pr_number=target.pr_number, pr_author_id=author_login,
             head_sha=head_sha, base_sha=base_sha, protected_files=protected,
             fetch_base_file=lambda rel: _read_github_blob(gh_read, owner, short, cmp_base, rel),
             fetch_head_file=lambda rel: _read_github_blob(gh_read, owner, short, head_sha, rel),
-            fetch_handoffs=_routine_handoff_fetcher(agile),
+            fetch_handoffs=_routine_handoff_fetcher(agile),  # type: ignore[arg-type]
             trusted_origin_author=target.origin_author,
-        )
-        if v3["ok"]:
-            if verdict_out is not None:
-                verdict_out.update(v3)
-            return protected, str(v3["approved_by"]), None
-        return protected, "", _res(ok=False, action="held", reason=str(v3["reason"]), repo=full_repo, pr_number=target.pr_number, head_sha=head_sha, protected_files=protected, policy_class=v3["policy_class"], revision_changed=revision_changed)
-    return protected, "", _res(
-        ok=False, action="held", operator_fault=True, missing_evidence="agile_policy_client",
-        reason="policy_v3_client_required", repo=full_repo, pr_number=target.pr_number,
-        head_sha=head_sha, protected_files=protected, revision_changed=revision_changed,
+        ),
     )
+    if outcome["mode"] == "v3" and outcome["verdict"]["ok"]:
+        if verdict_out is not None:
+            verdict_out.update(outcome["verdict"])
+        return protected, str(outcome["verdict"]["approved_by"]), None
+    if outcome["mode"] == "emergency":
+        if verdict_out is not None:
+            verdict_out.update({"ok": True, "emergency": True, "policy_error": outcome["policy_error"], "approved_by": outcome["approved_by"]})
+        return protected, str(outcome["approved_by"]), None
+    return protected, "", _format_protected_hold(outcome, full_repo, target.pr_number, head_sha, protected, revision_changed)
 
 
 def _check_mergeability(
@@ -533,7 +546,7 @@ def _build_required_check_map(
     target: RoutinePRTarget, ci_checks: tuple[str, ...], protected: list[str], approver: str, agile: AgileClient | None,
 ) -> dict[str, set[int]]:
     req = {**{name: {target.trusted_ci_app_id} for name in ci_checks}, REVIEW_CHECK_NAME: {target.review_app_id}}
-    if protected and agile is not None and not str(approver).startswith("policy_v3:auto_pass"):
+    if protected and agile is not None and not str(approver).startswith(("policy_v3:auto_pass", "emergency:")):
         req[POLICY_CHECK_NAME] = {target.review_app_id}
     return req
 
@@ -541,7 +554,7 @@ def _build_required_check_map(
 def _policy_gate_approved_at(
     checks: list[dict[str, Any]], target: RoutinePRTarget, pr: dict[str, Any], head_sha: str, v3_meta: dict[str, Any],
 ) -> datetime.datetime | None:
-    if not v3_meta:
+    if not v3_meta or v3_meta.get("emergency"):
         return None
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
     ok_chk, _ = has_verified_policy_gate_check(
@@ -580,7 +593,7 @@ def _reconcile_locked(
     rev_changed = bool(state.get("last_head_sha")) and state["last_head_sha"] != head_sha
     state["last_head_sha"] = head_sha
     v3_meta: dict[str, Any] = {}
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile, verdict_out=v3_meta)
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile, verdict_out=v3_meta, report_fn=failure_router)
     if prot_hold is not None:
         return prot_hold
     if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router, dry_run=dry_run)) is not None:
@@ -592,7 +605,7 @@ def _reconcile_locked(
     if ci_state == "failed":
         return _handle_failed_ci(gh_read, owner, short, target, pr, full_repo, head_sha, protected, ci_items, state, checks=checks, v3_meta=v3_meta, ci_rerun_client=ci_rerun_client, failure_router=failure_router, dry_run=dry_run, agile=agile)
     checks, rev_early = _evaluate_review_gate(gh_read, owner, short, target, full_repo, head_sha, checks, review_runner=review_runner, failure_router=failure_router, state=state, dry_run=dry_run)
-    meta = {"protected_files": protected, "human_approved_by": approver, "revision_changed": rev_changed}
+    meta = {"protected_files": protected, "human_approved_by": approver, "revision_changed": rev_changed, **({"emergency": True, "policy_error": v3_meta.get("policy_error", "")} if v3_meta.get("emergency") else {})}
     if rev_early is not None:
         return {**rev_early, **meta}
     required_map = _build_required_check_map(target, ci_checks, protected, approver, agile)

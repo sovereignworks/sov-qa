@@ -37,6 +37,7 @@ from .http_util import (
 )
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
+    HUMAN_GATE_APPROVERS,
     find_gate_tamper_paths,
     git_unchanged_protected_approval,
     is_advisory_budget_only_toml_diff,
@@ -797,6 +798,78 @@ def _agile_handoff_fetcher(agile: AgileClient | None) -> Callable[[str], list[di
     return _fetch
 
 
+def check_emergency_owner_approval(
+    gh: GitHubClient,
+    owner: str,
+    short: str,
+    pr: dict,
+    head_sha: str,
+    protected: list[str],
+    *,
+    cause: str,
+    report_fn: Callable[[dict], None] | None = None,
+) -> tuple[str, dict | None]:
+    """Allow ONLY Mark's unrevoked exact-head GitHub approval when the Agile policy service is unreachable."""
+    try:
+        reviews = gh.list_pr_reviews(owner, short, int(pr["number"]))
+    except Exception:  # noqa: BLE001
+        return "", None
+    login, approved_sha = latest_unrevoked_human_approval(reviews)
+    head = head_sha.strip().lower()
+    if not login or login.strip().lower() not in HUMAN_GATE_APPROVERS or approved_sha != head:
+        return "", None
+    event = {
+        "event": "emergency_owner_approval_policy_unreachable",
+        "emergency": True,
+        "repo": f"{owner}/{short}",
+        "pr_number": int(pr["number"]),
+        "head_sha": head_sha,
+        "approved_by": login,
+        "protected_files": list(protected),
+        "policy_error": cause,
+        "notify": "hq",
+    }
+    print(f"[sov-qa] EMERGENCY owner override: {json.dumps(event, sort_keys=True)}", file=sys.stderr, flush=True)
+    if callable(report_fn):
+        try:
+            report_fn(event)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[sov-qa] emergency_report_failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+    return login, event
+
+
+def evaluate_policy_or_emergency(
+    gh: GitHubClient,
+    owner: str,
+    short: str,
+    pr: dict,
+    head_sha: str,
+    protected: list[str],
+    *,
+    agile: AgileClient | None,
+    eval_v3_fn: Callable[[], dict],
+    report_fn: Callable[[dict], None] | None = None,
+) -> dict:
+    """Evaluate v3 policy when reachable; allow narrow Mark exact-head emergency override only if unreachable."""
+    unreachable_cause = ""
+    if agile is not None:
+        try:
+            v3 = eval_v3_fn()
+        except (HttpClientError, OSError, TimeoutError, ConnectionError) as exc:
+            unreachable_cause = type(exc).__name__
+        else:
+            return {"mode": "v3", "verdict": v3}
+    cause = unreachable_cause or "agile_policy_client_missing"
+    em_login, _ = check_emergency_owner_approval(gh, owner, short, pr, head_sha, protected, cause=cause, report_fn=report_fn)
+    if em_login:
+        return {"mode": "emergency", "approved_by": f"emergency:{em_login}", "owner_login": em_login, "policy_error": cause}
+    return {
+        "mode": "fault",
+        "reason": "policy_v3_service_unreachable" if unreachable_cause else "policy_v3_client_required",
+        "missing_evidence": "agile_policy_service" if unreachable_cause else "agile_policy_client",
+    }
+
+
 def _check_direct_tamper_gate(
     gh: GitHubClient,
     owner: str,
@@ -815,18 +888,22 @@ def _check_direct_tamper_gate(
     )
     if not tampered:
         return None, advisory_budget_edit
-    if agile is not None:
-        base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
-        cmp_base = _resolve_pr_merge_base(gh, owner, short, mirror_root, base_sha, head_sha) or base_sha
-        author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
-        v3 = evaluate_v3_policy_gate(
+    base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
+    cmp_base = _resolve_pr_merge_base(gh, owner, short, mirror_root, base_sha, head_sha) or base_sha if agile is not None else base_sha
+    author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+    outcome = evaluate_policy_or_emergency(
+        gh, owner, short, pr, head_sha, tampered, agile=agile,
+        eval_v3_fn=lambda: evaluate_v3_policy_gate(
             repo_slug=f"{owner}/{short}", pr_number=int(pr["number"]), pr_author_id=author_login,
             head_sha=head_sha, base_sha=base_sha, protected_files=tampered,
             fetch_base_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, cmp_base, rel),
             fetch_head_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, head_sha, rel),
-            fetch_handoffs=_agile_handoff_fetcher(agile),
+            fetch_handoffs=_agile_handoff_fetcher(agile),  # type: ignore[arg-type]
             trusted_origin_author=trusted_origin_author,
-        )
+        ),
+    )
+    if outcome["mode"] == "v3":
+        v3 = outcome["verdict"]
         pclass = str(v3["policy_class"])
         summary = format_policy_gate_summary(
             policy_class=pclass, head_sha=head_sha, base_sha=base_sha,
@@ -837,9 +914,13 @@ def _check_direct_tamper_gate(
             return None, advisory_budget_edit
         gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="failure", title=f"Policy v3 Class {pclass} blocked", summary=summary)
         return {"ok": False, "approved": False, "reason": str(v3["reason"]), "policy_class": pclass, "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
-    summary = f"Protected config edit blocked (operator fault: missing Agile policy client for v3 evaluation on `{head_sha[:12]}`): {', '.join(tampered)}"
+    if outcome["mode"] == "emergency":
+        summary = f"EMERGENCY owner approval used (policy service unreachable: `{outcome['policy_error']}`). Approved by @{outcome['owner_login']} on exact `{head_sha[:12]}` for: {', '.join(tampered)}. Reported to HQ."
+        gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="success", title="Emergency owner approval (policy unreachable)", summary=summary)
+        return None, advisory_budget_edit
+    summary = f"Protected config edit blocked (operator fault: {outcome['missing_evidence']} on `{head_sha[:12]}`): {', '.join(tampered)}"
     gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Policy service required", summary=summary)
-    return {"ok": False, "approved": False, "operator_fault": True, "missing_evidence": "agile_policy_client", "reason": "policy_v3_client_required", "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
+    return {"ok": False, "approved": False, "operator_fault": True, "missing_evidence": outcome["missing_evidence"], "reason": outcome["reason"], "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
 
 
 def _select_direct_diff(has_workspace: bool, prior_sha: str | None, delta_diff: str, patches: list[dict]) -> tuple[str, list[str]]:

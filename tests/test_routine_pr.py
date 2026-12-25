@@ -67,7 +67,8 @@ class TestRoutinePRReconciler(unittest.TestCase):
             def _runner(repo: str, pr_num: int, fam: str) -> dict[str, Any]:
                 del repo, fam
                 review_calls.append(pr_num)
-                gh.checks_by_sha[gh.head_sha].append(_rev_check("success"))
+                cur = gh_v3 if "gh_v3" in locals() else gh
+                cur.checks_by_sha[cur.head_sha].append(_rev_check("success"))
                 return {"returncode": 0}
 
             r_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
@@ -79,14 +80,14 @@ class TestRoutinePRReconciler(unittest.TestCase):
             self.assertEqual((r_stale["ok"], r_stale["action"], r_stale["revision_changed"], review_calls), (False, "held", True, []))
             gh.reviews.append({"commit_id": SHA2, "user": {"login": "markcromwell"}, "state": "APPROVED"})
             r_personal = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r_personal["reason"], review_calls, gh.merge_calls), ("policy_v3_client_required", [], []))
+            self.assertEqual((r_personal["ok"], r_personal["action"], r_personal["human_approved_by"], r_personal.get("emergency"), review_calls, len(gh.merge_calls)), (True, "merged", "emergency:markcromwell", True, [16], 1))
             # Verified v3 policy gate + App check unblocks independent review and merge.
-            gh.reviews.clear()
+            gh_v3 = _FakeGH(head_sha=SHA2, patches=gh.patches, checks_by_sha={SHA2: [_ci_check("test", "success"), _ci_check(rp.POLICY_CHECK_NAME, app_id=target.review_app_id)]})
+            review_calls.clear()
             verdict = _policy_verdict()
             app_check = _ci_check(rp.POLICY_CHECK_NAME, app_id=target.review_app_id)
-            gh.checks_by_sha[SHA2].append(app_check)
-            with mock.patch.object(rp, "evaluate_v3_policy_gate", return_value=verdict):
-                r_ok = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td), agile=mock.Mock())
+            with mock.patch.object(rp, "evaluate_v3_policy_gate", return_value=verdict), tempfile.TemporaryDirectory() as td_ok:
+                r_ok = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_v3, gh_merge=gh_v3, review_runner=_runner, state_dir=Path(td_ok), agile=mock.Mock())
             self.assertEqual((r_ok["ok"], r_ok["action"], r_ok["human_approved_by"], review_calls), (True, "merged", verdict["approved_by"], [16]))
             # Failure case: v3 policy revoked during review -> blocks final merge and clears approver!
             revoked = dict(verdict, ok=False, reason="revoked", approved_by="")

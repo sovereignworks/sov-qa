@@ -86,15 +86,28 @@ class TestTimeoutRecoveryAndStaleCI(unittest.TestCase):
             self.assertEqual((r_cr["approved"], len(ag_cr.dispatches), ag_cr.reconciles), (True, 1, ["call-crash-42"]))
 
     def test_stale_approval_ci_rerun_dedup_active_revoked_and_real_test_failure(self) -> None:
+        from sov_qa.approval_gate import POLICY_CHECK_NAME, format_policy_gate_summary
+
         target = RoutinePRTarget(repo="sovereignworks/sov-qa", pr_number=105, required_ci_checks=("gate-guard", "test"))
-        failed_checks = {SHA1: [{"id": 1, "name": "gate-guard", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z"}, {"id": 2, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z"}]}
+        pg_chk = {
+            "id": 3, "name": POLICY_CHECK_NAME, "app_id": target.review_app_id,
+            "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T06:07:00Z",
+            "output_summary": format_policy_gate_summary(policy_class="C", head_sha=SHA1, base_sha=BASE0, digest="d" * 64, reason="verified", approved_by="sovworks_architect+hq"),
+        }
+        base_failed = [{"id": 1, "name": "gate-guard", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z"}, {"id": 2, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z"}]
+        failed_checks = {SHA1: [*base_failed, pg_chk]}
+        no_pg_checks = {SHA1: list(base_failed)}
         stale_jobs = [{"name": "gate-guard", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z", "steps": [{"name": "Run gate-guard", "conclusion": "failure"}]}, {"name": "test", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z", "steps": [{"name": "Require gate-guard pass on pull_request", "conclusion": "failure"}]}]
         with tempfile.TemporaryDirectory() as td, mock.patch("sov_qa.routine_pr.evaluate_v3_policy_gate", return_value=VERDICT) as evaluate:
             sd = Path(td)
-            def _ci_gh(rid: int, jobs: list[dict[str, Any]], *, st: str = "completed", conc: str | None = "failure", err: Exception | None = None) -> StubGitHub:
-                return StubGitHub(head_sha=SHA1, patches=PROT_PATCH, checks_by_sha=failed_checks, workflow_runs=[{"id": rid, "status": st, "conclusion": conc}], workflow_jobs=jobs, rerun_error=err)
+            def _ci_gh(rid: int, jobs: list[dict[str, Any]], *, st: str = "completed", conc: str | None = "failure", err: Exception | None = None, checks: dict[str, Any] | None = None) -> StubGitHub:
+                return StubGitHub(head_sha=SHA1, base_sha=BASE0, patches=PROT_PATCH, checks_by_sha=checks if checks is not None else failed_checks, workflow_runs=[{"id": rid, "status": st, "conclusion": conc}], workflow_jobs=jobs, rerun_error=err)
             gh_act, gh_ok, gh_rev = _ci_gh(100, stale_jobs, st="in_progress", conc=None), _ci_gh(101, stale_jobs), _ci_gh(102, stale_jobs)
             gh_real = _ci_gh(103, [stale_jobs[0], {"name": "test", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z", "steps": [{"name": "Run unittest", "conclusion": "failure"}]}])
+            # Without a verified sov-qa/policy-gate check, stale CI MUST NOT rerun (fail closed).
+            gh_nopg = _ci_gh(107, stale_jobs, checks=no_pg_checks)
+            r_nopg = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_nopg, gh_merge=gh_nopg, state_dir=None)  # type: ignore[arg-type]
+            self.assertEqual((r_nopg["action"], gh_nopg.reruns), ("ci_failed_routed", []))
             r_act = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_act, gh_merge=gh_act, state_dir=sd)  # type: ignore[arg-type]
             r_re1 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=sd)  # type: ignore[arg-type]
             r_re2 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=sd)  # type: ignore[arg-type]
