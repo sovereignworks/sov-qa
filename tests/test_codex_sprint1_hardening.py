@@ -68,6 +68,12 @@ class CodexSprint1HardeningTests(unittest.TestCase):
         self.assertIsNone(sp_miss)
         self.assertEqual(reason_miss, "bound_sprint_not_active:sp_missing")
 
+        sp_paused, reason_paused = loop_mod.select_active_sprint(
+            [*sprints, {"id": "sp_p", "status": "paused"}], bound_sprint_id="sp_p"
+        )
+        self.assertIsNone(sp_paused)
+        self.assertEqual(reason_paused, "bound_sprint_paused:sp_p")
+
     def test_post_merge_crash_recovery_reconciles_without_remerging_or_reauthoring(self) -> None:
         sid = "st-crash123456"
         head_sha = "1" * 40

@@ -137,7 +137,11 @@ def select_active_sprint(sprints: list[dict], *, bound_sprint_id: str | None = N
     active = [s for s in sprints if isinstance(s, dict) and s.get("status") == "active"]
     if bound_sprint_id:
         match = next((s for s in active if s.get("id") == bound_sprint_id), None)
-        return (match, "ok") if match is not None else (None, f"bound_sprint_not_active:{bound_sprint_id}")
+        if match is not None:
+            return match, "ok"
+        paused = any(isinstance(s, dict) and s.get("id") == bound_sprint_id and s.get("status") == "paused" for s in sprints)
+        reason = f"bound_sprint_paused:{bound_sprint_id}" if paused else f"bound_sprint_not_active:{bound_sprint_id}"
+        return None, reason
     if not active:
         return None, "no_active_approved_sprint"
     if len(active) > 1:
