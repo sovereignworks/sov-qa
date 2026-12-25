@@ -45,10 +45,13 @@ def _parse_junit_bytes(raw_xml: bytes, *, head_sha: str) -> dict[str, Any]:
         raise ValueError("junit_xml_too_large")
     if _XML_UNSAFE_RE.search(raw_xml):
         raise ValueError("junit_xml_forbidden_dtd_or_entity")
-    root = ET.fromstring(raw_xml)
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
+        raise ValueError("test_proof_artifact_invalid") from exc
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
     if not suites:
-        raise ValueError("junit_missing_testsuite")
+        raise ValueError("test_proof_artifact_invalid")
     cases = [tc for s in suites for tc in s.findall("testcase")]
     collected = len(cases)
     failed = sum(1 for tc in cases if tc.find("failure") is not None)
@@ -77,18 +80,21 @@ def extract_junit_xml_from_zip(zip_bytes: bytes, *, head_sha: str) -> dict[str, 
     """Safely extract and parse test-results.xml from a GitHub Actions artifact zip."""
     if len(zip_bytes) > MAX_JUNIT_ZIP_BYTES:
         raise ValueError("junit_zip_too_large")
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        matches = [
-            info for info in zf.infolist()
-            if not info.is_dir() and Path(info.filename).name == PROOF_XML_NAME and ".." not in Path(info.filename).parts
-        ]
-        if len(matches) != 1:
-            raise ValueError("junit_xml_missing_or_ambiguous")
-        info = matches[0]
-        if info.file_size > MAX_JUNIT_XML_BYTES:
-            raise ValueError("junit_xml_too_large")
-        with zf.open(info, "r") as fh:
-            raw = fh.read(MAX_JUNIT_XML_BYTES + 1)
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            matches = [
+                info for info in zf.infolist()
+                if not info.is_dir() and Path(info.filename).name == PROOF_XML_NAME and ".." not in Path(info.filename).parts
+            ]
+            if len(matches) != 1:
+                raise ValueError("junit_xml_missing_or_ambiguous")
+            info = matches[0]
+            if info.file_size > MAX_JUNIT_XML_BYTES:
+                raise ValueError("junit_xml_too_large")
+            with zf.open(info, "r") as fh:
+                raw = fh.read(MAX_JUNIT_XML_BYTES + 1)
+    except (zipfile.BadZipFile, RuntimeError, OSError) as exc:
+        raise ValueError("test_proof_artifact_invalid") from exc
     return _parse_junit_bytes(raw, head_sha=head_sha)
 
 
@@ -188,6 +194,34 @@ def fetch_junit_proof_from_github_run(
     return extract_junit_xml_from_zip(zip_bytes, head_sha=sha)
 
 
+def _load_checked_artifact(
+    check_runs: Iterable[dict[str, Any]],
+    *,
+    sha: str,
+    check_name: str,
+    allowed_app_ids: set[int],
+    artifact_proof_loader,
+) -> tuple[dict[str, Any] | None, str]:
+    if not allowed_app_ids:
+        return None, "test_proof_unpinned_app_id"
+    trusted = [c for c in check_runs if c.get("name") == check_name and c.get("app_id") in allowed_app_ids]
+    if not trusted:
+        return None, "test_proof_missing_or_untrusted"
+    latest = max(trusted, key=lambda c: (int(c.get("id") or 0), str(c.get("completed_at") or "")))
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        return None, "test_proof_check_not_success"
+    run_id = extract_run_id_from_check(latest)
+    if run_id is None:
+        return None, "test_proof_missing_run_id"
+    try:
+        proof = artifact_proof_loader(run_id, sha)
+    except ValueError as exc:
+        return None, str(exc)
+    except OSError:
+        return None, "test_proof_artifact_fetch_failed"
+    return proof, "ok"
+
+
 def verify_test_proof(
     check_runs: Iterable[dict[str, Any]],
     *,
@@ -200,21 +234,40 @@ def verify_test_proof(
 ) -> tuple[bool, str]:
     """Verify the latest pinned Actions check run via trusted artifact loader and base floor."""
     expected_sha = validate_sha(head_sha)
-    if not allowed_app_ids:
-        return False, "test_proof_unpinned_app_id"
-    trusted = [c for c in check_runs if c.get("name") == check_name and c.get("app_id") in allowed_app_ids]
-    if not trusted:
-        return False, "test_proof_missing_or_untrusted"
-    latest = max(trusted, key=lambda c: (int(c.get("id") or 0), str(c.get("completed_at") or "")))
-    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
-        return False, "test_proof_check_not_success"
-    run_id = extract_run_id_from_check(latest)
-    if run_id is None:
-        return False, "test_proof_missing_run_id"
-    try:
-        head_proof = artifact_proof_loader(run_id, expected_sha)
-    except ValueError as exc:
-        return False, str(exc)
-    except OSError:
-        return False, "test_proof_artifact_fetch_failed"
+    head_proof, load_err = _load_checked_artifact(
+        check_runs, sha=expected_sha, check_name=check_name,
+        allowed_app_ids=allowed_app_ids, artifact_proof_loader=artifact_proof_loader,
+    )
+    if head_proof is None:
+        return False, load_err
     return validate_test_proof(head_proof, expected_head_sha=expected_sha, base_proof=base_proof, allow_shrink=allow_shrink)
+
+
+def resolve_base_test_proof(
+    base_check_runs: Iterable[dict[str, Any]],
+    *,
+    base_sha: str,
+    check_name: str,
+    allowed_app_ids: set[int],
+    artifact_proof_loader,
+    allow_missing_base: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    """Fetch and validate the base commit's own test proof; fail closed unless bootstrap is explicit."""
+    if not isinstance(base_sha, str) or len(base_sha) != 40:
+        return (None, "base_missing_bootstrapped") if allow_missing_base else (None, "test_proof_base_missing")
+    try:
+        valid_base_sha = validate_sha(base_sha)
+    except ValueError:
+        return (None, "base_missing_bootstrapped") if allow_missing_base else (None, "test_proof_base_missing")
+    base_proof, load_err = _load_checked_artifact(
+        base_check_runs, sha=valid_base_sha, check_name=check_name,
+        allowed_app_ids=allowed_app_ids, artifact_proof_loader=artifact_proof_loader,
+    )
+    if base_proof is None:
+        if allow_missing_base:
+            return None, "base_missing_bootstrapped"
+        return None, "test_proof_base_missing" if load_err == "test_proof_missing_or_untrusted" else f"test_proof_base_invalid:{load_err}"
+    ok, val_err = validate_test_proof(base_proof, expected_head_sha=valid_base_sha)
+    if not ok:
+        return (None, "base_missing_bootstrapped") if allow_missing_base else (None, f"test_proof_base_invalid:{val_err}")
+    return base_proof, "ok"

@@ -23,7 +23,8 @@ HQ's review of draft #1 caught two real defects, both fixed in this revision:
 | Check | Refusal code | Catches |
 |---|---|---|
 | Pinned App `15368`, completed `success`, valid `run_id` | `test_proof_missing_or_untrusted` / `test_proof_check_not_success` | Spoofed/pending/failing checks |
-| Artifact `sov-test-junit` unique & non-expired | `test_proof_artifact_missing_or_ambiguous` | Format-only CI or missing artifact |
+| Artifact `sov-test-junit` unique, non-expired, valid zip & XML | `test_proof_artifact_missing_or_ambiguous` / `test_proof_artifact_invalid` | Format-only CI, non-zip, broken XML |
+| Base commit (`pr.base.sha`) proof fetched automatically inside `ship_pr` | `test_proof_base_missing` / `test_proof_base_invalid:*` | Unanchored floor (unless explicit one-time `--test-proof-bootstrap`) |
 | `run.head_sha == pr_head_sha` | `test_proof_head_sha_mismatch` | **Result from an older commit** |
 | `collected > 0` | `test_proof_no_tests_collected` | **Tests removed / empty suite** |
 | `passed > 0` | `test_proof_all_tests_skipped` | **All tests skipped (exit 0)** |
