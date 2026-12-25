@@ -40,10 +40,8 @@ from .policy import (
     find_gate_tamper_paths,
     git_unchanged_protected_approval,
     is_advisory_budget_only_toml_diff,
-    is_workflow_only_gate_edit,
     latest_unrevoked_human_approval,
     load_required_skill,
-    owner_workflow_push_approver,
     parse_repo_slug,
     pyproject_gate_sections_equal,
     read_git_regular_file,
@@ -709,21 +707,6 @@ def resolve_pr_human_gate_approver(
     return login if _compare_unchanged_protected(gh, owner, short, base_sha, approved_sha, head) else ""
 
 
-def _has_human_gate_approval(
-    gh: GitHubClient, owner: str, short: str, pr: dict, head_sha: str, tampered: list[str], *, mirror_root: Path | None = None,
-) -> bool:
-    if resolve_pr_human_gate_approver(gh, owner, short, pr, head_sha, mirror_root=mirror_root):
-        return True
-    if not is_workflow_only_gate_edit(tampered):
-        return False
-    try:
-        ref = str((pr.get("head") or {}).get("ref") or "").strip()
-        acts = gh.list_repo_activities(owner, short, ref=ref) if (ref and hasattr(gh, "list_repo_activities")) else []
-    except Exception:  # noqa: BLE001
-        return False
-    return bool(owner_workflow_push_approver(pr, head_sha, acts, tampered))
-
-
 def _read_pr_regular_file(
     gh: GitHubClient, owner: str, short: str, mirror_root: Path | None, sha: str, rel_path: str,
 ) -> str | None:
@@ -854,11 +837,9 @@ def _check_direct_tamper_gate(
             return None, advisory_budget_edit
         gh.create_check_run(owner, short, name=POLICY_CHECK_NAME, head_sha=head_sha, conclusion="failure", title=f"Policy v3 Class {pclass} blocked", summary=summary)
         return {"ok": False, "approved": False, "reason": str(v3["reason"]), "policy_class": pclass, "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
-    if not _has_human_gate_approval(gh, owner, short, pr, head_sha, tampered, mirror_root=mirror_root):
-        summary = f"Gate/budget/CI config self-edit blocked (requires @markcromwell approval on `{head_sha[:12]}`): {', '.join(tampered)}"
-        gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Gate config self-edit requires human approval", summary=summary)
-        return {"ok": False, "approved": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
-    return None, advisory_budget_edit
+    summary = f"Protected config edit blocked (operator fault: missing Agile policy client for v3 evaluation on `{head_sha[:12]}`): {', '.join(tampered)}"
+    gh.create_check_run(owner, short, name=REVIEW_CHECK_NAME, head_sha=head_sha, conclusion="failure", title="Policy service required", summary=summary)
+    return {"ok": False, "approved": False, "operator_fault": True, "missing_evidence": "agile_policy_client", "reason": "policy_v3_client_required", "tampered_files": tampered, "head_sha": head_sha}, advisory_budget_edit
 
 
 def _select_direct_diff(has_workspace: bool, prior_sha: str | None, delta_diff: str, patches: list[dict]) -> tuple[str, list[str]]:

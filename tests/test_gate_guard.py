@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from sov_qa import approval_gate as gate
 from sov_qa import policy
 from sov_qa.quality_gate import check_gate_tamper, find_gate_tamper_paths
 from sov_qa.review_direct import review_direct_pr
@@ -43,6 +44,12 @@ class _ReviewStubAgent:
         return {"id": f"call-rev-{self._idx}", "state": "done", "family": fam, "answer": json.dumps({"verdict": self._verdict, "summary": "checked", "findings": findings})}
 
 
+def _app_check(repo: Path, base: str, head: str, *paths: str) -> dict[str, Any]:
+    digest = gate._blob_digest_for_paths(list(paths), lambda name: (repo / name).read_text(encoding="utf-8"))
+    summary = gate.format_policy_gate_summary(policy_class="C", head_sha=head, base_sha=base, digest=digest, reason="fixture_verified", approved_by="fixture")
+    return {"id": 1, "name": gate.POLICY_CHECK_NAME, "app": {"id": gate.SOVWORKS_REVIEWER_APP_ID}, "status": "completed", "conclusion": "success", "output": {"summary": summary}}
+
+
 class TestGateTamperGuard(unittest.TestCase):
     def test_blocks_sov_budget_and_quality_config_edits_without_human_approval(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -50,11 +57,10 @@ class TestGateTamperGuard(unittest.TestCase):
             _commit(repo, "sov_budget.toml", "schema_version = 1\nbase_statements = 600\nmax_cognitive_complexity = 99\n", "loosen")
             blocked = check_gate_tamper(repo, base)
             self.assertFalse(blocked["ok"])
-            self.assertEqual(blocked["reason"], "gate_config_self_edit_requires_human_approval")
+            self.assertEqual(blocked["reason"], "policy_v3_verdict_required")
             self.assertIn("sov_budget.toml", blocked["tampered_files"])
             self.assertFalse(check_gate_tamper(repo, base, human_approved_by="sovworks-builder[bot]")["ok"])
-            approved = check_gate_tamper(repo, base, human_approved_by="markcromwell")
-            self.assertTrue(approved["ok"] and approved["reason"] == "human_approved_gate_edit")
+            self.assertFalse(check_gate_tamper(repo, base, human_approved_by="markcromwell")["ok"])
 
     def test_blocks_pyproject_tool_gate_edit_but_allows_project_metadata_edit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -91,17 +97,17 @@ class TestGateTamperGuard(unittest.TestCase):
             with mock.patch.dict(os.environ, {"SOV_GATE_GUARD_BASE": base}, clear=False):
                 rep = policy.check_size_gate(repo)
             self.assertFalse(rep["ok"])
-            self.assertTrue(any("gate_config_self_edit_requires_human_approval" in v for v in rep["violations"]))
+            self.assertTrue(any("policy_v3_check_evidence_missing" in v for v in rep["violations"]))
             self.assertEqual(policy.main(["gate-guard", "--repo", str(repo), "--base", base]), 1)
-            self.assertEqual(policy.main(["gate-guard", "--repo", str(repo), "--base", base, "--human-approver", "markcromwell"]), 0)
+            self.assertEqual(policy.main(["gate-guard", "--repo", str(repo), "--base", base, "--human-approver", "markcromwell"]), 1)
             ev_file = Path(td) / "event.json"
             ev_file.write_text(json.dumps({"pull_request": {"number": 7, "head": {"sha": head}}}), encoding="utf-8")
             with _json_server(lambda _p, _a: (200, [{"state": "APPROVED", "commit_id": head, "user": {"login": "markcromwell"}}])) as api_url:
                 env_ci = {"SOV_GATE_GUARD_BASE": base, "GITHUB_TOKEN": "ghs_test", "GITHUB_REPOSITORY": "sovereignworks/demo", "GITHUB_EVENT_PATH": str(ev_file), "GITHUB_API_URL": api_url}
                 with mock.patch.dict(os.environ, env_ci, clear=False):
-                    self.assertTrue(policy.check_size_gate(repo)["ok"])
+                    self.assertFalse(policy.check_size_gate(repo)["ok"])
 
-    def test_review_direct_pr_blocks_gate_self_edit_unless_mark_approved_head_sha(self) -> None:
+    def test_direct_gate_requires_policy_even_with_personal_approval(self) -> None:
         head_sha, stale_sha = "a" * 40, "b" * 40
         patch = [{"filename": "sov_budget.toml", "previous_filename": "", "status": "modified", "patch": "@@ -1 +1 @@\n+cap = 9999"}]
         enrolled = {"owner": "sovereignworks", "direct_review_repos": ("sov-canary",)}
@@ -109,19 +115,19 @@ class TestGateTamperGuard(unittest.TestCase):
         gh_none = _ReviewStubGH(head_sha=head_sha, base_sha=stale_sha, patches=patch, reviews=[])
         r1 = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=99, enrolled=enrolled, gh=gh_none, agent=_ReviewStubAgent(), author_family="google", mirror_root=None)  # type: ignore[arg-type]
         self.assertFalse(r1["approved"])
-        self.assertEqual(r1["reason"], "gate_config_self_edit_requires_human_approval")
+        self.assertEqual(r1["reason"], "policy_v3_client_required")
         self.assertEqual(gh_none.checks[0]["conclusion"], "failure")
 
         gh_stale = _ReviewStubGH(head_sha=head_sha, base_sha=stale_sha, patches=patch, reviews=[{"state": "APPROVED", "commit_id": stale_sha, "user": {"login": "markcromwell"}}])
         r2 = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=99, enrolled=enrolled, gh=gh_stale, agent=_ReviewStubAgent(), author_family="google", mirror_root=None)  # type: ignore[arg-type]
         self.assertFalse(r2["approved"])
-        self.assertEqual(r2["reason"], "gate_config_self_edit_requires_human_approval")
+        self.assertEqual(r2["reason"], "policy_v3_client_required")
 
         gh_ok = _ReviewStubGH(head_sha=head_sha, base_sha=stale_sha, patches=patch, reviews=[{"state": "APPROVED", "commit_id": head_sha, "user": {"login": "markcromwell"}}])
         with tempfile.TemporaryDirectory() as td:
             r3 = review_direct_pr(repo_slug="sovereignworks/sov-canary", pr_number=99, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent(), author_family="google", ledger_path=Path(td) / "l.json", mirror_root=None)  # type: ignore[arg-type]
-        self.assertTrue(r3["approved"])
-        self.assertEqual(gh_ok.checks[0]["conclusion"], "success")
+        self.assertFalse(r3["approved"])
+        self.assertEqual(gh_ok.checks[0]["conclusion"], "failure")
 
     def test_size_gate_allows_owner_workflow_pr_without_self_review_and_blocks_spoof_mixed_changed_and_ordinary_failures(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -140,14 +146,17 @@ class TestGateTamperGuard(unittest.TestCase):
                 return (200, []) if "/reviews?" in path else (int(act_state["status"]), act_state["body"])
             with _json_server(_act_route) as api_url:
                 base_env = {"SOV_GATE_GUARD_BASE": base, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_ACTOR": "markcromwell", "GITHUB_EVENT_PATH": str(ev_file), "GITHUB_TOKEN": "ghs_ci", "GITHUB_REPOSITORY": "sovereignworks/demo", "GITHUB_API_URL": api_url}
-                # 1. Legitimate owner opened/synchronize passes with verified owner branch push activity (no self-review)
+                # 1. Owner activity alone never authorizes protected edits; verified App check passes.
                 for act, atype in (("opened", "branch_creation"), ("synchronize", "push")):
                     act_state.update(status=200, body=[{"activity_type": atype, "ref": "refs/heads/ci/factory-qa-gates", "after": head, "actor": {"login": "markcromwell"}}])
                     _write_ev(action=act)
                     with mock.patch.dict(os.environ, base_env, clear=False):
                         rep = policy.check_size_gate(repo)
-                    self.assertTrue(rep["ok"], f"{act} failed: {rep}")
-                self.assertTrue(any("/repos/sovereignworks/demo/activity?ref=ci%2Ffactory-qa-gates&per_page=30" in str(p) for p in act_state["paths"]))
+                    self.assertFalse(rep["ok"], act)
+                self.assertTrue(any("/check-runs?" in str(p) for p in act_state["paths"]))
+                act_state["body"] = {"check_runs": [_app_check(repo, base, head, ".github/workflows/ci.yml")]}
+                with mock.patch.dict(os.environ, base_env, clear=False):
+                    self.assertTrue(policy.check_size_gate(repo)["ok"])
 
                 # 1b. Owner-opened PR on bot-pushed branch AND ambiguous attribution (no token, empty, API error, wrong after, repo mismatch) -> HELD
                 _write_ev(action="opened")
@@ -174,7 +183,7 @@ class TestGateTamperGuard(unittest.TestCase):
                 _git(repo, "merge", "--no-ff", "--no-gpg-sign", head, "-m", "merge pr")
                 _write_ev(action="synchronize", head_sha=head, base_sha=merge_base)
                 with mock.patch.dict(os.environ, {**base_env, "SOV_GATE_GUARD_BASE": merge_base}, clear=False):
-                    self.assertTrue(policy.check_size_gate(repo)["ok"])
+                    self.assertFalse(policy.check_size_gate(repo)["ok"])
                 _git(repo, "checkout", head)
 
                 # 3. Bot push onto owner PR (even with spoofed git author) + reopened/changed/fork/missing -> BLOCKED
@@ -203,7 +212,7 @@ class TestGateTamperGuard(unittest.TestCase):
                 with mock.patch.dict(os.environ, base_env, clear=False):
                     rep_mixed = policy.check_size_gate(repo)
                 self.assertFalse(rep_mixed["ok"])
-                self.assertTrue(any("gate_config_self_edit_requires_human_approval" in v for v in rep_mixed["violations"]))
+                self.assertTrue(any("policy_gate_check_missing" in v for v in rep_mixed["violations"]))
 
                 # 5. Ordinary size-gate violation still fails even on an owner workflow PR
                 _git(repo, "checkout", head)
@@ -214,7 +223,7 @@ class TestGateTamperGuard(unittest.TestCase):
                     rep_ord = policy.check_size_gate(repo)
                 self.assertFalse(rep_ord["ok"])
                 self.assertTrue(any("inline_blob" in v for v in rep_ord["violations"]))
-                self.assertFalse(any("gate_config_self_edit_requires_human_approval" in v for v in rep_ord["violations"]))
+                self.assertTrue(any("policy_gate_check_missing" in v for v in rep_ord["violations"]))
 
     def test_review_direct_pr_owner_workflow_activity_attribution_and_adversarial_blocks(self) -> None:
         head_sha, old_sha = "a" * 40, "b" * 40
@@ -229,21 +238,28 @@ class TestGateTamperGuard(unittest.TestCase):
             return _ReviewStubGH(**params)  # type: ignore[arg-type]
 
         with tempfile.TemporaryDirectory() as td:
+            verdict = {"ok": True, "policy_class": "C", "protected_blob_digest": "f" * 64, "approved_by": "fixture", "reason": "verified"}
+
+            def _reviewed(gh_obj: _ReviewStubGH, decision: str, ledger: str) -> dict[str, Any]:
+                with mock.patch("sov_qa.review_direct.evaluate_v3_policy_gate", return_value=verdict):
+                    return review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_obj, agent=_ReviewStubAgent(decision), author_family="google", ledger_path=Path(td) / ledger, mirror_root=None, agile=mock.Mock())  # type: ignore[arg-type]
+
             gh_ok = _mk(patches=wf_patch, activities=owner_act)
-            r_ok = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_ok, agent=_ReviewStubAgent("APPROVE"), author_family="google", ledger_path=Path(td) / "l1.json", mirror_root=None)  # type: ignore[arg-type]
-            self.assertTrue(r_ok["approved"] and r_ok["reviewer_families"] == ["anthropic"] and gh_ok.checks[0]["conclusion"] == "success")
+            r_ok = _reviewed(gh_ok, "APPROVE", "l1.json")
+            self.assertTrue(r_ok["approved"] and r_ok["reviewer_families"] == ["anthropic"])
+            self.assertEqual([c["conclusion"] for c in gh_ok.checks], ["success", "success"])
 
             restored_acts = [
                 {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "markcromwell"}},
                 {"activity_type": "force_push", "ref": "refs/heads/ci/factory-qa-gates", "after": old_sha, "actor": {"login": "markcromwell"}},
                 {"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}},
             ]
-            self.assertTrue(review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=_mk(patches=wf_patch, activities=restored_acts), agent=_ReviewStubAgent("APPROVE"), author_family="google", ledger_path=Path(td) / "l2.json", mirror_root=None)["approved"])  # type: ignore[arg-type]
+            self.assertFalse(review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=_mk(patches=wf_patch, activities=restored_acts), agent=_ReviewStubAgent("APPROVE"), author_family="google", ledger_path=Path(td) / "l2.json", mirror_root=None)["approved"])  # type: ignore[arg-type]
 
             gh_rej = _mk(patches=wf_patch, activities=owner_act)
-            r_rej = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_rej, agent=_ReviewStubAgent("CHANGES_REQUESTED"), author_family="google", ledger_path=Path(td) / "l3.json", mirror_root=None)  # type: ignore[arg-type]
+            r_rej = _reviewed(gh_rej, "CHANGES_REQUESTED", "l3.json")
             self.assertFalse(r_rej["approved"])
-            self.assertEqual(gh_rej.checks[0]["conclusion"], "action_required")
+            self.assertEqual(gh_rej.checks[-1]["conclusion"], "action_required")
 
         blocked_cases = [
             ("bot_later_push", _mk(patches=wf_patch, activities=[{"activity_type": "push", "ref": "refs/heads/ci/factory-qa-gates", "after": head_sha, "actor": {"login": "sovworks-builder[bot]"}}])),
@@ -259,7 +275,7 @@ class TestGateTamperGuard(unittest.TestCase):
         for label, gh_bad in blocked_cases:
             res = review_direct_pr(repo_slug="sovereignworks/sov-workflow", pr_number=18, enrolled=enrolled, gh=gh_bad, agent=_ReviewStubAgent("APPROVE"), author_family="google", mirror_root=None)  # type: ignore[arg-type]
             self.assertFalse(res["approved"], label)
-            self.assertEqual(res["reason"], "gate_config_self_edit_requires_human_approval", label)
+            self.assertEqual(res["reason"], "policy_v3_client_required", label)
 
     def test_trusted_baseline_ci_approval_isolation_rerun_and_strict_merge_base(self) -> None:
         # 1. Verify ci.yml keeps PR-scoped v3 gate-guard, avoids PYTHONPATH under -I, avoids check_run, and gates required test job.
@@ -327,11 +343,11 @@ class TestGateTamperGuard(unittest.TestCase):
             reviews_state: list[dict] = []
             seen_auth: list[str] = []
             ev_path = root / "ev.json"
-            with _json_server(lambda _p, auth: (seen_auth.append(auth) or 200, reviews_state)) as api_url:
+            with _json_server(lambda _p, auth: (seen_auth.append(auth) or 200, {"check_runs": reviews_state})) as api_url:
                 def _run_trusted(ev_head: str, *, sender: str = "sovworks-builder[bot]", pr_user: str = "sovworks-builder[bot]") -> subprocess.CompletedProcess[str]:
                     ev_path.write_text(json.dumps({"action": "synchronize", "sender": {"login": sender}, "pull_request": {"number": 101, "user": {"login": pr_user}, "head": {"sha": ev_head, "repo": {"full_name": "sovereignworks/sov-qa"}}, "base": {"sha": base_sha, "repo": {"full_name": "sovereignworks/sov-qa"}}}}), encoding="utf-8")
                     env = {"PATH": os.environ.get("PATH", ""), "GITHUB_TOKEN": "ghs_trusted", "GITHUB_REPOSITORY": "sovereignworks/sov-qa", "GITHUB_EVENT_PATH": str(ev_path), "GITHUB_API_URL": api_url}
-                    code = "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from sov_qa.policy import check_gate_tamper, github_pr_human_approver; rep = check_gate_tamper('.', sys.argv[2], human_approved_by=github_pr_human_approver(Path('.'), 'HEAD')); print(json.dumps(rep)); raise SystemExit(0 if rep['ok'] else 1)"
+                    code = "import sys; sys.path.insert(0, sys.argv[1]); from sov_qa.policy import main; sys.exit(main(['gate-guard','--repo','.','--base',sys.argv[2],'--policy-v3']))"
                     return subprocess.run(["python3", "-I", "-W", "error", "-c", code, str(trusted), base_sha], cwd=str(repo), env=env, capture_output=True, text=True, check=False)
 
                 r_no = _run_trusted(head1)
@@ -341,8 +357,10 @@ class TestGateTamperGuard(unittest.TestCase):
                 reviews_state[:] = [{"state": "APPROVED", "commit_id": base_sha, "user": {"login": "markcromwell"}}, {"state": "APPROVED", "commit_id": head1, "user": {"login": "sovworks-builder[bot]"}}]
                 self.assertEqual(_run_trusted(head1).returncode, 1)
                 reviews_state.append({"state": "APPROVED", "commit_id": head1, "user": {"login": "markcromwell"}})
+                self.assertEqual(_run_trusted(head1).returncode, 1)
+                reviews_state[:] = [_app_check(repo, base_sha, head1, "sov_qa/ast_metrics.py")]
                 self.assertEqual(_run_trusted(head1).returncode, 0)
-                # Mixed protected change (.github/workflows/ci.yml + sov_qa/policy.py) pushed by owner -> old approval fails closed; exact-head approval passes on rerun
+                # Mixed protected change (.github/workflows/ci.yml + sov_qa/policy.py) pushed by owner -> old approval fails closed; exact-head App check passes on rerun
                 (repo / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
                 (repo / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
                 (repo / "sov_qa" / "policy.py").write_text("# new push\n", encoding="utf-8")
@@ -352,6 +370,8 @@ class TestGateTamperGuard(unittest.TestCase):
                 self.assertEqual(_run_trusted(head2, sender="markcromwell", pr_user="markcromwell").returncode, 1)
                 self.assertEqual(_run_trusted(head1).returncode, 1)
                 reviews_state.append({"state": "APPROVED", "commit_id": head2, "user": {"login": "markcromwell"}})
+                self.assertEqual(_run_trusted(head2, sender="markcromwell", pr_user="markcromwell").returncode, 1)
+                reviews_state[:] = [_app_check(repo, base_sha, head2, ".github/workflows/ci.yml", "sov_qa/ast_metrics.py", "sov_qa/policy.py")]
                 self.assertEqual(_run_trusted(head2, sender="markcromwell", pr_user="markcromwell").returncode, 0)
 
             # 3. Missing merge-base fails closed in local git tamper check AND mirror review_direct_pr
@@ -371,7 +391,7 @@ class TestGateTamperGuard(unittest.TestCase):
             with mock.patch("sov_qa.review_direct.resolve_merge_base", return_value=None):
                 res_m = review_direct_pr(repo_slug="sovereignworks/demo", pr_number=101, enrolled={"owner": "sovereignworks", "direct_review_repos": ("demo",)}, gh=gh_m, agent=_ReviewStubAgent(), author_family="google", mirror_root=mirror_root)  # type: ignore[arg-type]
             self.assertFalse(res_m["approved"])
-            self.assertEqual(res_m["reason"], "gate_config_self_edit_requires_human_approval")
+            self.assertEqual(res_m["reason"], "policy_v3_client_required")
 
             # 4. Execute actual ci.yml event-specific base selection for pull_request, merge_group, and push
             qg_block = test_part.split("Hard AST quality & advisory statement-budget gate\n", 1)[1].split("      - name: AST test integrity gate", 1)[0].split("        run: |\n", 1)[1]
