@@ -118,12 +118,19 @@ def _safe_reconcile(reconcile_fn: Callable[[], dict[str, Any]]) -> dict[str, Any
     return out
 
 
+_AUTHOR_OUTCOMES = (
+    "authored", "agent_call_failed", "empty_workspace_patch",
+    "local_tests_failed", "static_gate_failed", "coverage_failed",
+)
+
+
 def _extract_call_usage(entry: dict[str, Any]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for ar in entry.get("author_runs") or []:
         for u in ar.get("usage") or []:
             rows.append({
                 "role": "author",
+                "outcome": u.get("outcome") if u.get("outcome") in _AUTHOR_OUTCOMES else "unknown",
                 "call_id": str(u.get("call_id") or "unknown"),
                 "family": str(u.get("family") or "unknown"),
                 "input_tokens": u.get("input_tokens", "unknown"),

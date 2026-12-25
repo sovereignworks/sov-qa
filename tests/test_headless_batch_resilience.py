@@ -166,11 +166,44 @@ class TestHeadlessBatchResilience(unittest.TestCase):
             ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json", previous_head_sha="oldsha")["status"],
             "unknown",
         )
+        from unittest.mock import Mock
+
+        from tools.headless_batch.receipt_reader import read_receipt_file
+
         live_pr = {"number": 8, "head": {"sha": "newsha"}}
+        ops.owner, ops.short = "owner", "example"
+        ops.gh_merge = Mock()
+        ops.gh_merge.get_commit.return_value = {
+            "commit": {"message": "Sov-Story-Id: s1\nSov-Author-Call-Id: c1"}
+        }
+        ops.gh_merge.list_pr_files.return_value = ["real.py"]
+        ops.gh_merge.get_pr.return_value = live_pr
         done = ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path="/tmp/r.json", previous_head_sha="oldsha")
         self.assertEqual(done["status"], "completed")
         self.assertEqual(done["result"]["changed_files"], ["real.py"])
         self.assertEqual(done["result"]["commit_sha"], "newsha")
+
+        with tempfile.TemporaryDirectory() as td:
+            first = Path(td) / "initial.json"
+            first.write_text(json.dumps(receipt_doc["receipt"]))
+            second = first.with_name("initial_r2.json")
+            second.write_text(json.dumps(dict(receipt_doc["receipt"], call_id="c2", changed_files=["test.py"])))
+            ops._read_author_receipt = read_receipt_file
+            ops.gh_merge.get_commit.return_value["commit"]["message"] = "Sov-Story-Id: s1\nSov-Author-Call-Id: c2"
+            ops.gh_merge.list_pr_files.return_value = ["real.py", "test.py"]
+            def recover():
+                return ops.reconcile_author_attempt(story_id="s1", branch="b1", receipt_path=str(first))
+
+            result = recover()["result"]
+            self.assertEqual(result["call_id"], "c2")
+            self.assertEqual(result["changed_files"], ["real.py", "test.py"])
+            ops.gh_merge.get_pr.return_value = {"head": {"sha": "moved"}}
+            self.assertEqual(recover()["status"], "unknown")
+            ops.gh_merge.get_pr.return_value = live_pr
+            second.write_text(json.dumps(dict(receipt_doc["receipt"], call_id="c3")))
+            self.assertEqual(recover()["status"], "unknown")
+            second.write_text(json.dumps(dict(receipt_doc["receipt"], status="reserved")))
+            self.assertEqual(recover()["status"], "unknown")
 
     def test_transient_retry_only_after_safe_reconcile_and_stops_at_bound(self) -> None:
         events: list[dict[str, Any]] = []
@@ -304,6 +337,14 @@ class TestHeadlessBatchResilience(unittest.TestCase):
         for key in ("job_id", "owner", "stage", "last_progress_utc", "waiting_reason", "attempt", "per_call_usage", "next_action"):
             self.assertIn(key, snap)
         self.assertEqual(len(snap["per_call_usage"]), 2)
+        self.assertEqual(snap["per_call_usage"][0]["outcome"], "unknown")
+        usage = state["stories"]["1111222233334444"]["author_runs"][0]["usage"]
+        usage[0]["outcome"] = "local_tests_failed"
+        usage.append({"call_id": "a2", "outcome": "private test output"})
+        event = build_progress_snapshot(state, active_story_id="1111222233334444")
+        self.assertEqual(event["per_call_usage"][0]["outcome"], "local_tests_failed")
+        self.assertEqual(event["per_call_usage"][1]["outcome"], "unknown")
+        self.assertNotIn("private test output", format_progress_event_body(event))
         self.assertEqual(snap["per_call_usage"][1]["input_tokens"], "unknown")
         encoded = format_progress_event_body(snap)
         self.assertEqual(json.loads(encoded)["owner"], "neon")
