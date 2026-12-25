@@ -102,17 +102,25 @@ class TestProofGateTests(unittest.TestCase):
                 )
 
     def test_zip_and_xml_hardening_and_untrusted_check_refusal(self) -> None:
-        good_zip = _zip_xml('<testsuites><testsuite tests="227" failures="0" errors="0" skipped="11"/></testsuites>')
-        self.assertEqual(extract_junit_xml_from_zip(good_zip, head_sha=HEAD), _proof(HEAD))
+        # Must count real <testcase> elements, not inflated testsuite/@tests (pytest 9 subTests / spoofing).
+        inflated_xml = (
+            '<testsuites><testsuite tests="692" failures="0" errors="0" skipped="1">'
+            '<testcase name="a"/><testcase name="b"/><testcase name="c"><skipped/></testcase>'
+            '</testsuite></testsuites>'
+        )
+        self.assertEqual(
+            extract_junit_xml_from_zip(_zip_xml(inflated_xml), head_sha=HEAD),
+            _proof(HEAD, collected=3, passed=2, skipped=1),
+        )
 
-        dtd_zip = _zip_xml('<!DOCTYPE foo [<!ENTITY xxe "bad">]><testsuite tests="1" failures="0" errors="0" skipped="0"/>')
+        dtd_zip = _zip_xml('<!DOCTYPE foo [<!ENTITY xxe "bad">]><testsuite tests="1"><testcase name="a"/></testsuite>')
         with self.assertRaisesRegex(ValueError, "forbidden_dtd_or_entity"):
             extract_junit_xml_from_zip(dtd_zip, head_sha=HEAD)
 
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / PROOF_XML_NAME
-            p.write_text('<testsuite tests="5" failures="0" errors="0" skipped="0"/>', encoding="utf-8")
-            self.assertEqual(parse_junit_xml_to_proof(p, head_sha=HEAD)["passed"], 5)
+            p.write_text('<testsuite tests="1"><testcase name="a"/></testsuite>', encoding="utf-8")
+            self.assertEqual(parse_junit_xml_to_proof(p, head_sha=HEAD)["passed"], 1)
 
         # Untrusted App ID and missing run_id fail closed without calling loader.
         self.assertEqual(

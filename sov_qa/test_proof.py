@@ -49,10 +49,14 @@ def _parse_junit_bytes(raw_xml: bytes, *, head_sha: str) -> dict[str, Any]:
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
     if not suites:
         raise ValueError("junit_missing_testsuite")
-    collected = sum(int(s.attrib.get("tests", "0")) for s in suites)
-    failed = sum(int(s.attrib.get("failures", "0")) for s in suites)
-    errors = sum(int(s.attrib.get("errors", "0")) for s in suites)
-    skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
+    cases = [tc for s in suites for tc in s.findall("testcase")]
+    collected = len(cases)
+    failed = sum(1 for tc in cases if tc.find("failure") is not None)
+    errors = sum(1 for tc in cases if tc.find("error") is not None)
+    skipped = sum(
+        1 for tc in cases
+        if tc.find("failure") is None and tc.find("error") is None and tc.find("skipped") is not None
+    )
     return {
         "v": 1,
         "head_sha": sha,
