@@ -17,7 +17,7 @@ from .quality_gate import (
     check_quality_gate,
     find_gate_tamper_paths,  # noqa: F401
     git_unchanged_protected_approval,  # noqa: F401
-    github_pr_human_approver,
+    github_pr_human_approver,  # noqa: F401
     is_advisory_budget_only_toml_diff,  # noqa: F401
     is_workflow_only_gate_edit,  # noqa: F401
     latest_human_gate_approver,  # noqa: F401
@@ -276,7 +276,7 @@ def _detect_ci_gate_base(root: Path) -> str:
 def _ci_gate_tamper_violations(root: Path, base: str) -> list[str]:
     if not base:
         return []
-    rep = check_gate_tamper(root, base, human_approved_by=github_pr_human_approver(root))
+    rep = check_gate_tamper_v3(root, base)
     tampered = [str(x) for x in (rep.get("tampered_files") or [])]
     return [] if rep["ok"] else [f"{rep['reason']}: {', '.join(tampered) or 'diff_error'}"]
 
@@ -468,11 +468,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "size-gate":
         report = check_size_gate(args.repo)
-    elif args.policy_v3:
-        report = check_gate_tamper_v3(args.repo, args.base, args.head)
     else:
-        approver = args.human_approver or (github_pr_human_approver(Path(args.repo).resolve(), args.head) if args.github_pr_approver else "")
-        report = check_gate_tamper(args.repo, args.base, args.head, human_approved_by=approver)
+        # Keep legacy CLI options parseable, but never use a caller-provided personal login as evidence.
+        report = check_gate_tamper_v3(args.repo, args.base, args.head)
     print(json.dumps(report, indent=2))
     return 0 if report["ok"] else 1
 

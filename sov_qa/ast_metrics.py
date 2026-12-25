@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-HUMAN_GATE_APPROVERS = frozenset({"markcromwell"})
+HUMAN_GATE_APPROVERS = frozenset({"markcromwell"})  # Historical attribution only; never authorizes protected gates.
 GATE_CONFIG_EXACT = frozenset({
     "sov_budget.toml", "sov-program.toml", "complexipy-snapshot.json", "complexipy.toml",
     ".complexipy.toml", "ruff.toml", ".ruff.toml", "pyrightconfig.json", ".flake8",
@@ -629,12 +629,17 @@ def check_gate_tamper(
     if tampered == ["sov_budget.toml"] and _is_git_advisory_budget_only_change(root, base_ref, head_ref, diff_rows):
         tampered = []
         advisory_budget_edit = True
-    if tampered and v3_policy_verdict is not None:
-        return _format_v3_gate_result(v3_policy_verdict, tampered, advisory_budget_edit)
-    approver = human_approved_by.strip().lower()
-    if tampered and approver not in HUMAN_GATE_APPROVERS and is_workflow_only_gate_edit(tampered):
-        approver = github_pr_owner_workflow_actor(root, head_ref, tampered=tampered)
-    if tampered and approver not in HUMAN_GATE_APPROVERS:
-        return {"ok": False, "reason": "gate_config_self_edit_requires_human_approval", "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}
-    reason = "human_approved_gate_edit" if tampered else ("advisory_budget_edit" if advisory_budget_edit else "clean")
-    return {"ok": True, "reason": reason, "approved_by": approver or None, "tampered_files": sorted(set(tampered)), "advisory_budget_edit": advisory_budget_edit}
+    del human_approved_by  # Retain legacy keyword without trusting personal approvals.
+    if tampered:
+        if v3_policy_verdict is not None:
+            return _format_v3_gate_result(v3_policy_verdict, tampered, advisory_budget_edit)
+        return {
+            "ok": False,
+            "operator_fault": True,
+            "missing_evidence": "v3_policy_verdict",
+            "reason": "policy_v3_verdict_required",
+            "tampered_files": sorted(set(tampered)),
+            "advisory_budget_edit": advisory_budget_edit,
+        }
+    reason = "advisory_budget_edit" if advisory_budget_edit else "clean"
+    return {"ok": True, "reason": reason, "approved_by": None, "tampered_files": [], "advisory_budget_edit": advisory_budget_edit}
