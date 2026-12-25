@@ -54,8 +54,12 @@ path = "sov_qa.review_direct"
 depends_on = ["sov_qa.approval_gate", "sov_qa.base_revalidation", "sov_qa.http_util", "sov_qa.policy", "sov_qa.review"]
 
 [[modules]]
+path = "sov_qa.test_proof"
+depends_on = ["sov_qa.http_util"]
+
+[[modules]]
 path = "sov_qa.ship"
-depends_on = ["sov_qa.http_util", "sov_qa.policy", "sov_qa.review"]
+depends_on = ["sov_qa.http_util", "sov_qa.policy", "sov_qa.review", "sov_qa.test_proof"]
 
 [[modules]]
 path = "sov_qa.routine_pr"
