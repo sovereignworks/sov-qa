@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from sov_qa import policy, routine_pr
+from sov_qa import ast_metrics, policy, routine_pr
 from sov_qa.review import REVIEW_CHECK_NAME
 from sov_qa.review_direct import resolve_pr_human_gate_approver, review_direct_pr
 from sov_qa.ship import GITHUB_ACTIONS_APP_ID
@@ -39,7 +39,7 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
                 with json_server(lambda _p, _a: (200, reviews)) as api_url:
                     env = {"GITHUB_TOKEN": "ghs_t", "GITHUB_REPOSITORY": "sovereignworks/demo", "GITHUB_EVENT_PATH": str(ev_path), "GITHUB_API_URL": api_url, "GITHUB_BASE_REF": "main"}
                     with mock.patch.dict(os.environ, env, clear=False):
-                        approver = policy.github_pr_human_approver(repo, ev_head)
+                        approver = ast_metrics.github_pr_human_approver(repo, ev_head)
                         res = policy.check_gate_tamper(repo, ev_base, ev_head, human_approved_by=approver)
                         self.assertFalse(res["ok"])
                         return bool(approver)
