@@ -30,6 +30,10 @@ SHA1, SHA2, MERGE_SHA = "1" * 40, "2" * 40, "a" * 40
 ENROLLED = {"owner": "sovereignworks", "direct_review_repos": ("sov-agile", "sov-control", "sov-qa")}
 
 
+def _policy_verdict() -> dict[str, Any]:
+    return {"ok": True, "policy_class": "C", "approved_by": "sovworks_architect+hq", "reason": "verified", "protected_blob_digest": "d" * 64}
+
+
 def _ci_check(name: str, conclusion: str = "success", *, status: str = "completed", app_id: int = GITHUB_ACTIONS_APP_ID, cid: int = 10) -> dict[str, Any]:
     return {"id": cid, "name": name, "app_id": app_id, "status": status, "conclusion": conclusion, "completed_at": "2026-12-15T11:00:00Z"}
 
@@ -67,24 +71,32 @@ class TestRoutinePRReconciler(unittest.TestCase):
                 return {"returncode": 0}
 
             r_hold = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r_hold["ok"], r_hold["action"], r_hold["reason"], r_hold["protected_files"], review_calls), (False, "held", "protected_path_requires_exact_head_human_approval", ["sov_budget.toml", "tach.toml"], []))
-            # Approval on SHA1 is NOT valid after push to SHA2
+            self.assertEqual((r_hold["ok"], r_hold["action"], r_hold["reason"], r_hold["protected_files"], review_calls), (False, "held", "policy_v3_client_required", ["sov_budget.toml", "tach.toml"], []))
+            # Personal approval on SHA1 or SHA2 without Agile policy client still holds (never passes or waits on Mark).
             gh.reviews = [{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED"}]
             gh.head_sha, gh.checks_by_sha[SHA2] = SHA2, [_ci_check("test", "success")]
             r_stale = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
             self.assertEqual((r_stale["ok"], r_stale["action"], r_stale["revision_changed"], review_calls), (False, "held", True, []))
-            # Exact-head approval on SHA2 unblocks independent review and merge (control: preserved approval merges)
             gh.reviews.append({"commit_id": SHA2, "user": {"login": "markcromwell"}, "state": "APPROVED"})
-            r_ok = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
-            self.assertEqual((r_ok["ok"], r_ok["action"], r_ok["human_approved_by"], review_calls), (True, "merged", "markcromwell", [16]))
-            # Failure case: human approval withdrawn during review -> blocks final merge/queue write and clears approver!
-            gh_wd = _FakeGH(patches=[{"filename": "tach.toml", "patch": "@@ -1 +1 @@"}], reviews=[{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED"}], checks_by_sha={SHA1: [_ci_check("test", "success")]})
+            r_personal = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td))
+            self.assertEqual((r_personal["reason"], review_calls, gh.merge_calls), ("policy_v3_client_required", [], []))
+            # Verified v3 policy gate + App check unblocks independent review and merge.
+            gh.reviews.clear()
+            verdict = _policy_verdict()
+            app_check = _ci_check(rp.POLICY_CHECK_NAME, app_id=target.review_app_id)
+            gh.checks_by_sha[SHA2].append(app_check)
+            with mock.patch.object(rp, "evaluate_v3_policy_gate", return_value=verdict):
+                r_ok = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh, gh_merge=gh, review_runner=_runner, state_dir=Path(td), agile=mock.Mock())
+            self.assertEqual((r_ok["ok"], r_ok["action"], r_ok["human_approved_by"], review_calls), (True, "merged", verdict["approved_by"], [16]))
+            # Failure case: v3 policy revoked during review -> blocks final merge and clears approver!
+            revoked = dict(verdict, ok=False, reason="revoked", approved_by="")
+            gh_wd = _FakeGH(patches=gh.patches, checks_by_sha={SHA1: [_ci_check("test", "success"), app_check]})
             def _withdraw_runner(_r: str, _p: int, _f: str) -> dict[str, Any]:
-                gh_wd.reviews.clear()
                 gh_wd.checks_by_sha[SHA1].append(_rev_check("success"))
                 return {"returncode": 0}
-            r_wd = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_wd, gh_merge=gh_wd, review_runner=_withdraw_runner, state_dir=None)
-            self.assertEqual((r_wd["ok"], r_wd["action"], r_wd["reason"], r_wd["merged"], r_wd.get("human_approved_by"), gh_wd.merge_calls), (False, "held", "protected_path_requires_exact_head_human_approval", False, "", []))
+            with mock.patch.object(rp, "evaluate_v3_policy_gate", side_effect=[verdict, revoked]):
+                r_wd = reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_wd, gh_merge=gh_wd, review_runner=_withdraw_runner, state_dir=None, agile=mock.Mock())
+            self.assertEqual((r_wd["ok"], r_wd["action"], r_wd["reason"], r_wd["merged"], r_wd.get("human_approved_by"), gh_wd.merge_calls), (False, "held", "revoked", False, "", []))
 
     def test_changes_requested_routes_once_and_new_revision_reevaluates_to_merge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -228,9 +240,12 @@ class TestRoutinePRReconciler(unittest.TestCase):
             _, agile_url = serve_http(_AgileH, self)
             notifier = agile_architect_ci_notifier(AgileClient("tok", base_url=agile_url))
             stale_jobs = [{"name": "gate-guard", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z", "steps": [{"name": "Trusted-baseline gate tamper & exact-head approval guard", "conclusion": "failure"}]}, {"name": "test", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z", "steps": [{"name": "Require gate-guard pass on pull_request", "conclusion": "failure"}]}]
-            gh_403 = _FakeGH(head_sha=SHA1, patches=[{"filename": "sov_qa/review_direct.py", "patch": "@@ -1 +1 @@"}], reviews=[{"commit_id": SHA1, "user": {"login": "markcromwell"}, "state": "APPROVED", "submitted_at": "2026-12-16T13:25:52Z"}], checks_by_sha={SHA1: [_ci_check("gate-guard", "failure"), _ci_check("test", "failure")]}, workflow_runs=[{"id": 701, "status": "completed", "conclusion": "failure"}], workflow_jobs=stale_jobs, rerun_error=HttpClientError(403, "actions_write_required"))
-            r_403a = dispatch_routine_pr_event({"event_id": "e3", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
-            r_403b = dispatch_routine_pr_event({"event_id": "e4", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd)
+            from sov_qa.approval_gate import format_policy_gate_summary
+            pg_chk = {**_ci_check(rp.POLICY_CHECK_NAME, app_id=SOVWORKS_REVIEWER_APP_ID), "completed_at": "2026-12-16T06:07:00Z", "output_summary": format_policy_gate_summary(policy_class="C", head_sha=SHA1, base_sha="b" * 40, digest="d" * 64, reason="verified", approved_by="sovworks_architect+hq")}
+            gh_403 = _FakeGH(head_sha=SHA1, patches=[{"filename": "sov_qa/review_direct.py", "patch": "@@ -1 +1 @@"}], checks_by_sha={SHA1: [_ci_check("gate-guard", "failure"), _ci_check("test", "failure"), pg_chk]}, workflow_runs=[{"id": 701, "status": "completed", "conclusion": "failure"}], workflow_jobs=stale_jobs, rerun_error=HttpClientError(403, "actions_write_required"))
+            with mock.patch.object(rp, "evaluate_v3_policy_gate", return_value=_policy_verdict()):
+                r_403a = dispatch_routine_pr_event({"event_id": "e3", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd, agile=mock.Mock())
+                r_403b = dispatch_routine_pr_event({"event_id": "e4", "repo": "sovereignworks/sov-qa", "pr_number": 106}, assignments=assignments, enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, architect_notifier=notifier, state_dir=sd, agile=mock.Mock())
             trig = json.loads((sd / "_trigger_state.json").read_text(encoding="utf-8"))
             self.assertEqual((r_403a["reason"], r_403a["architect_ci_notified"], r_403b["architect_ci_notified"], len(rpcs), rpcs[0]["op"], rpcs[0]["args"]["recipient"], "sender_id" in rpcs[0]["args"], trig["targets"]["sovereignworks/sov-control#16"]["action"]), ("ci_rerun_refused:403", True, False, 1, "post_handoff", "sovworks_architect", False, "held"))
             agile_architect_ci_notifier(AgileClient("tok", base_url=agile_url), sender_id="sovworks-review")({"repo": "sovereignworks/sov-qa", "pr_number": 106, "head_sha": SHA1, "run_id": 701, "reason": "ci_rerun_refused:403", "event_id": "e5"})

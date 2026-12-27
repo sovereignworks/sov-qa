@@ -21,7 +21,6 @@ from .ast_metrics import (
     find_duplicate_clones,
     find_gate_tamper_paths,  # noqa: F401
     git_unchanged_protected_approval,  # noqa: F401
-    github_pr_human_approver,  # noqa: F401
     is_advisory_budget_only_toml_diff,  # noqa: F401
     is_workflow_only_gate_edit,  # noqa: F401
     latest_human_gate_approver,  # noqa: F401

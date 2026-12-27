@@ -261,7 +261,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             agent=_NeverCalledAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
         )
         self.assertFalse(r_miss["approved"])
-        self.assertEqual(r_miss["reason"], "gate_config_self_edit_requires_human_approval")
+        self.assertEqual(r_miss["reason"], "policy_v3_client_required")
 
         # Protected key edit via GitHub contents API -> fail closed!
         prot_toml = _BASE_BUDGET.replace("max_cognitive_complexity = 15", "max_cognitive_complexity = 30")
@@ -271,7 +271,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
             agent=_NeverCalledAgent(), author_family="google", mirror_root=None,  # type: ignore[arg-type]
         )
         self.assertFalse(r_prot["approved"])
-        self.assertEqual(r_prot["reason"], "gate_config_self_edit_requires_human_approval")
+        self.assertEqual(r_prot["reason"], "policy_v3_client_required")
 
     def test_author_under_cap_growth_latin1_source_and_divergent_merge_base(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -347,7 +347,7 @@ class TestAdvisoryStatementBudgets(unittest.TestCase):
                 agent=div_agent, author_family="google", mirror_root=None,  # type: ignore[arg-type]
             )
             self.assertFalse(res_nomb["approved"])
-            self.assertEqual(res_nomb["reason"], "gate_config_self_edit_requires_human_approval")
+            self.assertEqual(res_nomb["reason"], "policy_v3_client_required")
 
             # 5. Targeted git show timeout specifically on base sov_budget.toml degrades safely to statement_growth=None
             _git(repo, "checkout", "feat/div")
