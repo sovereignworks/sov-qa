@@ -66,6 +66,7 @@ from .review import (
     _persist_escalation,
     _persist_seat_recovery,
     _prior_reviewed_sha,
+    _record_preflight_error,
     _record_retryable_state,
     _resolve_ledger_path,
     _resolve_task_key,
@@ -1208,11 +1209,16 @@ def review_direct_pr(
     )
     _assert_direct_pr_eligible(pr)
     if expected_head_sha and validate_sha(expected_head_sha) != head_sha:
-        resolved_tk, _pr_k = _resolve_task_key(full_repo, pr_number, task_key=task_key)
+        clean_expected = validate_sha(expected_head_sha)
+        resolved_tk, pr_k = _resolve_task_key(full_repo, pr_number, task_key=task_key)
+        _record_preflight_error(
+            _resolve_ledger_path(ledger_path), resolved_tk, pr_k,
+            reason="stale_head_evidence", expected_head_sha=clean_expected, live_head_sha=head_sha,
+        )
         return {
             "ok": False, "approved": False, "reason": "stale_head_evidence",
             "repo": full_repo, "pr_number": pr_number, "task_key": resolved_tk,
-            "head_sha": head_sha, "expected_head_sha": validate_sha(expected_head_sha),
+            "head_sha": head_sha, "expected_head_sha": clean_expected,
             "retryable": True, "stop_automatic_calls": True, "model_calls": 0, "seats": [],
         }
     base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
