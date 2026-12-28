@@ -9,6 +9,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .author_record import (
+    author_record_ref_id,
+    handmade_accept_ref_id,
+    resolve_verified_author_principal,
+)
 from .two_key_gate import (
     DEFAULT_PRIMARY_DECIDERS,
     DEFAULT_SECONDARY_DECIDERS,
@@ -464,6 +469,8 @@ def evaluate_v3_policy_gate(
     fetch_head_file: Callable[[str], str | None],
     fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
     trusted_origin_author: str = "",
+    agent: Any = None,
+    actual_head_patch_sha256: str = "",
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -488,19 +495,30 @@ def evaluate_v3_policy_gate(
     rows = fetch_handoffs(f"{prefix}:{repo_slug}#{pr_number}")
     if len(rows) >= AGILE_HANDOFF_FETCH_LIMIT:
         return {**base_out, "ok": False, "reason": "policy_v3_handoff_list_truncated", "approved_by": ""}
+    author_rows = fetch_handoffs(author_record_ref_id(repo_slug, pr_number))
+    if len(author_rows) >= AGILE_HANDOFF_FETCH_LIMIT:
+        return {**base_out, "ok": False, "reason": "author_record_list_truncated", "approved_by": ""}
+    accept_rows = fetch_handoffs(handmade_accept_ref_id(repo_slug, pr_number))
+    verified_author, auth_err = resolve_verified_author_principal(
+        github_login=pr_author_id, repo_slug=repo_slug, pr_number=pr_number,
+        head_sha=head_sha, author_rows=author_rows, caller_origin=trusted_origin_author,
+        agent=agent, accept_rows=accept_rows, actual_head_patch_sha256=actual_head_patch_sha256,
+    )
+    if not verified_author:
+        return {**base_out, "ok": False, "reason": auth_err, "approved_by": ""}
     if pclass == "B":
         ok, reason, who = _verify_class_b_rows(
             rows, repo_slug=repo_slug, pr_number=pr_number,
             head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
-            pr_author_id=pr_author_id, trusted_origin_author=trusted_origin_author,
+            pr_author_id=verified_author, trusted_origin_author=verified_author,
         )
         return {**base_out, "ok": ok, "reason": reason, "approved_by": who}
     prim, sec, cool = _bounded_two_key_cfg(pol)
     ok, msg = verify_two_key_approval(
-        rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=pr_author_id,
+        rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=verified_author,
         head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
         is_trust_root=bool(base_out["trust_root"]), now_utc=now_utc or datetime.now(UTC),
-        trusted_origin_author=trusted_origin_author,
+        trusted_origin_author=verified_author,
         allowed_primary=prim, allowed_secondary=sec, cooling_off=cool,
     )
     return {**base_out, "ok": ok, "reason": msg, "approved_by": msg.split(":", 1)[1] if ok and ":" in msg else ""}

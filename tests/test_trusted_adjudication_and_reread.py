@@ -87,6 +87,9 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "alias_keys": [self.task_key, self.pr_key],
         }
         self.ledger.write_text(json.dumps({self.task_key: entry, self.pr_key: entry}), encoding="utf-8")
+        p_db = patch("sov_qa.author_record.DEFAULT_AGENT_LEDGER_PATH", str(self.td / "agent_runs.sqlite"))
+        p_db.start()
+        self.addCleanup(p_db.stop)
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -136,11 +139,22 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         base.update(over)
         return base
 
+    def _author_row(self, caller: str = "neon", *, repo: str = "sovereignworks/sov-qa", pr_number: int = 117, head_sha: str | None = None) -> dict[str, Any]:
+        import sqlite3
+        cid = f"call-{caller}-{repo.split('/')[-1]}-{pr_number}"
+        with sqlite3.connect(self.td / "agent_runs.sqlite") as con:
+            con.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, caller TEXT, family TEXT, lane_key TEXT, state TEXT, target_repo TEXT)")
+            con.execute("CREATE TABLE IF NOT EXISTS run_workspace_artifacts (run_id TEXT PRIMARY KEY, patch_sha256 TEXT, patch TEXT)")
+            con.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, 'google', 'google_main', 'done', ?)", (cid, caller, repo))
+            con.execute("INSERT OR REPLACE INTO run_workspace_artifacts VALUES (?, ?, 'diff')", (cid, "c" * 64))
+        body = json.dumps({"schema": "sov-qa.author-record/1", "repo": repo, "pr_number": pr_number, "head_sha": head_sha or self.shas["head_sha"], "call_id": cid, "lane": "google", "patch_sha256": "c" * 64}, separators=(",", ":"))
+        return {"id": f"ar-{cid}", "sender_id": "sovworks-author", "recipient": "sovworks-review", "ref_id": f"author-record:{repo}#{pr_number}", "body": body}
+
     def test_pr117_style_adjudication_appends_history_and_is_protected(self) -> None:
         self.assertTrue(is_protected_path("sov_qa/adjudication.py"))
         self.assertTrue(is_protected_path("sov_qa/review_direct.py"))
         gh = _FakeGH(self.shas)
-        agile = _FakeAgile([self._handoff_row()])
+        agile = _FakeAgile([self._handoff_row(), self._author_row("neon")])
         enrolled = {"sovereignworks/sov-qa": {}}
         res1 = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
@@ -169,7 +183,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
 
     def test_restart_between_check_publish_and_ledger_save_is_idempotent(self) -> None:
         gh = _FakeGH(self.shas)
-        agile = _FakeAgile([self._handoff_row()])
+        agile = _FakeAgile([self._handoff_row(), self._author_row("neon")])
         enrolled = {"sovereignworks/sov-qa": {}}
         with (
             patch("sov_qa.adjudication._persist_adjudication", side_effect=RuntimeError("crash_before_ledger_save")),
@@ -191,7 +205,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
 
     def test_provenance_and_fail_closed_cases(self) -> None:
         enrolled = {"sovereignworks/sov-qa": {}}
-        good_agile = _FakeAgile([self._handoff_row()])
+        good_agile = _FakeAgile([self._handoff_row(), self._author_row("neon")])
         cases = (
             ("no_agile_client", self._disp(), _FakeGH(self.shas), None, "disposition_provenance_unverified"),
             ("invented_receipt", self._disp(), _FakeGH(self.shas), _FakeAgile([]), "disposition_handoff_not_found"),
@@ -210,8 +224,8 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             ("new_findings_open", self._disp(no_new_findings=False), _FakeGH(self.shas), good_agile, "new_findings_not_cleared"),
             ("hold_label", self._disp(), _FakeGH(self.shas, labels=[{"name": "hold"}]), good_agile, "hold_label_present"),
             ("protected_unapproved", self._disp(), _FakeGH(self.shas, files=["sov_qa/adjudication.py"]), good_agile, "protected_approval_required"),
-            ("receipt_missing_finding_fp", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(resolved_fingerprints=[_finding_fingerprint(self.findings[0])])]), "handoff_receipt_findings_mismatch"),
-            ("self_adjudication_origin", self._disp(), _FakeGH(self.shas), good_agile, "self_adjudication_forbidden"),
+            ("receipt_missing_finding_fp", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(resolved_fingerprints=[_finding_fingerprint(self.findings[0])]), self._author_row("neon")]), "handoff_receipt_findings_mismatch"),
+            ("self_adjudication_origin", self._disp(), _FakeGH(self.shas), _FakeAgile([self._handoff_row(), self._author_row("sovworks_architect")]), "self_adjudication_forbidden"),
         )
         for name, disp, gh, agile, needle in cases:
             with self.subTest(case=name):
@@ -235,7 +249,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         gh_nouser = _NoUserGH(self.shas)
         res_nouser = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
-            enrolled=enrolled, gh=gh_nouser, agile=good_agile, ledger_path=self.ledger,
+            enrolled=enrolled, gh=gh_nouser, agile=_FakeAgile([self._handoff_row()]), ledger_path=self.ledger,
             mirror_root=self.mirror_root, task_key=self.task_key,
         )
         self.assertFalse(res_nouser["ok"])
@@ -258,7 +272,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "council_readonly_repos": ["sov-qa"],
         }
         gh = _FakeGH(self.shas)
-        agile = _FakeAgile([self._handoff_row()])
+        agile = _FakeAgile([self._handoff_row(), self._author_row("neon")])
         # Real enrolled-repos.json format is recognized (no repo_not_enrolled false rejection).
         res = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
@@ -294,7 +308,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         gh_nopp = _FakeGH(self.shas)
         res_nopp = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
-            enrolled={"sovereignworks/sov-qa": {}}, gh=gh_nopp, agile=_FakeAgile([self._handoff_row()]),
+            enrolled={"sovereignworks/sov-qa": {}}, gh=gh_nopp, agile=_FakeAgile([self._handoff_row(), self._author_row("neon")]),
             ledger_path=no_pp_ledger, mirror_root=self.mirror_root, task_key=self.task_key,
             trusted_origin_author="neon",
         )
@@ -377,10 +391,13 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "resolved_fingerprints": [_finding_fingerprint(f) for f in self.findings],
             "test_evidence": ev_good,
         }
-        wf_agile = _FakeAgile([{
-            "id": "wf-h1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
-            "ref_id": "adjudication:sovereignworks/sov-workflow#51", "body": json.dumps(wf_receipt, separators=(",", ":")),
-        }])
+        wf_agile = _FakeAgile([
+            {
+                "id": "wf-h1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
+                "ref_id": "adjudication:sovereignworks/sov-workflow#51", "body": json.dumps(wf_receipt, separators=(",", ":")),
+            },
+            self._author_row("neon", repo="sovereignworks/sov-workflow", pr_number=51, head_sha=wf_shas["head_sha"]),
+        ])
         wf_disp = {
             "schema_version": 1, "verdict": "APPROVE", "handoff_id": "wf-h1", "adjudicator": "sovworks_architect",
             "repo": "sovereignworks/sov-workflow", "pr_number": 51, "task_key": wf_key,
@@ -443,7 +460,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         gh_alias = _FakeGH(self.shas)
         res_alias = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
-            enrolled=enrolled, gh=gh_alias, agile=agile, ledger_path=self.ledger,
+            enrolled=enrolled, gh=gh_alias, agile=_FakeAgile([self._handoff_row(), self._author_row("architect")]), ledger_path=self.ledger,
             mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author="architect",
         )
         self.assertFalse(res_alias["ok"] or res_alias["approved"])
@@ -451,6 +468,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         self.assertEqual(gh_alias.posted_checks, [])
 
         # (b1) dry_run=True on protected v3-approved PR performs ZERO check-run writes.
+        agile = _FakeAgile([self._handoff_row(), self._author_row("neon")])
         v3_ok = {
             "ok": True, "policy_class": "B", "protected_blob_digest": "d" * 64,
             "reason": "policy_v3_architect_approved", "approved_by": "sovworks_architect",
@@ -484,7 +502,9 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
                     else:
                         res_rej = adjudicate_pr_round_cap(
                             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(**disp_ov),
-                            enrolled=enrolled, gh=gh_rej, agile=agile, ledger_path=self.ledger,
+                            enrolled=enrolled, gh=gh_rej,
+                            agile=_FakeAgile([self._handoff_row(), self._author_row("architect")]) if label == "self_alias" else agile,
+                            ledger_path=self.ledger,
                             mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author=origin,
                         )
                     self.assertFalse(res_rej["ok"] or res_rej["approved"])
