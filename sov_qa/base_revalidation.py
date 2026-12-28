@@ -1,15 +1,19 @@
 """Deterministic base-only update review revalidation with exact git tree proof."""
 from __future__ import annotations
 
+import ast
 import hashlib
+import io
 import json
 import re
 import subprocess
+import tokenize
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 SOVWORKS_REVIEWER_APP_ID = 6105695
+GITHUB_ACTIONS_APP_ID = 15368
 DEFAULT_APPROVED_DESTINATION_REF = "main"
 VALID_DIFF_STATUSES = frozenset({"A", "D", "M", "T"})
 CANONICAL_FAMILIES = frozenset({"google", "anthropic", "openai", "xai", "meta"})
@@ -18,6 +22,7 @@ HOLD_LABELS = frozenset({
     "production-rollout", "paid-run", "policy-change", "permissions-change", "irreversible",
 })
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_TEST_PY_PATH_RE = re.compile(r"^tests/(?:[A-Za-z0-9_.-]+/)*test_[A-Za-z0-9_.-]*\.py$")
 _AUTHOR_FAMILY_RE = re.compile(r"\(author family:\s*`([a-z]+)`")
 _SEAT_LINE_RE = re.compile(r"Seat\s+\d+\s*\(`([a-z]+)`,\s*call\s*`([^`]+)`\):\s*\*\*([A-Z_]+)\*\*")
 _PROOF_SHA_RE = re.compile(r"Revalidation proof SHA-256:\s*`([0-9a-f]{64})`")
@@ -287,6 +292,175 @@ def should_attempt_base_revalidation(prev: dict[str, Any], head_sha: str, base_s
     return bool(approved_sha and old_base and new_head and new_base and new_head != approved_sha and new_base != old_base)
 
 
+def should_attempt_test_format_revalidation(prev: dict[str, Any], head_sha: str, base_sha: str) -> bool:
+    """Return True only when an approved SHA exists, base is unchanged, and head moved."""
+    approved_sha = _is_sha40(prev.get("approved_sha"))
+    old_base = _is_sha40(prev.get("base_sha"))
+    new_head = _is_sha40(head_sha)
+    new_base = _is_sha40(base_sha)
+    if not (approved_sha and old_base and new_head and new_base and new_head != approved_sha and new_base == old_base):
+        return False
+    status = str(prev.get("status") or "").strip()
+    if status == "approved":
+        return True
+    dec = prev.get("architect_decision")
+    return status == "awaiting_architect_decision" and isinstance(dec, dict) and dec.get("reason") == "review_round_cap_reached"
+
+
+def _is_test_py_path(path: str) -> bool:
+    return bool(_TEST_PY_PATH_RE.fullmatch(path) and ".." not in path.split("/"))
+
+
+def _verify_ci_test_check(checks: list[dict[str, Any]], *, app_id: int = GITHUB_ACTIONS_APP_ID) -> tuple[int | None, str]:
+    matches = [c for c in checks if isinstance(c, dict) and c.get("name") == "test" and c.get("app_id") == app_id]
+    if not matches:
+        return None, "ci_test_check_not_success"
+    latest = max(matches, key=lambda c: (int(c.get("id") or 0), str(c.get("completed_at") or "")))
+    if str(latest.get("status") or "").lower() != "completed" or str(latest.get("conclusion") or "").lower() != "success":
+        return None, "ci_test_check_not_success"
+    return int(latest.get("id") or 0), ""
+
+
+def _read_git_blob_text(mirror: Path, rev: str, path: str) -> str | None:
+    proc = _git_run(mirror, "show", f"{rev}:{path}")
+    if proc is None or proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _extract_comments(src: str) -> list[str] | None:
+    try:
+        return [tok.string for tok in tokenize.generate_tokens(io.StringIO(src).readline) if tok.type == tokenize.COMMENT]
+    except (tokenize.TokenError, IndentationError):
+        return None
+
+
+def _python_ast_and_comments_equal(old_src: str, new_src: str) -> str:
+    try:
+        old_tree = ast.parse(old_src, type_comments=True)
+        new_tree = ast.parse(new_src, type_comments=True)
+    except SyntaxError:
+        return "test_format_syntax_error"
+    if ast.dump(old_tree, include_attributes=False) != ast.dump(new_tree, include_attributes=False):
+        return "test_format_ast_changed"
+    old_comments = _extract_comments(old_src)
+    new_comments = _extract_comments(new_src)
+    if old_comments is None or new_comments is None or old_comments != new_comments:
+        return "test_format_comments_changed"
+    return ""
+
+
+def _verify_direct_parent(mirror: Path, approved_sha: str, new_head: str) -> bool:
+    proc = _git_run(mirror, "rev-list", "--parents", "-n", "1", new_head, timeout=15)
+    if proc is None or proc.returncode != 0:
+        return False
+    parts = proc.stdout.strip().split()
+    return len(parts) == 2 and parts[0].lower() == new_head and parts[1].lower() == approved_sha
+
+
+def _verify_test_format_entry(mirror: Path, approved_sha: str, new_head: str, entry: DiffEntry, allowed: set[str]) -> str:
+    old_mode, new_mode, _, _, status, path = entry
+    if status != "M" or old_mode != "100644" or new_mode != "100644":
+        return "test_format_non_modify_forbidden"
+    if not _is_test_py_path(path):
+        return "test_format_non_test_path_forbidden"
+    if path not in allowed:
+        return "pr_files_mismatch_with_git_diff"
+    old_src = _read_git_blob_text(mirror, approved_sha, path)
+    new_src = _read_git_blob_text(mirror, new_head, path)
+    if old_src is None or new_src is None:
+        return "test_format_blob_unavailable"
+    return _python_ast_and_comments_equal(old_src, new_src)
+
+
+def _verify_test_format_only(
+    mirror: Path, *, approved_sha: str, new_head: str, policy_paths: list[str],
+) -> tuple[dict[str, Any] | None, str]:
+    if not mirror.is_dir():
+        return None, "mirror_unavailable"
+    if not (_git_has_commit(mirror, approved_sha) and _git_has_commit(mirror, new_head)):
+        return None, "mirror_commit_missing"
+    if not _verify_direct_parent(mirror, approved_sha, new_head):
+        return None, "test_format_not_direct_child"
+    entries = read_git_diff_entries(mirror, approved_sha, new_head)
+    if not entries:
+        return None, "git_diff_unavailable_or_empty"
+    allowed = set(policy_paths)
+    for entry in entries:
+        if (err := _verify_test_format_entry(mirror, approved_sha, new_head, entry, allowed)):
+            return None, err
+    return {
+        "changed_file_count": len(entries),
+        "contribution_sha256": _sha256_json(entries),
+        "base_delta_count": 0,
+        "base_delta_sha256": _sha256_json([]),
+    }, ""
+
+
+def evaluate_test_format_revalidation(
+    *,
+    prev: dict[str, Any],
+    pr: dict[str, Any],
+    full_repo: str,
+    task_key: str,
+    pr_key: str,
+    author_family: str,
+    needed: int,
+    head_sha: str,
+    base_sha: str,
+    expected_head_sha: str | None,
+    policy_paths: list[str],
+    mirror_root: Path | None,
+    short: str,
+    orig_checks: list[dict[str, Any]],
+    new_head_checks: list[dict[str, Any]],
+    check_name: str = "sov-qa/review",
+    review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
+    ci_app_id: int = GITHUB_ACTIONS_APP_ID,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate narrow AST- and comment-identical test-only formatting on a direct child of approved head."""
+    if (pre_err := _check_pr_preconditions(pr, full_repo, head_sha, expected_head_sha)):
+        return None, pre_err
+    ev, ev_err = _validate_ledger_evidence(prev, task_key=task_key, pr_key=pr_key, author_family=author_family, needed=needed)
+    if ev is None:
+        return None, ev_err
+    clean_head = _is_sha40(head_sha)
+    if _is_sha40(base_sha) != ev["old_base_sha"] or clean_head == ev["approved_sha"]:
+        return None, "test_format_base_or_head_ineligible"
+    orig_check_id, chk_err = _verify_trusted_check_run(
+        orig_checks, check_name=check_name, app_id=review_app_id, author_family=author_family, seats=ev["seats"],
+    )
+    if orig_check_id is None:
+        return None, chk_err
+    ci_test_check_id, ci_err = _verify_ci_test_check(new_head_checks, app_id=ci_app_id)
+    if ci_test_check_id is None:
+        return None, ci_err
+    mirror = (mirror_root / f"{short}.git") if mirror_root is not None else Path("/nonexistent")
+    git_proof, git_err = _verify_test_format_only(
+        mirror, approved_sha=ev["approved_sha"], new_head=clean_head, policy_paths=policy_paths,
+    )
+    if git_proof is None:
+        return None, git_err
+    new_base_ref = str((pr.get("base") or {}).get("ref") or "").strip()
+    mode = "test_only_format_revalidation"
+    proof_sha256 = _sha256_json({
+        "repo": full_repo, "pr_key": pr_key, "task_key": task_key, "author_family": author_family,
+        "mode": mode, "approved_sha": ev["approved_sha"], "old_base_sha": ev["old_base_sha"],
+        "head_sha": clean_head, "parent_sha": ev["approved_sha"], "new_base_sha": base_sha,
+        "contribution_sha256": git_proof["contribution_sha256"],
+        "call_ids": ev["call_ids"], "orig_check_id": orig_check_id, "ci_test_check_id": ci_test_check_id,
+    })
+    existing_check_id = _find_existing_proof_check(
+        new_head_checks, check_name=check_name, app_id=review_app_id, proof_sha256=proof_sha256,
+    )
+    return {
+        **ev, **git_proof, "mode": mode, "new_base_ref": new_base_ref,
+        "orig_check_id": orig_check_id, "ci_test_check_id": ci_test_check_id,
+        "existing_check_id": existing_check_id, "proof_sha256": proof_sha256,
+        "revalidated_at": datetime.now(UTC).isoformat(),
+    }, ""
+
+
 def _resolve_revalidation_mode(old_base_ref: str, new_base_ref: str, approved_destination_ref: str) -> tuple[str, str]:
     if old_base_ref and new_base_ref != old_base_ref:
         if new_base_ref != approved_destination_ref:
@@ -371,11 +545,12 @@ def format_revalidation_check(
 ) -> tuple[str, str]:
     """Return (title, summary) for the deterministic base-only revalidation check run."""
     mode = proof["mode"]
-    title = (
-        "Cross-family direct review revalidated (stacked parent retarget)"
-        if mode == "stacked_parent_retarget"
-        else "Cross-family direct review revalidated (base-only update)"
-    )
+    if mode == "test_only_format_revalidation":
+        title = "Cross-family direct review revalidated (test-only format)"
+    elif mode == "stacked_parent_retarget":
+        title = "Cross-family direct review revalidated (stacked parent retarget)"
+    else:
+        title = "Cross-family direct review revalidated (base-only update)"
     old_ref = proof["old_base_ref"] or "(unrecorded)"
     new_ref = proof["new_base_ref"] or "(unrecorded)"
     lines = [

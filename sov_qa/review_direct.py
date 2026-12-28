@@ -23,8 +23,10 @@ from .base_revalidation import (
     SOVWORKS_REVIEWER_APP_ID,
     build_revalidated_ledger_entry,
     evaluate_base_revalidation,
+    evaluate_test_format_revalidation,
     format_revalidation_check,
     should_attempt_base_revalidation,
+    should_attempt_test_format_revalidation,
     verify_live_pr_unchanged,
 )
 from .http_util import (
@@ -946,6 +948,7 @@ def _begin_round_recovery(
 
 _RETRYABLE_REVAL_REASONS = frozenset({
     "mirror_unavailable", "mirror_commit_missing", "base_revalidation_transient_error",
+    "ci_test_check_not_success",
     "live_pr_ref_changed", "live_pr_not_open_or_draft", "live_pr_hold_label_present", "live_pr_cross_repo_mismatch",
 })
 
@@ -1009,7 +1012,9 @@ def _try_base_only_revalidation(
     review_app_id: int, approved_destination_ref: str,
 ) -> dict | None:
     prev = _read_ledger_entry_readonly(ledger_file, task_key, pr_key)
-    if not should_attempt_base_revalidation(prev, head_sha, base_sha):
+    base_move = should_attempt_base_revalidation(prev, head_sha, base_sha)
+    test_fmt = (not base_move) and should_attempt_test_format_revalidation(prev, head_sha, base_sha)
+    if not base_move and not test_fmt:
         return None
     mirror_ok = mirror_root is not None and (mirror_root / f"{short}.git").is_dir()
     if not mirror_ok and prev.get("status") == "approved":
@@ -1020,13 +1025,22 @@ def _try_base_only_revalidation(
         new_checks = gh.list_check_runs(owner, short, head_sha)
     except (HttpClientError, TimeoutError, OSError):
         return _retryable_result("base_revalidation_transient_error", full_repo, pr_number, head_sha, clean_author, [])
-    proof, reval_err = evaluate_base_revalidation(
-        prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
-        author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
-        expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
-        orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
-        review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
-    )
+    if test_fmt:
+        proof, reval_err = evaluate_test_format_revalidation(
+            prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
+            author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
+            expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
+            orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
+            review_app_id=review_app_id,
+        )
+    else:
+        proof, reval_err = evaluate_base_revalidation(
+            prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
+            author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
+            expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
+            orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
+            review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
+        )
     if proof is None:
         return _fail_base_revalidation(
             ledger_file, task_key, pr_key, prev, reason=reval_err, full_repo=full_repo,
