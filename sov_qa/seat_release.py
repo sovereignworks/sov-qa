@@ -163,6 +163,19 @@ def _check_binding_matches(prev: dict[str, Any], *, repo_slug: str, pr_key: str,
     return _check_seats_clean(sr)
 
 
+def _check_entry_no_prior_work(prev: dict[str, Any], *, head_sha: str, expected_round: int) -> str:
+    in_prog_head = str(prev.get("in_progress_head_sha") or "").lower()
+    if in_prog_head and in_prog_head != head_sha:
+        return "in_progress_head_sha_mismatch"
+    if prev.get("call_id") is not None or "reserved_at" in prev:
+        return "call_reserved_or_sent"
+    if prev.get("finished_seats") or prev.get("dissent_history"):
+        return "dissent_or_finished_seat_present"
+    if int(prev.get("in_progress_round") or 0) != expected_round:
+        return "round_number_mismatch"
+    return ""
+
+
 def _check_entry_clean_for_release(
     prev: dict[str, Any], *, repo_slug: str, pr_key: str, head_sha: str, base_sha: str,
     handoff_id: str, expected_round: int,
@@ -180,15 +193,9 @@ def _check_entry_clean_for_release(
     ledger_base = str(prev.get("in_progress_base_sha") or prev.get("base_sha") or "").lower()
     if str(dec.get("head_sha") or "").lower() != head_sha or ledger_base != base_sha:
         return "ledger_head_sha_or_base_mismatch"
-    in_prog_head = str(prev.get("in_progress_head_sha") or "").lower()
-    if in_prog_head and in_prog_head != head_sha:
-        return "in_progress_head_sha_mismatch"
-    if prev.get("call_id") is not None or "reserved_at" in prev:
-        return "call_reserved_or_sent"
-    if prev.get("finished_seats") or prev.get("dissent_history"):
-        return "dissent_or_finished_seat_present"
-    if int(prev.get("in_progress_round") or 0) != expected_round:
-        return "round_number_mismatch"
+    prior_err = _check_entry_no_prior_work(prev, head_sha=head_sha, expected_round=expected_round)
+    if prior_err:
+        return prior_err
     return _check_binding_matches(prev, repo_slug=repo_slug, pr_key=pr_key, head_sha=head_sha, base_sha=base_sha, expected_round=expected_round)
 
 
