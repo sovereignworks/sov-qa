@@ -1,4 +1,4 @@
-"""Durable per-story park-and-continue: short locks, run lease, unique alert IDs, backoff retry, breaker, and owner CLI."""
+"""Durable park-and-continue: authenticated owner/incident release, token redaction, durable alerts, run lease."""
 from __future__ import annotations
 
 import argparse
@@ -6,22 +6,21 @@ import fcntl
 import json
 import os
 import re
-import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_AUTH_PATTERN = re.compile(
-    r"(?i)(token|secret|password|authorization|api[_-]?key|bearer)([=:\s]+)[^\s,;\"']+"
-    r"|\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b"
-)
-
-
-def _redact_detail(text: str) -> str:
-    return _AUTH_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]" if m.group(1) else "[REDACTED]", str(text or ""))
+try:
+    from .http_util import scrub_secrets as _http_scrub_secrets
+except ImportError:  # pragma: no cover - direct importlib load
+    def _http_scrub_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
+        out = str(text)
+        for sec in (s for s in secrets if s):
+            out = out.replace(sec, "[REDACTED]")
+        return out
 
 _ARCHITECT_REASONS = frozenset({
     "round_2_needs_more_work", "review_round_cap_reached", "seat_recovery_exhausted",
@@ -31,10 +30,27 @@ _HQ_REASONS = frozenset({"needs_human_approval", "policy_approval_required", "pr
 _EXTERNAL_BREAKER_REASONS = frozenset({"author_failed", "reviewer_infra_failure", "reviewer_infra_failed", "ci_timeout"})
 _LABEL_DEP_PREFIXES = ("depends-on:", "depends_on:", "blocked-by:", "blocked_by:")
 _STORY_CODE_RE = re.compile(r"^\s*([A-Z]{2,12}-\d+[A-Za-z0-9]*)\b")
+_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[^\s,;\"']+")
+_KV_RE = re.compile(r"(?i)(\"?(?:token|secret|password|api[_-]?key|access[_-]?token|refresh[_-]?token)\"?\s*[:=]\s*\"?)([^\s,;\"'}]+)")
+_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b")
+
+PARK_RELEASE_SCHEMA = "sov-qa.park-release/1"
+BREAKER_RELEASE_SCHEMA = "sov-qa.breaker-release/1"
+RELEASE_RECIPIENT = "sovworks-review"
+BREAKER_RELEASE_OWNERS = frozenset({"hq", "neon"})
 DEFAULT_MAX_DETAIL_CHARS = 500
 DEFAULT_BACKOFF_BASE_S = 30.0
 DEFAULT_BACKOFF_CAP_S = 3600.0
 DEFAULT_BREAKER_THRESHOLD = 2
+
+
+def _scrub_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """Redact exact runtime secrets first, then Bearer headers, JSON/KV token values, and key prefixes."""
+    toks = tuple(str(s) for s in secrets if s)
+    out = _http_scrub_secrets(str(text or ""), toks)
+    out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _KV_RE.sub(r"\1[REDACTED]", out)
+    return _PREFIX_RE.sub("[REDACTED]", out)
 
 
 def _story_code(story: dict[str, Any]) -> str:
@@ -43,8 +59,7 @@ def _story_code(story: dict[str, Any]) -> str:
 
 
 def _backoff_seconds(failures: int, *, base_s: float = DEFAULT_BACKOFF_BASE_S, cap_s: float = DEFAULT_BACKOFF_CAP_S) -> float:
-    exp = min(max(0, failures - 1), 8)
-    return min(cap_s, base_s * (2 ** exp))
+    return min(cap_s, base_s * (2 ** min(max(0, failures - 1), 8)))
 
 
 @contextmanager
@@ -55,8 +70,7 @@ def park_state_lock(state_file: str | Path | None) -> Iterator[None]:
         return
     path = Path(state_file)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    with lock_path.open("a+", encoding="utf-8") as fh:
+    with path.with_suffix(path.suffix + ".lock").open("a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -66,14 +80,13 @@ def park_state_lock(state_file: str | Path | None) -> Iterator[None]:
 
 @contextmanager
 def sprint_run_lease(state_file: str | Path | None) -> Iterator[bool]:
-    """Non-blocking single-worker run lease separate from park_state_lock (allows concurrent owner release)."""
+    """Non-blocking single-worker run lease separate from park_state_lock (allows concurrent release)."""
     if state_file is None:
         yield True
         return
     path = Path(state_file)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lease_path = path.with_suffix(path.suffix + ".run.lock")
-    with lease_path.open("a+", encoding="utf-8") as fh:
+    with path.with_suffix(path.suffix + ".run.lock").open("a+", encoding="utf-8") as fh:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -86,40 +99,29 @@ def sprint_run_lease(state_file: str | Path | None) -> Iterator[bool]:
 
 
 def _empty_doc() -> dict[str, Any]:
-    return {"schema_version": 1, "parked": {}, "release_history": [], "park_counters": {}}
+    return {"schema_version": 1, "parked": {}, "release_history": [], "park_counters": {}, "pending_alerts": {}}
 
 
 def _load_park_doc(state_file: str | Path | None) -> dict[str, Any]:
-    if state_file is None:
+    if state_file is None or not Path(state_file).exists():
         return _empty_doc()
-    path = Path(state_file)
-    if not path.exists():
-        return _empty_doc()
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(Path(state_file).read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise TypeError("park_state_must_be_dict")
     parked = raw.get("parked", raw)
-    if not isinstance(parked, dict):
-        raise TypeError("park_state_parked_must_be_dict")
-    for k, v in parked.items():
-        if not isinstance(v, dict):
-            raise TypeError(f"park_state_entry_invalid:{k}")
-    rel = raw.get("release_history", [])
-    if not isinstance(rel, list):
-        raise TypeError("park_state_release_history_must_be_list")
-    ctrs = raw.get("park_counters", {})
-    if not isinstance(ctrs, dict):
-        raise TypeError("park_state_counters_must_be_dict")
+    if not isinstance(parked, dict) or any(not isinstance(v, dict) for v in parked.values()):
+        raise TypeError("park_state_parked_must_be_dict_of_dicts")
+    rel, ctrs, alerts = raw.get("release_history", []), raw.get("park_counters", {}), raw.get("pending_alerts", {})
+    if not isinstance(rel, list) or not isinstance(ctrs, dict) or not isinstance(alerts, dict):
+        raise TypeError("park_state_metadata_invalid")
     return {
-        "schema_version": 1,
-        "parked": {str(k): dict(v) for k, v in parked.items()},
-        "release_history": list(rel),
-        "park_counters": {str(k): int(v) for k, v in ctrs.items()},
+        "schema_version": 1, "parked": {str(k): dict(v) for k, v in parked.items()},
+        "release_history": list(rel), "park_counters": {str(k): int(v) for k, v in ctrs.items()},
+        "pending_alerts": {str(k): dict(v) for k, v in alerts.items() if isinstance(v, dict)},
     }
 
 
 def load_park_state(state_file: str | Path | None) -> dict[str, dict[str, Any]]:
-    """Load persisted parked-story map under short lock; fail closed on corrupt JSON or bad types."""
     with park_state_lock(state_file):
         return _load_park_doc(state_file)["parked"]
 
@@ -130,25 +132,13 @@ def _save_park_doc(state_file: str | Path | None, doc: dict[str, Any]) -> None:
     path = Path(state_file)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
     os.replace(tmp, path)
 
 
-def save_park_state(
-    state_file: str | Path | None,
-    parked: dict[str, dict[str, Any]],
-    *,
-    release_history: list[dict[str, Any]] | None = None,
-) -> None:
-    """Persist parked-story map atomically under short lock, preserving release_history and counters."""
-    with park_state_lock(state_file):
-        cur = _load_park_doc(state_file)
-        hist = list(release_history) if release_history is not None else cur["release_history"]
-        _save_park_doc(state_file, {"schema_version": 1, "parked": parked, "release_history": hist, "park_counters": cur["park_counters"]})
-
-
 def owner_for_reason(reason: str, *, review: dict[str, Any] | None = None) -> str:
-    """Determine single accountable owner (never 'mark'; non-public/spend approvals go to 'hq')."""
     clean = str(reason or "").strip().lower()
     if clean in _HQ_REASONS:
         return "hq"
@@ -158,23 +148,22 @@ def owner_for_reason(reason: str, *, review: dict[str, Any] | None = None) -> st
 
 
 def is_breaker_reason(reason: str) -> bool:
-    """Return True for external/infrastructure failures that trip the consecutive-failure breaker."""
     clean = str(reason or "").strip().lower()
     return clean in _EXTERNAL_BREAKER_REASONS or clean.startswith("exception:")
 
 
-def _extract_list_field(story: dict[str, Any], field: str) -> tuple[list[str], str | None]:
+def _extract_list_field(story: dict[str, Any], field: str) -> tuple[list[str], bool, str | None]:
     if field not in story or story[field] is None:
-        return [], None
+        return [], False, None
     val = story[field]
     if not isinstance(val, (list, tuple, set)):
-        return [], f"unreadable_dependency_field:{field}"
+        return [], False, f"unreadable_dependency_field:{field}"
     out: list[str] = []
     for item in val:
         if not isinstance(item, str) or not item.strip():
-            return [], f"unreadable_dependency_value:{field}"
+            return [], False, f"unreadable_dependency_value:{field}"
         out.append(item.strip())
-    return out, None
+    return out, True, None
 
 
 def _extract_label_deps(story: dict[str, Any]) -> tuple[list[str], str | None]:
@@ -197,19 +186,27 @@ def _extract_label_deps(story: dict[str, Any]) -> tuple[list[str], str | None]:
     return out, None
 
 
-def parse_story_dependencies(story: dict[str, Any]) -> tuple[list[str], str | None]:
-    """Union depends_on, blocked_by, and dep labels; fail closed on unreadable values."""
+def _parse_deps_with_presence(story: dict[str, Any]) -> tuple[list[str], bool, str | None]:
+    """Return (deps, explicit_depends_on_set, error). Explicit depends_on=[] means confirmed independent (ad7b0c5d)."""
     deps: list[str] = []
+    explicit_list = False
     for field in ("depends_on", "blocked_by"):
-        part, err = _extract_list_field(story, field)
+        part, present, err = _extract_list_field(story, field)
         if err:
-            return [], err
+            return [], False, err
+        if field == "depends_on" and present:
+            explicit_list = True
         deps.extend(part)
     lbl_deps, lbl_err = _extract_label_deps(story)
     if lbl_err:
-        return [], lbl_err
+        return [], False, lbl_err
     deps.extend(lbl_deps)
-    return sorted(set(deps)), None
+    return sorted(set(deps)), explicit_list, None
+
+
+def parse_story_dependencies(story: dict[str, Any]) -> tuple[list[str], str | None]:
+    deps, _explicit, err = _parse_deps_with_presence(story)
+    return deps, err
 
 
 def _code_index(by_id: dict[str, dict[str, Any]]) -> tuple[dict[str, str], set[str]]:
@@ -218,10 +215,7 @@ def _code_index(by_id: dict[str, dict[str, Any]]) -> tuple[dict[str, str], set[s
         code = _story_code(s)
         if code:
             seen.setdefault(code, []).append(sid)
-    return (
-        {c: sids[0] for c, sids in seen.items() if len(sids) == 1},
-        {c for c, sids in seen.items() if len(sids) > 1},
-    )
+    return ({c: sids[0] for c, sids in seen.items() if len(sids) == 1}, {c for c, sids in seen.items() if len(sids) > 1})
 
 
 def _is_marked_independent(story: dict[str, Any]) -> bool:
@@ -234,7 +228,7 @@ def _is_marked_independent(story: dict[str, Any]) -> bool:
 def _resolve_deps_for_story(
     story: dict[str, Any], by_id: dict[str, dict[str, Any]], by_code: dict[str, str], ambiguous: set[str],
 ) -> tuple[list[str], list[str], bool]:
-    raw_deps, parse_err = parse_story_dependencies(story)
+    raw_deps, explicit_list, parse_err = _parse_deps_with_presence(story)
     if parse_err:
         return [], [parse_err], False
     resolved, errors = [], []
@@ -247,7 +241,8 @@ def _resolve_deps_for_story(
                 errors.append(f"unknown_dependency:{tok}")
             else:
                 resolved.append(dep_id)
-    return resolved, errors, bool(raw_deps)
+    # ad7b0c5d: explicit depends_on=[] means confirmed independent; NULL/omitted falls back to sprint order.
+    return resolved, errors, bool(raw_deps) or explicit_list
 
 
 def _find_cycle_nodes(deps_map: dict[str, list[str]]) -> set[str]:
@@ -274,9 +269,7 @@ def _find_cycle_nodes(deps_map: dict[str, list[str]]) -> set[str]:
 
 def _ordered_stories(stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
     valid = [s for s in stories if isinstance(s, dict) and s.get("id")]
-    if all(isinstance(s.get("position"), (int, float)) for s in valid):
-        return sorted(valid, key=lambda s: (float(s["position"]), str(s["id"])))
-    return valid
+    return sorted(valid, key=lambda s: (float(s["position"]), str(s["id"]))) if all(isinstance(s.get("position"), (int, float)) for s in valid) else valid
 
 
 def _propagate_blocked(
@@ -301,7 +294,7 @@ def _propagate_blocked(
 def compute_blocked_stories(
     stories: list[dict[str, Any]], sprint_id: str, parked: dict[str, dict[str, Any]], *, order_fallback: bool = True,
 ) -> dict[str, list[str]]:
-    """Compute transitive blocked reasons; without explicit deps, sprint order applies unless labeled 'independent'."""
+    """Compute transitive blocks; depends_on=[] is independent, NULL/omitted uses sprint order (ad7b0c5d)."""
     ordered = _ordered_stories(stories)
     by_id = {str(s["id"]): s for s in ordered}
     by_code, ambiguous = _code_index(by_id)
@@ -326,17 +319,17 @@ def compute_blocked_stories(
 
 
 def _save_full_detail(
-    state_file: str | Path | None, sprint_id: str, story_id: str, occurrence_id: str, detail: str, max_chars: int,
+    state_file: str | Path | None, sprint_id: str, story_id: str, occ_id: str,
+    detail: str, max_chars: int, secrets: Iterable[str] = (),
 ) -> tuple[str, str | None]:
-    cleaned = _redact_detail(str(detail or ""))
+    cleaned = _scrub_secrets(str(detail or ""), secrets)
     if len(cleaned) <= max_chars:
         return cleaned, None
     if state_file is None:
         return f"{cleaned[:max_chars]}... (cut at {max_chars} chars; no state_file for full log)", None
     base = Path(state_file).parent / "park_details"
     base.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", f"{sprint_id}_{story_id}_{occurrence_id}")
-    out = base / f"{safe}.log"
+    out = base / f"{re.sub(r'[^A-Za-z0-9._-]', '_', f'{sprint_id}_{story_id}_{occ_id}')}.log"
     fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(cleaned)
@@ -344,6 +337,8 @@ def _save_full_detail(
 
 
 def _alert_ref_id(entry: dict[str, Any]) -> str:
+    if entry.get("ref_id"):
+        return str(entry["ref_id"])
     occ = str(entry.get("occurrence_id") or "")
     return f"story-parked:{entry['sprint_id']}:{entry['story_id']}:{occ}" if occ else f"story-parked:{entry['sprint_id']}:{entry['story_id']}"
 
@@ -351,108 +346,143 @@ def _alert_ref_id(entry: dict[str, Any]) -> str:
 def _already_posted_ref(agile: Any, recipient: str, ref_id: str) -> bool | None:
     try:
         rows = agile.rpc("list_handoffs", recipient=recipient, ref_id=ref_id, limit=5)
-    except Exception:  # noqa: BLE001 - ambiguous lookup retries with backoff, never drops forever
+    except Exception:  # noqa: BLE001 - retry with backoff on outage
         return None
-    if not isinstance(rows, list):
-        return None
-    return any(isinstance(r, dict) and str(r.get("ref_id") or "") == ref_id for r in rows)
+    return any(isinstance(r, dict) and str(r.get("ref_id") or "") == ref_id for r in rows) if isinstance(rows, list) else None
 
 
 def _attempt_notify_entry(agile: Any, entry: dict[str, Any], *, now_ts: float | None = None, ignore_backoff: bool = False) -> bool:
     if entry.get("notified"):
         return True
     cur_ts = datetime.now(UTC).timestamp() if now_ts is None else now_ts
-    next_at = float(entry.get("next_notify_at") or 0.0)
-    if not ignore_backoff and cur_ts < next_at:
+    if not ignore_backoff and cur_ts < float(entry.get("next_notify_at") or 0.0):
         return False
-    owner = str(entry["owner"])
-    recipient = "sovworks_architect" if owner == "architect" else owner
+    recipient = str(entry.get("recipient") or ("sovworks_architect" if entry.get("owner") == "architect" else entry.get("owner", "neon")))
     ref_id = _alert_ref_id(entry)
     exists = _already_posted_ref(agile, recipient, ref_id)
     if exists is True:
-        entry["notified"] = True
-        entry["next_notify_at"] = 0.0
+        entry.update({"notified": True, "next_notify_at": 0.0})
         return True
     if exists is None:
         fails = int(entry.get("lookup_failures") or 0) + 1
-        entry["lookup_failures"] = fails
-        entry["next_notify_at"] = cur_ts + _backoff_seconds(fails)
+        entry.update({"lookup_failures": fails, "next_notify_at": cur_ts + _backoff_seconds(fails)})
         return False
     entry["notify_attempts"] = int(entry.get("notify_attempts") or 0) + 1
-    body = (
+    topic = str(entry.get("topic") or f"Story parked ({entry.get('owner')}): {entry.get('reason')} ({str(entry.get('story_id') or '')[:12]})")[:120]
+    body = str(entry.get("body") or (
         f"Story `{entry['story_id']}` in sprint `{entry['sprint_id']}` parked (occurrence `{entry.get('occurrence_id') or 'legacy'}`).\n"
-        f"- Owner: `{owner}`\n- Reason: `{entry['reason']}`\n"
+        f"- Owner: `{entry['owner']}`\n- Reason: `{entry['reason']}`\n"
         f"- Attempts: `{entry.get('attempts', 0)}`\n- PR: `{entry.get('pr_number')}`\n"
         f"- Detail: {entry.get('detail_preview') or ''}"
-    )
+    ))
     try:
-        agile.rpc("post_handoff", recipient=recipient, topic=f"Story parked ({owner}): {entry['reason']} ({entry['story_id'][:12]})"[:120], body=body, ref_id=ref_id)
-        entry["notified"] = True
-        entry["next_notify_at"] = 0.0
+        agile.rpc("post_handoff", recipient=recipient, topic=topic, body=body, ref_id=ref_id)
+        entry.update({"notified": True, "next_notify_at": 0.0})
         return True
-    except Exception:  # noqa: BLE001 - retry with exponential backoff until confirmed delivered
+    except Exception:  # noqa: BLE001 - retry with backoff until delivered
         entry["next_notify_at"] = cur_ts + _backoff_seconds(int(entry["notify_attempts"]))
         return False
 
 
-def reconcile_pending_alerts(agile: Any, parked: dict[str, dict[str, Any]], state_file: str | Path | None, *, now_ts: float | None = None, ignore_backoff: bool = False) -> int:
-    """Reconcile un-delivered alerts independently with exponential backoff; never gives up on outages."""
-    sent = 0
-    dirty: dict[str, dict[str, Any]] = {}
-    for key, entry in list(parked.items()):
+def queue_durable_alert(state_file: str | Path | None, *, agile: Any, ref_id: str, recipient: str, topic: str, body: str, secrets: Iterable[str] = ()) -> dict[str, Any]:
+    """Durably enqueue a system alert (e.g., breaker trip) and attempt immediate delivery."""
+    entry: dict[str, Any] = {
+        "ref_id": ref_id, "recipient": recipient, "topic": topic[:120],
+        "body": _scrub_secrets(body, secrets), "notified": False,
+        "notify_attempts": 0, "lookup_failures": 0, "next_notify_at": 0.0,
+    }
+    if state_file is not None:
+        with park_state_lock(state_file):
+            doc = _load_park_doc(state_file)
+            entry = doc["pending_alerts"].setdefault(ref_id, entry)
+            _save_park_doc(state_file, doc)
+    _attempt_notify_entry(agile, entry, ignore_backoff=True)
+    if state_file is not None:
+        with park_state_lock(state_file):
+            doc = _load_park_doc(state_file)
+            doc["pending_alerts"][ref_id] = dict(entry)
+            _save_park_doc(state_file, doc)
+    return entry
+
+
+def _reconcile_bucket(agile: Any, items: dict[str, dict[str, Any]], *, now_ts: float | None, ignore_backoff: bool) -> tuple[int, dict[str, dict[str, Any]]]:
+    sent, dirty = 0, {}
+    for key, entry in list(items.items()):
         if entry.get("notified"):
             continue
         before = (entry.get("notified"), entry.get("notify_attempts"), entry.get("lookup_failures"), entry.get("next_notify_at"))
         if _attempt_notify_entry(agile, entry, now_ts=now_ts, ignore_backoff=ignore_backoff):
             sent += 1
-        after = (entry.get("notified"), entry.get("notify_attempts"), entry.get("lookup_failures"), entry.get("next_notify_at"))
-        if after != before:
+        if (entry.get("notified"), entry.get("notify_attempts"), entry.get("lookup_failures"), entry.get("next_notify_at")) != before:
             dirty[key] = dict(entry)
-    if dirty and state_file is not None:
+    return sent, dirty
+
+
+def reconcile_pending_alerts(agile: Any, parked: dict[str, dict[str, Any]], state_file: str | Path | None, *, now_ts: float | None = None, ignore_backoff: bool = False) -> int:
+    """Reconcile un-delivered parked AND durable system/breaker alerts even when sprint is paused."""
+    doc_alerts: dict[str, dict[str, Any]] = {}
+    if state_file is not None:
+        with park_state_lock(state_file):
+            doc_alerts = _load_park_doc(state_file)["pending_alerts"]
+    s1, d1 = _reconcile_bucket(agile, parked, now_ts=now_ts, ignore_backoff=ignore_backoff)
+    s2, d2 = _reconcile_bucket(agile, doc_alerts, now_ts=now_ts, ignore_backoff=ignore_backoff)
+    if (d1 or d2) and state_file is not None:
         with park_state_lock(state_file):
             doc = _load_park_doc(state_file)
-            for key, upd in dirty.items():
-                cur = doc["parked"].get(key)
-                if cur is not None and cur.get("occurrence_id") == upd.get("occurrence_id"):
+            for key, upd in d1.items():
+                if key in doc["parked"] and doc["parked"][key].get("occurrence_id") == upd.get("occurrence_id"):
                     doc["parked"][key] = upd
+            for key, upd in d2.items():
+                doc["pending_alerts"][key] = upd
             _save_park_doc(state_file, doc)
-    return sent
+    return s1 + s2
+
+
+def tag_breaker_incident(state_file: str | Path | None, sprint_id: str, story_ids: Iterable[str], incident_id: str) -> None:
+    """Tag ONLY the stories in a specific breaker streak with incident_id."""
+    if state_file is None:
+        return
+    with park_state_lock(state_file):
+        doc = _load_park_doc(state_file)
+        for sid in story_ids:
+            entry = doc["parked"].get(f"{sprint_id}:{sid}")
+            if entry is not None:
+                entry["breaker_incident_id"] = incident_id
+        _save_park_doc(state_file, doc)
 
 
 def park_story_once(
     *, agile: Any, parked: dict[str, dict[str, Any]], state_file: str | Path | None,
     sprint_id: str, story_id: str, reason: str, attempts: int = 0, pr_number: int | None = None,
     review: dict[str, Any] | None = None, detail: str = "", max_detail_chars: int = DEFAULT_MAX_DETAIL_CHARS,
-    breaker_group: bool = False,
+    secrets: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Durably record a parked story with a fresh occurrence ID (short lock) and attempt owner alert (at-least-once)."""
     key = f"{sprint_id}:{story_id}"
     with park_state_lock(state_file):
-        doc = _load_park_doc(state_file) if state_file is not None else {"schema_version": 1, "parked": parked, "release_history": [], "park_counters": {}}
+        doc = _load_park_doc(state_file) if state_file is not None else _empty_doc()
         existing = doc["parked"].get(key)
         if existing is not None:
-            parked[key] = existing
             entry = existing
         else:
             seq = int(doc["park_counters"].get(key) or 0) + 1
             doc["park_counters"][key] = seq
             occ_id = f"{seq}-{uuid.uuid4().hex[:10]}"
-            preview, detail_file = _save_full_detail(state_file, sprint_id, story_id, occ_id, detail, max_detail_chars)
+            preview, detail_file = _save_full_detail(state_file, sprint_id, story_id, occ_id, detail, max_detail_chars, secrets)
             entry = {
                 "sprint_id": sprint_id, "story_id": story_id, "occurrence_id": occ_id,
                 "owner": owner_for_reason(reason, review=review), "reason": str(reason or "story_failed"),
-                "attempts": int(attempts), "pr_number": pr_number, "breaker_group": bool(breaker_group),
+                "attempts": int(attempts), "pr_number": pr_number, "breaker_incident_id": "",
                 "detail_preview": preview, "detail_file": detail_file,
                 "parked_at": datetime.now(UTC).isoformat(), "notified": False,
                 "notify_attempts": 0, "lookup_failures": 0, "next_notify_at": 0.0,
             }
             doc["parked"][key] = entry
-            parked[key] = entry
             _save_park_doc(state_file, doc)
+        parked[key] = entry
     if not entry.get("notified"):
         _attempt_notify_entry(agile, entry, ignore_backoff=True)
         with park_state_lock(state_file):
-            doc = _load_park_doc(state_file) if state_file is not None else {"schema_version": 1, "parked": parked, "release_history": [], "park_counters": {}}
+            doc = _load_park_doc(state_file) if state_file is not None else _empty_doc()
             cur = doc["parked"].get(key)
             if cur is not None and cur.get("occurrence_id") == entry.get("occurrence_id"):
                 doc["parked"][key] = dict(entry)
@@ -461,74 +491,108 @@ def park_story_once(
     return entry
 
 
-def release_parked_story(*, state_file: str | Path, sprint_id: str, story_id: str, released_by: str, reason: str) -> dict[str, Any]:
-    """Owner-bound release removing a story from active parked map; immutable history, never resets review budget."""
-    clean_by, clean_reason = str(released_by or "").strip(), str(reason or "").strip()
-    if not clean_by or not clean_reason:
-        return {"ok": False, "reason": "release_owner_and_reason_required"}
+def _fetch_auth_release_receipt(agile: Any, *, handoff_id: str, ref_id: str, schema: str, allowed_senders: frozenset[str]) -> tuple[dict[str, Any] | None, str, str]:
+    if agile is None or not handoff_id:
+        return None, "", "release_receipt_missing"
+    try:
+        rows = agile.rpc("list_handoffs", recipient=RELEASE_RECIPIENT, ref_id=ref_id, limit=50)
+    except Exception:  # noqa: BLE001
+        return None, "", "release_receipt_unavailable"
+    match = next((r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and str(r.get("id") or "") == handoff_id), None)
+    if match is None:
+        return None, "", "release_receipt_not_found"
+    sender = str(match.get("sender_id") or "").strip()
+    if sender not in allowed_senders:
+        return None, "", f"release_wrong_owner:{sender}"
+    try:
+        obj = json.loads(str(match.get("body") or ""))
+    except ValueError:
+        return None, "", "release_receipt_invalid_json"
+    if not isinstance(obj, dict) or obj.get("schema") != schema or not str(obj.get("reason") or "").strip():
+        return None, "", "release_receipt_bad_payload"
+    return obj, sender, ""
+
+
+def release_parked_story(*, state_file: str | Path, sprint_id: str, story_id: str, agile: Any, handoff_id: str) -> dict[str, Any]:
+    """Release a parked story ONLY via an authenticated Agile receipt from the recorded owner (never typed name)."""
     key = f"{sprint_id}:{story_id}"
     with park_state_lock(state_file):
         doc = _load_park_doc(state_file)
         entry = doc["parked"].get(key)
         if entry is None:
             return {"ok": False, "reason": "parked_story_not_found"}
-        expected_owner = str(entry.get("owner") or "").strip()
-        if expected_owner and clean_by.casefold() != expected_owner.casefold():
-            return {"ok": False, "reason": f"release_wrong_owner:{clean_by}:expected:{expected_owner}"}
+        owner = str(entry.get("owner") or "").strip()
+        allowed = frozenset({"sovworks_architect" if owner == "architect" else owner}) if owner else frozenset()
+        occ = str(entry.get("occurrence_id") or "")
+        obj, sender, err = _fetch_auth_release_receipt(agile, handoff_id=handoff_id, ref_id=f"park-release:{sprint_id}:{story_id}:{occ}", schema=PARK_RELEASE_SCHEMA, allowed_senders=allowed)
+        if obj is None:
+            return {"ok": False, "reason": err}
+        if obj.get("sprint_id") != sprint_id or obj.get("story_id") != story_id or str(obj.get("occurrence_id") or "") != occ:
+            return {"ok": False, "reason": "release_receipt_target_mismatch"}
         doc["parked"].pop(key)
         doc["release_history"].append({
-            "sprint_id": sprint_id, "story_id": story_id, "released_by": clean_by, "reason": clean_reason,
-            "released_at": datetime.now(UTC).isoformat(), "prior_parked_entry": entry, "review_budget_reset": False,
+            "sprint_id": sprint_id, "story_id": story_id, "released_by": sender, "handoff_id": handoff_id,
+            "reason": str(obj["reason"]).strip(), "released_at": datetime.now(UTC).isoformat(),
+            "prior_parked_entry": entry, "review_budget_reset": False,
         })
         _save_park_doc(state_file, doc)
     return {"ok": True, "released": True, "story_id": story_id, "sprint_id": sprint_id, "review_budget_reset": False}
 
 
-def release_breaker_parked(*, state_file: str | Path, sprint_id: str, released_by: str, reason: str) -> dict[str, Any]:
-    """Release all external-failure breaker-parked stories for a sprint with prior attempts recorded in history."""
-    clean_by, clean_reason = str(released_by or "").strip(), str(reason or "").strip()
-    if not clean_by or not clean_reason:
-        return {"ok": False, "reason": "release_owner_and_reason_required"}
+def release_breaker_parked(*, state_file: str | Path, sprint_id: str, incident_id: str, agile: Any, handoff_id: str) -> dict[str, Any]:
+    """Release ONLY stories tagged with exact breaker incident_id via an authenticated owner receipt."""
+    obj, sender, err = _fetch_auth_release_receipt(agile, handoff_id=handoff_id, ref_id=f"breaker-release:{incident_id}", schema=BREAKER_RELEASE_SCHEMA, allowed_senders=BREAKER_RELEASE_OWNERS)
+    if obj is None:
+        return {"ok": False, "reason": err}
+    if obj.get("sprint_id") != sprint_id or obj.get("incident_id") != incident_id:
+        return {"ok": False, "reason": "breaker_receipt_target_mismatch"}
     released: list[str] = []
     with park_state_lock(state_file):
         doc = _load_park_doc(state_file)
+        if any(isinstance(h, dict) and h.get("handoff_id") == handoff_id for h in doc["release_history"]):
+            return {"ok": False, "reason": "release_receipt_already_used"}
         for key in list(doc["parked"]):
             entry = doc["parked"][key]
-            if entry.get("sprint_id") == sprint_id and is_breaker_reason(str(entry.get("reason") or "")):
+            if entry.get("sprint_id") == sprint_id and entry.get("breaker_incident_id") == incident_id:
                 doc["parked"].pop(key)
                 doc["release_history"].append({
-                    "sprint_id": sprint_id, "story_id": entry["story_id"], "released_by": clean_by,
-                    "reason": clean_reason, "released_at": datetime.now(UTC).isoformat(),
-                    "breaker_resume": True, "prior_parked_entry": entry, "review_budget_reset": False,
+                    "sprint_id": sprint_id, "story_id": entry["story_id"], "released_by": sender,
+                    "handoff_id": handoff_id, "incident_id": incident_id, "reason": str(obj["reason"]).strip(),
+                    "released_at": datetime.now(UTC).isoformat(), "breaker_resume": True,
+                    "prior_parked_entry": entry, "review_budget_reset": False,
                 })
                 released.append(str(entry["story_id"]))
         _save_park_doc(state_file, doc)
-    return {"ok": True, "released_stories": released, "review_budget_reset": False}
+    return {"ok": True, "incident_id": incident_id, "released_stories": released, "review_budget_reset": False}
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .http_util import AgileClient, load_token_file
+
     parser = argparse.ArgumentParser(prog="sov-qa-park")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p_st = sub.add_parser("status")
-    p_st.add_argument("--state-file", type=Path, required=True)
+    sub.add_parser("status").add_argument("--state-file", type=Path, required=True)
     for name in ("release", "release-breaker"):
         p = sub.add_parser(name)
         p.add_argument("--state-file", type=Path, required=True)
         p.add_argument("--sprint-id", required=True)
-        if name == "release":
-            p.add_argument("--story-id", required=True)
-        p.add_argument("--released-by", required=True)
-        p.add_argument("--reason", required=True)
+        p.add_argument("--story-id" if name == "release" else "--incident-id", required=True)
+        p.add_argument("--handoff-id", required=True)
+        p.add_argument("--agile-url", default="http://127.0.0.1:18780")
+        p.add_argument("--agile-token-file", required=True)
     args = parser.parse_args(argv)
     if args.cmd == "status":
         res: dict[str, Any] = _load_park_doc(args.state_file)
-    elif args.cmd == "release":
-        res = release_parked_story(state_file=args.state_file, sprint_id=args.sprint_id, story_id=args.story_id, released_by=args.released_by, reason=args.reason)
     else:
-        res = release_breaker_parked(state_file=args.state_file, sprint_id=args.sprint_id, released_by=args.released_by, reason=args.reason)
+        agile = AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url)
+        res = (
+            release_parked_story(state_file=args.state_file, sprint_id=args.sprint_id, story_id=args.story_id, agile=agile, handoff_id=args.handoff_id)
+            if args.cmd == "release"
+            else release_breaker_parked(state_file=args.state_file, sprint_id=args.sprint_id, incident_id=args.incident_id, agile=agile, handoff_id=args.handoff_id)
+        )
     print(json.dumps(res, indent=2))
     return 0 if (args.cmd == "status" or res.get("ok")) else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
