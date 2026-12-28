@@ -183,3 +183,77 @@ class AncestryHoldAdjudicationTests(unittest.TestCase):
             ledger_path=self._ledger("bad_app.json", approved_sha="1" * 40), mirror_root=self.root,
         )
         self.assertEqual((res["ok"], res["reason"]), (False, "prior_round_sha_mismatch"))
+
+    def _make_clean_pair(self, fps: list[str], resolved: list[dict[str, str]]) -> tuple[dict[str, Any], _FakeAgile]:
+        disp, _ = self._disp_agile()
+        disp["resolved_findings"] = resolved
+        receipt = {
+            "schema": "sov-qa.adjudication/1", "verdict": "APPROVE",
+            "repo": "sovereignworks/sov-agent", "pr_number": 109, "task_key": "sovereignworks/sov-agent#109",
+            "no_new_findings": True, "resolved_fingerprints": fps,
+            "head_sha": self.shas["head_sha"], "tree_sha": self.shas["tree_sha"],
+            "base_sha": self.shas["base_sha"], "parent_sha": self.shas["parent_sha"],
+            "expected_prior_round_sha": self.shas["expected_prior_round_sha"],
+            "failed_rebase_head_sha": self.shas["failed_rebase_head_sha"],
+            "allowed_repair_paths": ["a.py", "b.py"],
+        }
+        agile = _FakeAgile([{
+            "id": "handoff-anc-1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
+            "ref_id": _adjudication_ref_id("sovereignworks/sov-agent", 109), "body": json.dumps(receipt),
+        }])
+        return disp, agile
+
+    def test_clean_ancestry_hold_accepts_empty_and_rejects_invented(self) -> None:
+        clean_lp = self._ledger(
+            "clean.json",
+            dissent_history=[{"head_sha": self.shas["expected_prior_round_sha"], "findings": []}],
+            findings=[],
+        )
+        disp, agile = self._make_clean_pair([], [])
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-agent", pr_number=109, disposition=disp,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas, checks=self.green_ci), agile=agile, ledger_path=clean_lp, mirror_root=self.root,
+        )
+        self.assertTrue(res["ok"] and res["approved"], res)
+        self.assertEqual(res["resolved_findings_count"], 0)
+
+        # Invented finding on genuinely clean hold MUST be refused.
+        disp_inv, agile_inv = self._make_clean_pair([self.fp], [{"fingerprint": self.fp, "status": "resolved"}])
+        res_inv = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-agent", pr_number=109, disposition=disp_inv,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas, checks=self.green_ci), agile=agile_inv,
+            ledger_path=self._ledger("clean_inv.json", dissent_history=[{"head_sha": self.shas["expected_prior_round_sha"], "findings": []}], findings=[]),
+            mirror_root=self.root,
+        )
+        self.assertEqual((res_inv["ok"], res_inv["reason"]), (False, "handoff_receipt_findings_mismatch"))
+
+    def test_ancestry_hold_unions_all_finding_sources(self) -> None:
+        f_cur = "Current entry finding."
+        f_dec = "Decision entry finding."
+        lp = self._ledger(
+            "union.json",
+            findings=[f_cur],
+            dissent_history=[{"head_sha": self.shas["expected_prior_round_sha"], "findings": [self.nit]}],
+            architect_decision={
+                "next_owner": "architect", "reason": "approved_head_not_ancestor_of_new_head",
+                "head_sha": self.shas["failed_rebase_head_sha"], "prior_sha": self.shas["expected_prior_round_sha"],
+                "findings": [f_dec], "stop_automatic_calls": True,
+            },
+        )
+        # Omitting f_cur and f_dec MUST be refused.
+        disp_miss, agile_miss = self._make_clean_pair([self.fp], [{"fingerprint": self.fp, "status": "resolved"}])
+        res_miss = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-agent", pr_number=109, disposition=disp_miss,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas, checks=self.green_ci), agile=agile_miss, ledger_path=lp, mirror_root=self.root,
+        )
+        self.assertEqual((res_miss["ok"], res_miss["reason"]), (False, "handoff_receipt_findings_mismatch"))
+
+        # Covering all three distinct findings passes.
+        all_fps = [self.fp, _finding_fingerprint(f_cur), _finding_fingerprint(f_dec)]
+        disp_ok, agile_ok = self._make_clean_pair(all_fps, [{"fingerprint": x, "status": "resolved"} for x in all_fps])
+        res_ok = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-agent", pr_number=109, disposition=disp_ok,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas, checks=self.green_ci), agile=agile_ok, ledger_path=lp, mirror_root=self.root,
+        )
+        self.assertTrue(res_ok["ok"] and res_ok["approved"], res_ok)
+        self.assertEqual(res_ok["resolved_findings_count"], 3)
