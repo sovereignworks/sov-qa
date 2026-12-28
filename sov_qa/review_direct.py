@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -403,6 +404,12 @@ def _record_seat_call_result(
         seat_st.update({"family": rfam, "primary_family": str(seat_st.get("primary_family") or rfam), "tried_families": sorted({*list(seat_st.get("tried_families") or []), rfam})})
     if run.get("id"):
         seat_st["call_id"] = run["id"]
+    err_text = str(run.get("error") or run.get("state") or "")
+    if "idempotency_conflict" in err_text.lower():
+        reason = f"reviewer_idempotency_conflict:{err_text}"
+        seat_st.update({"status": "idempotency_hold", "last_outcome": "idempotency_conflict", "last_error": reason})
+        persist_fn("awaiting_architect_decision")
+        return "idempotency_hold", {"call_id": run.get("id"), "family": rfam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, "idempotency_conflict"
     outcome = _classify_call_outcome(run)
     if outcome == "done":
         st, out = _finalize_seat_done(seat_st, run, used_families, persist_fn)
@@ -413,25 +420,37 @@ def _record_seat_call_result(
         return "pending", None, "pending"
     if outcome == "unavailable" and rfam:
         unavailable_families.add(rfam)
-    seat_st.update({"status": outcome, "last_outcome": outcome, "last_error": str(run.get("error") or run.get("state") or outcome)})
+    seat_st.update({"status": outcome, "last_outcome": outcome, "last_error": err_text or outcome})
     persist_fn()
     return None, None, outcome
+
+
+def _payload_sha256(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _dispatch_seat_attempt(
     *, agent: AgentClient, base_payload: dict, seat_st: dict, sel: dict, mode: str,
     used_families: set[str], unavailable_families: set[str], persist_fn: Callable[..., None],
     retry_backoff_s: float, sleep_fn: Callable[[float], None],
+    idempotency_prefix: str = "",
 ) -> tuple[str | None, dict | None, str]:
     if mode == "retry_same" and retry_backoff_s > 0:
         sleep_fn(retry_backoff_s)
     sfam = str(sel.get("family") or "").strip().lower()
+    attempt_num = int(seat_st.get("attempts") or 0) + 1
+    dispatch_select = dict(sel)
+    req_payload = {**base_payload, "select": dispatch_select}
+    if idempotency_prefix:
+        req_payload["idempotency_key"] = f"{idempotency_prefix}:s{seat_st.get('seat_idx', 0)}:a{attempt_num}"
     seat_st.update({
-        "status": "in_flight", "call_id": None, "attempts": int(seat_st.get("attempts") or 0) + 1,
+        "status": "in_flight", "call_id": None, "attempts": attempt_num,
         "same_family_retries": int(seat_st.get("same_family_retries") or 0) + (1 if mode == "retry_same" else 0),
         "fallback_attempts": int(seat_st.get("fallback_attempts") or 0) + (1 if mode == "fallback" else 0),
         "primary_family": str(seat_st.get("primary_family") or sfam),
         "tried_families": sorted({*list(seat_st.get("tried_families") or []), *([sfam] if sfam else [])}),
+        "dispatch_select": dispatch_select,
+        "dispatch_payload_sha256": _payload_sha256(req_payload),
     })
     persist_fn()
 
@@ -439,7 +458,7 @@ def _dispatch_seat_attempt(
         seat_st["call_id"] = cid
         persist_fn("pending_seat_recovery")
 
-    run = _invoke_agent_safe(agent, {**base_payload, "select": sel}, on_call_created=_on_created)
+    run = _invoke_agent_safe(agent, req_payload, on_call_created=_on_created)
     return _record_seat_call_result(seat_st, run, sfam, used_families, unavailable_families, persist_fn)
 
 
@@ -450,14 +469,67 @@ def _exhausted_seat_dict(seat_idx: int, seat_st: dict, persist_fn: Callable[...,
     return {"call_id": seat_st.get("call_id"), "family": seat_st.get("family", ""), "verdict": "INFRA_ERROR", "summary": reason, "findings": [f"Seat {seat_idx + 1} infra/routing fault: {reason}"]}
 
 
+def _replay_inflight_no_call_id(
+    *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict,
+    primary_alias: str | None, used_families: set[str], unavailable_families: set[str],
+    persist_fn: Callable[..., None], idempotency_prefix: str,
+) -> tuple[str | None, dict | None, str]:
+    _ = primary_alias
+    stored_sel = seat_st.get("dispatch_select")
+    stored_sha = str(seat_st.get("dispatch_payload_sha256") or "")
+    if not isinstance(stored_sel, dict) or not stored_sha:
+        reason = "idempotency_replay_missing_dispatch_record"
+        seat_st.update({"status": "idempotency_hold", "last_outcome": reason, "last_error": reason})
+        persist_fn("awaiting_architect_decision")
+        return "idempotency_hold", {"call_id": None, "family": "", "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
+    sel = dict(stored_sel)
+    fam = str(sel.get("family") or "").strip().lower()
+    req_payload = {
+        **base_payload,
+        "select": sel,
+        "idempotency_key": f"{idempotency_prefix}:s{seat_idx}:a{int(seat_st.get('attempts') or 1)}",
+    }
+    if _payload_sha256(req_payload) != stored_sha:
+        reason = "idempotency_replay_payload_mismatch"
+        seat_st.update({"status": "idempotency_hold", "last_outcome": reason, "last_error": reason})
+        persist_fn("awaiting_architect_decision")
+        return "idempotency_hold", {"call_id": None, "family": fam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
+
+    def _on_created(cid: str) -> None:
+        seat_st["call_id"] = cid
+        persist_fn("pending_seat_recovery")
+
+    run = _invoke_agent_safe(agent, req_payload, on_call_created=_on_created)
+    return _record_seat_call_result(seat_st, run, fam, used_families, unavailable_families, persist_fn)
+
+
+def _idempotency_hold_tuple(seat_st: dict) -> tuple[str, dict]:
+    reason = str(seat_st.get("last_outcome") or seat_st.get("last_error") or "idempotency_hold")
+    return "idempotency_hold", {
+        "call_id": seat_st.get("call_id"), "family": str(seat_st.get("family") or ""),
+        "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason],
+    }
+
+
 def _recover_or_run_seat(
     *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict, primary_alias: str | None,
     used_families: set[str], unavailable_families: set[str], candidate_families: tuple[str, ...],
     persist_fn: Callable[..., None], retry_backoff_s: float, sleep_fn: Callable[[float], None],
+    idempotency_prefix: str = "",
 ) -> tuple[str, dict | None]:
     last_outcome = str(seat_st.get("last_outcome") or "")
+    if seat_st.get("status") == "idempotency_hold":
+        return _idempotency_hold_tuple(seat_st)
     if seat_st.get("status") == "in_flight":
-        done_st, done_out, last_outcome = _reconcile_inflight_seat(agent, seat_st, used_families, unavailable_families, persist_fn)
+        if seat_st.get("call_id") is None and idempotency_prefix and int(seat_st.get("attempts") or 0) >= 1:
+            done_st, done_out, last_outcome = _replay_inflight_no_call_id(
+                agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st,
+                primary_alias=primary_alias, used_families=used_families,
+                unavailable_families=unavailable_families, persist_fn=persist_fn,
+                idempotency_prefix=idempotency_prefix,
+            )
+        else:
+            done_st, done_out, last_outcome = _reconcile_inflight_seat(agent, seat_st, used_families, unavailable_families, persist_fn)
         if done_st is not None:
             return done_st, done_out
     for _ in range(3):
@@ -470,7 +542,7 @@ def _recover_or_run_seat(
         done_st, done_out, last_outcome = _dispatch_seat_attempt(
             agent=agent, base_payload=base_payload, seat_st=seat_st, sel=sel, mode=mode,
             used_families=used_families, unavailable_families=unavailable_families, persist_fn=persist_fn,
-            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn, idempotency_prefix=idempotency_prefix,
         )
         if done_st is not None:
             return done_st, done_out
@@ -485,11 +557,18 @@ def _init_recovery_map(existing_recovery: dict | None, binding: dict, author_fam
     return rec, seat_map, used
 
 
+def _idem_prefix(binding: dict, release_generation: int) -> str:
+    if not binding.get("pr_key"):
+        return ""
+    gen_suffix = f":g{release_generation}" if release_generation > 0 else ""
+    return f"review:{binding['pr_key']}:{binding['head_sha']}:r{binding['round_number']}{gen_suffix}"
+
+
 def _run_review_seats_durable(
     *, agent: AgentClient, full_repo: str, short: str, head_sha: str, prompt: str, author_family: str,
     needed: int, has_workspace: bool, primary_alias: str | None, candidate_families: tuple[str, ...],
     binding: dict, existing_recovery: dict | None, persist_recovery: Callable[[dict, str], None],
-    retry_backoff_s: float, sleep_fn: Callable[[float], None],
+    retry_backoff_s: float, sleep_fn: Callable[[float], None], release_generation: int = 0,
 ) -> tuple[list[dict], str, list[str]]:
     if existing_recovery is not None and existing_recovery.get("binding") != binding:
         return [], "binding_mismatch", []
@@ -500,6 +579,7 @@ def _run_review_seats_durable(
         "exclude_family": author_family, "target_repo": full_repo, "timeout_s": 300, "wait_s": 60,
         **({"workspace_repo": short, "workspace_ref": head_sha} if has_workspace else {}),
     }
+    idem_prefix = _idem_prefix(binding, release_generation)
     seats: list[dict] = []
     for seat_idx in range(needed):
         seat_st = seat_map.setdefault(str(seat_idx), {"seat_idx": seat_idx, "status": "new", "attempts": 0, "same_family_retries": 0, "fallback_attempts": 0, "tried_families": []})
@@ -510,6 +590,7 @@ def _run_review_seats_durable(
             agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st, primary_alias=primary_alias,
             used_families=used_families, unavailable_families=unavailable_families, candidate_families=candidate_families,
             persist_fn=lambda st="in_progress": persist_recovery(rec, st), retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+            idempotency_prefix=idem_prefix,
         )
         if state == "completed" and seat_out is not None:
             seats.append(seat_out)
@@ -911,6 +992,20 @@ def _handle_seat_recovery_outcome(
             "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha, "author_family": clean_author,
             "pending_call_ids": pending_ids, "seats": seats,
         }
+    if seat_status == "idempotency_hold":
+        hold_reason = str((seats[-1].get("summary") if seats else "") or "idempotency_hold").split(":", 1)[0]
+        dec = _build_architect_decision(
+            reason=hold_reason, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+            findings=[f for s in seats for f in (s.get("findings") or [])],
+            dissent=list(prev.get("dissent_history") or []),
+        )
+        _persist_escalation(ledger_file, task_key, pr_key, prev, dec)
+        return {
+            **_retryable_result(hold_reason, full_repo, pr_number, head_sha, clean_author, seats),
+            "retryable": False, "stop_automatic_calls": True,
+            "escalate_to_architect": True, "next_owner": "architect", "architect_decision": dec,
+        }
     if seat_status == "routing_fault" and not any(s.get("verdict") == "CHANGES_REQUESTED" for s in seats):
         return _record_retryable(ledger_file, task_key, pr_key, prev, head_sha, "reviewer_infra_failure", full_repo, pr_number, clean_author, seats)
     if seat_status not in ("exhausted", "routing_fault"):
@@ -1119,6 +1214,7 @@ def _run_direct_pr_round(
             prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, seat_recovery=rec, status=st,
         ),
         retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+        release_generation=len(prev.get("seat_release_history") or []),
     )
     if (rec_early := _handle_seat_recovery_outcome(
         seat_status, ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
@@ -1248,6 +1344,93 @@ def review_direct_pr(
         )
 
 
+_SAFE_PR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]{1,8}$")
+_SAFE_TASK_KEY_RE = re.compile(r"^[A-Za-z0-9._:/#-]{1,128}$")
+_SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SAFE_VERDICTS = frozenset({"APPROVE", "CHANGES_REQUESTED", "INFRA_ERROR", "HOLD", "PENDING", "SKIP"})
+_SAFE_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "meta", "cursor", "muse", "local", ""})
+
+
+def _stable_code(raw: object) -> str:
+    head = str(raw or "").strip().lower().split(":", 1)[0]
+    return head if _SAFE_CODE_RE.fullmatch(head) else ("unspecified" if head else "")
+
+
+def _safe_cli_seats(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        fam = str(s.get("family") or "").strip().lower()
+        verd = str(s.get("verdict") or "").strip().upper()
+        out.append({"family": fam if fam in _SAFE_FAMILIES else "other", "verdict": verd if verd in _SAFE_VERDICTS else "UNKNOWN"})
+    return out
+
+
+def _safe_cli_pending_ids(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [cid for p in raw if isinstance(p, str) and _SAFE_ID_RE.fullmatch(cid := p.strip())]
+
+
+def _safe_sha40(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    return val if (len(val) == 40 and all(c in "0123456789abcdef" for c in val)) else ""
+
+
+def _safe_architect_decision(raw_dec: object) -> dict | None:
+    if not isinstance(raw_dec, dict):
+        return None
+    tk = str(raw_dec.get("task_key") or "").strip()
+    safe_tk = tk if _SAFE_TASK_KEY_RE.fullmatch(tk) else ("unreadable" if tk else "")
+    pk = str(raw_dec.get("pr_key") or "").strip()
+    prior = _safe_sha40(raw_dec.get("prior_sha"))
+    findings = raw_dec.get("findings")
+    return {
+        "next_owner": "architect" if str(raw_dec.get("next_owner") or "") == "architect" else "operator",
+        "reason": _stable_code(raw_dec.get("reason")),
+        "stop_automatic_calls": bool(raw_dec.get("stop_automatic_calls")),
+        "task_key": safe_tk,
+        "pr_key": pk if _SAFE_PR_KEY_RE.fullmatch(pk) else "",
+        "head_sha": _safe_sha40(raw_dec.get("head_sha")),
+        "prior_sha": prior or None,
+        "round_number": int(raw_dec["round_number"]) if type(raw_dec.get("round_number")) is int else None,
+        "max_rounds": int(raw_dec["max_rounds"]) if type(raw_dec.get("max_rounds")) is int else None,
+        "findings_count": len(findings) if isinstance(findings, list) else 0,
+        "details_source": "review_ledger",
+    }
+
+
+def _safe_cli_summary(result: dict) -> dict:
+    """Stable-code scalar summary for CLI stdout (consumer: sov_qa/routine_pr.py); never prints raw errors or tokens."""
+    repo_val = str(result.get("repo") or "").strip()
+    out: dict = {
+        "ok": bool(result.get("ok")),
+        "approved": bool(result.get("approved")),
+        "retryable": bool(result.get("retryable")),
+        "stop_automatic_calls": bool(result.get("stop_automatic_calls")),
+        "escalate_to_architect": bool(result.get("escalate_to_architect")),
+        "reason": _stable_code(result.get("reason")),
+        "repo": repo_val if _SAFE_REPO_RE.fullmatch(repo_val) else "",
+        "pr_number": int(result["pr_number"]) if type(result.get("pr_number")) is int else None,
+        "head_sha": _safe_sha40(result.get("head_sha")),
+        "round_number": int(result["round_number"]) if type(result.get("round_number")) is int else None,
+        "check_id": int(result["check_id"]) if type(result.get("check_id")) is int else None,
+        "seats": _safe_cli_seats(result.get("seats")),
+    }
+    pending_ids = _safe_cli_pending_ids(result.get("pending_call_ids"))
+    if pending_ids:
+        out["pending_call_ids"] = pending_ids
+    safe_dec = _safe_architect_decision(result.get("architect_decision"))
+    if safe_dec is not None:
+        out["architect_decision"] = safe_dec
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review-direct")
     for flag, kw in (
@@ -1289,7 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
         agile=agile_client,
         trusted_origin_author=args.origin_author,
     )
-    print(json.dumps(result, indent=2))
+    print(json.dumps(_safe_cli_summary(result), indent=2))
     return 0 if result.get("approved") else (2 if result.get("retryable") else 1)
 
 

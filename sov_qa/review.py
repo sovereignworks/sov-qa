@@ -804,6 +804,8 @@ def _persist_seat_recovery(
     status: str = "in_progress",
 ) -> None:
     """Persist per-seat verdicts, call IDs, attempts, and binding durably across restarts."""
+    now_iso = datetime.now(UTC).isoformat()
+    round_started_at = prev.get("round_started_at") if int(prev.get("in_progress_round") or 0) == round_number else None
     entry = {
         **prev,
         "task_key": task_key,
@@ -815,7 +817,8 @@ def _persist_seat_recovery(
         "in_progress_prior_sha": prior_sha,
         "max_rounds": max_rounds,
         "seat_recovery": seat_recovery,
-        "updated_at": datetime.now(UTC).isoformat(),
+        "round_started_at": round_started_at or now_iso,
+        "updated_at": now_iso,
     }
     _write_round_ledger(ledger_file, task_key, pr_key, entry)
 
@@ -843,12 +846,15 @@ def _persist_escalation(
         return
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
+        cur = _load_task_entry(ledger, task_key, pr_key)
         entry = {
-            **_load_task_entry(ledger, task_key, pr_key),
+            **cur,
             **prev,
             "status": "awaiting_architect_decision",
             "architect_decision": decision,
         }
+        if isinstance(cur.get("seat_recovery"), dict):
+            entry["seat_recovery"] = cur["seat_recovery"]
         _store_aliased_entry(ledger, task_key, pr_key, entry)
         _save_ledger(ledger_file, ledger)
 

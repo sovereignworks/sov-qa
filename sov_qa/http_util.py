@@ -269,6 +269,7 @@ class GitHubClient:
                 "id": int(item.get("id") or 0), "name": str(item.get("name") or ""),
                 "status": str(item.get("status") or ""), "conclusion": item.get("conclusion"),
                 "app_id": (item.get("app") or {}).get("id"), "completed_at": str(item.get("completed_at") or ""),
+                "head_sha": str(item.get("head_sha") or ""),
                 "output_summary": str((item.get("output") or {}).get("summary") or ""),
             }
             for item in (data if isinstance(data, dict) else {}).get("check_runs", [])
@@ -413,6 +414,27 @@ class AgentClient:
         validate_call_id(call_id)
         _, data, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}/attestation", token=self.token, timeout_s=15.0)
         return dict(data or {})
+
+    def list_runs_metadata(
+        self,
+        *,
+        caller: str,
+        repo: str,
+        window_start_ts: float,
+        window_end_ts: float,
+        limit: int | None = None,
+    ) -> dict:
+        params: dict[str, Any] = {
+            "caller": caller,
+            "repo": repo,
+            "window_start_ts": repr(float(window_start_ts)),
+            "window_end_ts": repr(float(window_end_ts)),
+        }
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        qs = urllib.parse.urlencode(params)
+        _, data, _ = http_json("GET", f"{self.base_url}/v1/runs/metadata?{qs}", token=self.token, timeout_s=15.0)
+        return dict(data or {}) if isinstance(data, dict) else {}
 
 
 class AgileClient:

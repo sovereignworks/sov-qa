@@ -59,6 +59,7 @@ TRUSTED_REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
     "sovereignworks/sov-qa": ("gate-guard", "test"),
     "sovereignworks/sov-agent": ("test-pg17",),
     "sovereignworks/sov-canary": ("test",),
+    "sovereignworks/sov-shell": ("test",),
 }
 _HEX64_CHARS = frozenset("0123456789abcdef")
 
@@ -555,14 +556,48 @@ def _find_replay_record(prev: dict[str, Any], parsed: dict[str, Any]) -> tuple[d
     return None, None
 
 
-def _resolve_origin_author(prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str) -> str:
+def _confirm_origin_pair(pr_login: str, trusted: str, op_origin: str) -> tuple[str, str | None]:
+    tp = resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
+    if not tp:
+        return "", "author_identity_missing"
+    if op_origin:
+        op_p = resolve_actual_author_principal(pr_login, trusted_origin_author=op_origin)
+        if not op_p or op_p.lower() != tp.lower():
+            return "", "author_identity_conflict"
+    return tp, None
+
+
+def _resolve_origin_author(
+    prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str,
+) -> tuple[str, str | None]:
     pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
-    trusted = str(trusted_origin_author or prev.get("trusted_origin_author") or prev.get("author_login") or "").strip()
-    return resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
+    op_origin = str(trusted_origin_author or "").strip()
+    ledger_origin = str(prev.get("trusted_origin_author") or prev.get("author_login") or "").strip()
+    if ledger_origin:
+        return _confirm_origin_pair(pr_login, ledger_origin, op_origin)
+    direct = resolve_actual_author_principal(pr_login, trusted_origin_author="")
+    if direct:
+        return _confirm_origin_pair(pr_login, direct, op_origin)
+    # Never accept an unchecked operator claim when neither ledger nor GitHub login proves origin.
+    return "", "author_identity_missing"
+
+
+def _check_origin_and_self(
+    prev: dict[str, Any], parsed: dict[str, Any], pr: dict[str, Any] | None,
+    trusted_origin_author: str,
+) -> str | None:
+    origin, origin_err = _resolve_origin_author(prev, pr, trusted_origin_author)
+    if origin_err or not origin:
+        return origin_err or "author_identity_missing"
+    adj = parsed["adjudicator"].lower()
+    if origin.lower() == adj or (origin.lower() in ADJUDICATOR_ALIASES and adj in ADJUDICATOR_ALIASES):
+        return "self_adjudication_forbidden"
+    return None
 
 
 def _check_replay_or_hold(
-    prev: dict[str, Any], parsed: dict[str, Any], *, pr: dict[str, Any] | None = None, trusted_origin_author: str = "",
+    prev: dict[str, Any], parsed: dict[str, Any], *, pr: dict[str, Any] | None = None,
+    trusted_origin_author: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     replay, rep_err = _find_replay_record(prev, parsed)
     if replay is not None or rep_err is not None:
@@ -581,12 +616,8 @@ def _check_replay_or_hold(
         return None, "prior_round_sha_mismatch"
     if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
         return None, "parent_prior_sha_mismatch"
-    origin = _resolve_origin_author(prev, pr, trusted_origin_author)
-    if not origin:
-        return None, "author_identity_missing"
-    adj = parsed["adjudicator"].lower()
-    if origin.lower() == adj or (origin.lower() in ADJUDICATOR_ALIASES and adj in ADJUDICATOR_ALIASES):
-        return None, "self_adjudication_forbidden"
+    if (auth_err := _check_origin_and_self(prev, parsed, pr, trusted_origin_author)) is not None:
+        return None, auth_err
     return None, None
 
 
@@ -819,6 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger-file", default=str(DEFAULT_REVIEW_LEDGER_PATH))
     parser.add_argument("--mirror-root", default="/var/lib/sovworks/mirrors")
     parser.add_argument("--task-key", default=None)
+    parser.add_argument("--origin-author", default="")
     args = parser.parse_args(argv)
     disp = json.loads(Path(args.disposition_file).read_text(encoding="utf-8"))
     gh_tok = load_token_file(args.github_token_file)
@@ -828,7 +860,8 @@ def main(argv: list[str] | None = None) -> int:
         enrolled=_load_enrolled_repos(args.enrolled_repos),
         gh=GitHubClient(gh_tok, api_base=args.github_api),
         agile=AgileClient(agile_tok, base_url=args.agile_url),
-        ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root), task_key=args.task_key,
+        ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root),
+        task_key=args.task_key, trusted_origin_author=args.origin_author,
     )
     approved = bool(res.get("ok") and res.get("approved"))
     print("adjudication_approved" if approved else "adjudication_rejected")
