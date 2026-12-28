@@ -51,7 +51,7 @@ RECEIPT_KEYS = frozenset({
     "head_sha", "tree_sha", "base_sha", "parent_sha",
     "expected_prior_round_sha", "no_new_findings", "resolved_fingerprints",
 })
-OPTIONAL_RECEIPT_KEYS = frozenset({"test_evidence", "paired_dissents", "allowed_repair_paths", "author_family"})
+OPTIONAL_RECEIPT_KEYS = frozenset({"test_evidence", "paired_dissents", "allowed_repair_paths", "author_family", "failed_rebase_head_sha"})
 CANONICAL_FAMILIES = frozenset({"google", "anthropic", "openai", "xai", "meta"})
 VALID_VERDICTS = frozenset({"APPROVE", "CHANGES_REQUESTED"})
 HOLD_LABELS = frozenset({"hold", "do-not-merge", "wip", "needs-human-decision", "blocked"})
@@ -144,7 +144,7 @@ def _validate_disposition_shape(disp: Any) -> tuple[dict[str, Any] | None, str |
         "resolved_findings": resolved, "test_evidence": dict(disp["test_evidence"]),
         "ci_required_checks": list(req_checks) if isinstance(req_checks, list) else [],
     }
-    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family", "failed_rebase_head_sha"):
         if opt in disp:
             out[opt] = disp[opt]
     return out, None
@@ -207,7 +207,7 @@ def _verify_receipt_fields(obj: dict[str, Any], full_repo: str, pr_number: int, 
     for field in ("head_sha", "tree_sha", "base_sha", "parent_sha", "expected_prior_round_sha"):
         if obj[field] != parsed[field]:
             return f"handoff_body_ref_mismatch:{field}"
-    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family", "failed_rebase_head_sha"):
         if (opt in obj or opt in parsed) and (opt not in obj or opt not in parsed or obj[opt] != parsed[opt]):
             return f"handoff_receipt_{opt}_mismatch"
     return _verify_receipt_test_evidence(obj, parsed, full_repo)
@@ -582,10 +582,30 @@ def _verify_seat_recovery_scope(mirror_dir: Path, policy_paths: set[str], parsed
     return err if (err is not None or not policy_paths) else _verify_changed_paths(mirror_dir, prior_sha, head_sha, policy_paths)
 
 
+def _is_ancestry_hold(prev: dict[str, Any]) -> bool:
+    dec = prev.get("architect_decision")
+    return isinstance(dec, dict) and dec.get("reason") == "approved_head_not_ancestor_of_new_head"
+
+
+def _verify_ancestry_hold_scope(mirror_dir: Path, parsed: dict[str, Any]) -> str | None:
+    raw_allowed = parsed.get("allowed_repair_paths")
+    allowed = {str(p).strip() for p in raw_allowed if isinstance(p, str) and p.strip()} if isinstance(raw_allowed, list) else set()
+    if not allowed:
+        return "allowed_repair_paths_missing"
+    prior_sha, head_sha = parsed["expected_prior_round_sha"], parsed["head_sha"]
+    if _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha).returncode != 0:
+        return "prior_round_not_ancestor"
+    if _git_mirror(mirror_dir, "merge-base", "--is-ancestor", parsed["base_sha"], head_sha).returncode != 0:
+        return "base_sha_not_ancestor"
+    return _verify_changed_paths(mirror_dir, parsed["parent_sha"], head_sha, allowed) or _verify_changed_paths(mirror_dir, parsed["base_sha"], head_sha, allowed)
+
+
 def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
     policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
     if _is_seat_recovery_hold(prev):
         return _verify_seat_recovery_scope(mirror_dir, policy_paths, parsed)
+    if _is_ancestry_hold(prev):
+        return _verify_ancestry_hold_scope(mirror_dir, parsed)
     prior_sha, head_sha = parsed["expected_prior_round_sha"], parsed["head_sha"]
     if _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha).returncode != 0:
         return "prior_round_not_ancestor"
@@ -685,6 +705,20 @@ def _resolve_origin_author(prev: dict[str, Any], pr: dict[str, Any] | None, trus
     return resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
 
 
+def _check_ancestry_hold_refs(prev: dict[str, Any], dec: dict[str, Any], parsed: dict[str, Any]) -> str | None:
+    if "in_progress_head_sha" in prev:
+        return "review_in_progress"
+    approved = str(prev.get("approved_sha") or "").strip().lower()
+    prior = parsed["expected_prior_round_sha"]
+    if not approved or approved != prior or str(prev.get("last_reviewed_sha") or "").strip().lower() != prior:
+        return "prior_round_sha_mismatch"
+    failed_rebase = str(parsed.get("failed_rebase_head_sha") or "").strip().lower()
+    dec_head = str(dec.get("head_sha") or "").strip().lower()
+    if not failed_rebase or not dec_head or failed_rebase != dec_head:
+        return "failed_rebase_head_mismatch"
+    return None
+
+
 def _check_hold_refs(prev: dict[str, Any], dec: dict[str, Any], reason: str, parsed: dict[str, Any]) -> str | None:
     if "reserved_at" in prev:
         return "review_in_progress"
@@ -694,6 +728,8 @@ def _check_hold_refs(prev: dict[str, Any], dec: dict[str, Any], reason: str, par
             return "prior_round_sha_mismatch"
         in_prog = str(prev.get("in_progress_head_sha") or "").strip().lower()
         return "review_in_progress" if (in_prog and in_prog != parsed["expected_prior_round_sha"]) else None
+    if reason == "approved_head_not_ancestor_of_new_head":
+        return _check_ancestry_hold_refs(prev, dec, parsed)
     if "in_progress_head_sha" in prev:
         return "review_in_progress"
     if str(prev.get("last_reviewed_sha") or "").strip().lower() != parsed["expected_prior_round_sha"]:
@@ -713,7 +749,7 @@ def _check_replay_or_hold(
         return None, f"ledger_status_ineligible:{prev.get('status')}"
     dec = prev.get("architect_decision")
     reason = dec.get("reason") if isinstance(dec, dict) else None
-    if not isinstance(dec, dict) or reason not in {"round_2_needs_more_work", "seat_recovery_exhausted"}:
+    if not isinstance(dec, dict) or reason not in {"round_2_needs_more_work", "seat_recovery_exhausted", "approved_head_not_ancestor_of_new_head"}:
         return None, f"ledger_hold_ineligible:{reason}"
     if (ref_err := _check_hold_refs(prev, dec, str(reason), parsed)) is not None:
         return None, ref_err
@@ -832,7 +868,7 @@ def _persist_adjudication(
         "resolved_fingerprints": resolved_fps, "test_evidence": parsed["test_evidence"],
         "proof_sha256": proof_sha, "check_run_id": check_id, "model_calls": 0,
     }
-    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family", "failed_rebase_head_sha"):
         if opt in parsed:
             record[opt] = parsed[opt]
     if paired_calls_verified:
