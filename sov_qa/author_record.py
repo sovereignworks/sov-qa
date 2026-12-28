@@ -69,6 +69,17 @@ def _check_author_envelope(row: dict[str, Any], repo_slug: str, pr_number: int) 
     return sender, ""
 
 
+def _validate_run_fields(obj: dict[str, Any], sender: str) -> tuple[str, str, str]:
+    call_id = str(obj.get("call_id") or "").strip()
+    lane = str(obj.get("lane") or "").strip()
+    if not call_id or not lane:
+        return "", "", "author_record_missing_run_fields"
+    claimed = str(obj.get("origin_principal") or "").strip()
+    if claimed and claimed.casefold() != sender.casefold():
+        return "", "", "author_record_principal_mismatch"
+    return call_id, lane, ""
+
+
 def _parse_author_payload(
     raw_body: Any, sender: str, repo_slug: str, pr_number: int, head_sha: str,
 ) -> tuple[dict[str, str] | None, str]:
@@ -83,13 +94,9 @@ def _parse_author_payload(
     rec_sha = str(obj.get("head_sha") or "").strip().lower()
     if not _HEX40_RE.fullmatch(rec_sha) or rec_sha != head_sha:
         return None, "author_record_head_sha_mismatch"
-    call_id = str(obj.get("call_id") or "").strip()
-    lane = str(obj.get("lane") or "").strip()
-    if not call_id or not lane:
-        return None, "author_record_missing_run_fields"
-    claimed = str(obj.get("origin_principal") or "").strip()
-    if claimed and claimed.casefold() != sender.casefold():
-        return None, "author_record_principal_mismatch"
+    call_id, lane, run_err = _validate_run_fields(obj, sender)
+    if run_err:
+        return None, run_err
     return {
         "principal": GITHUB_LOGIN_TO_PRINCIPAL.get(sender.casefold(), sender),
         "sender_id": sender,
