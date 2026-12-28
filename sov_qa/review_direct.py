@@ -1249,6 +1249,7 @@ def review_direct_pr(
         )
 
 
+_SAFE_PR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]{1,8}$")
 _SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -1285,6 +1286,28 @@ def _safe_sha40(raw: object) -> str:
     return val if (len(val) == 40 and all(c in "0123456789abcdef" for c in val)) else ""
 
 
+def _safe_architect_decision(raw_dec: object) -> dict | None:
+    if not isinstance(raw_dec, dict):
+        return None
+    tk = str(raw_dec.get("task_key") or "").strip()
+    pk = str(raw_dec.get("pr_key") or "").strip()
+    prior = _safe_sha40(raw_dec.get("prior_sha"))
+    findings = raw_dec.get("findings")
+    return {
+        "next_owner": "architect" if str(raw_dec.get("next_owner") or "") == "architect" else "operator",
+        "reason": _stable_code(raw_dec.get("reason")),
+        "stop_automatic_calls": bool(raw_dec.get("stop_automatic_calls")),
+        "task_key": tk if _SAFE_ID_RE.fullmatch(tk) else "",
+        "pr_key": pk if _SAFE_PR_KEY_RE.fullmatch(pk) else "",
+        "head_sha": _safe_sha40(raw_dec.get("head_sha")),
+        "prior_sha": prior or None,
+        "round_number": int(raw_dec["round_number"]) if type(raw_dec.get("round_number")) is int else None,
+        "max_rounds": int(raw_dec["max_rounds"]) if type(raw_dec.get("max_rounds")) is int else None,
+        "findings_count": len(findings) if isinstance(findings, list) else 0,
+        "details_source": "review_ledger",
+    }
+
+
 def _safe_cli_summary(result: dict) -> dict:
     """Stable-code scalar summary for CLI stdout (consumer: sov_qa/routine_pr.py); never prints raw errors or tokens."""
     repo_val = str(result.get("repo") or "").strip()
@@ -1305,13 +1328,9 @@ def _safe_cli_summary(result: dict) -> dict:
     pending_ids = _safe_cli_pending_ids(result.get("pending_call_ids"))
     if pending_ids:
         out["pending_call_ids"] = pending_ids
-    raw_dec = result.get("architect_decision")
-    if isinstance(raw_dec, dict):
-        out["architect_decision"] = {
-            "next_owner": "architect" if str(raw_dec.get("next_owner") or "") == "architect" else "operator",
-            "reason": _stable_code(raw_dec.get("reason")),
-            "stop_automatic_calls": bool(raw_dec.get("stop_automatic_calls")),
-        }
+    safe_dec = _safe_architect_decision(result.get("architect_decision"))
+    if safe_dec is not None:
+        out["architect_decision"] = safe_dec
     return out
 
 

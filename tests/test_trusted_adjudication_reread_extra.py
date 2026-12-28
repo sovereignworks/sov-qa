@@ -227,16 +227,27 @@ class TestTrustedAdjudicationRereadExtra(unittest.TestCase):
             self.assertEqual((cid, proof, err), (77, {"ok": True}, ""))
 
     def test_cli_safe_summary_strips_secrets_and_preserves_exit_codes(self) -> None:
+        from sov_qa import routine_pr as rp
+
         secret = "Bearer SUPER_SECRET_TOKEN_12345"
         cases = (
             (0, {"ok": True, "approved": True, "repo": "sovereignworks/sov-qa", "pr_number": 134, "head_sha": "a" * 40, "round_number": 1, "check_id": 99, "reason": f"ok:{secret}", "seats": [{"family": "openai", "verdict": "APPROVE", "summary": secret}], "detail": secret}),
             (2, {"ok": False, "approved": False, "retryable": True, "reason": f"reviewer_infra_failed:{secret}", "pending_call_ids": ["call-1", f"bad {secret}"], "seats": []}),
-            (1, {"ok": False, "approved": False, "retryable": False, "stop_automatic_calls": True, "escalate_to_architect": True, "reason": f"seat_recovery_exhausted:{secret}", "architect_decision": {"next_owner": "architect", "reason": f"seat_recovery_exhausted:{secret}", "stop_automatic_calls": True, "findings": [secret]}}),
+            (1, {
+                "ok": False, "approved": False, "retryable": False, "stop_automatic_calls": True, "escalate_to_architect": True,
+                "reason": f"seat_recovery_exhausted:{secret}",
+                "architect_decision": {
+                    "next_owner": "architect", "reason": f"seat_recovery_exhausted:{secret}", "stop_automatic_calls": True,
+                    "task_key": "sov-qa:pr134:fix", "pr_key": "sovereignworks/sov-qa#134",
+                    "head_sha": "a" * 40, "prior_sha": "b" * 40, "round_number": 2, "max_rounds": 2,
+                    "findings": [secret, "f2"],
+                },
+            }),
         )
         for expected_rc, payload in cases:
             with (
                 self.subTest(rc=expected_rc),
-                patch("sov_qa.policy.load_enrolled_repos", return_value={}),
+                patch.object(rd, "load_direct_review_repos", return_value={}),
                 patch.object(rd, "load_token_file", return_value="tok"),
                 patch.object(rd, "review_direct_pr", return_value=payload),
             ):
@@ -252,7 +263,19 @@ class TestTrustedAdjudicationRereadExtra(unittest.TestCase):
                     self.assertEqual(parsed["pending_call_ids"], ["call-1"])
                 if expected_rc == 1:
                     self.assertTrue(parsed["stop_automatic_calls"] and parsed["escalate_to_architect"])
-                    self.assertEqual(parsed["architect_decision"]["reason"], "seat_recovery_exhausted")
+                    dec = parsed["architect_decision"]
+                    self.assertEqual(
+                        (dec["reason"], dec["task_key"], dec["pr_key"], dec["head_sha"], dec["prior_sha"], dec["round_number"], dec["max_rounds"], dec["findings_count"], dec["details_source"]),
+                        ("seat_recovery_exhausted", "sov-qa:pr134:fix", "sovereignworks/sov-qa#134", "a" * 40, "b" * 40, 2, 2, 2, "review_ledger"),
+                    )
+                    routed: list[dict[str, Any]] = []
+                    state: dict[str, Any] = {"routed": {}}
+                    target = rp.RoutinePRTarget(repo="sovereignworks/sov-qa", pr_number=134, author_family="google", required_ci_checks=())
+                    rp._route_architect_stop(state, routed.append, target, "sovereignworks/sov-qa", "a" * 40, "sov-qa:pr134:fix", parsed)
+                    self.assertEqual(len(routed), 1)
+                    self.assertEqual(state["architect_hold"]["architect_decision"]["findings_count"], 2)
+                    self.assertEqual(state["architect_hold"]["architect_decision"]["details_source"], "review_ledger")
+                    self.assertNotIn("SUPER_SECRET_TOKEN_12345", json.dumps(routed[0]))
 
 
 if __name__ == "__main__":
