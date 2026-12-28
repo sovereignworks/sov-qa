@@ -351,13 +351,26 @@ def _already_posted_ref(agile: Any, recipient: str, ref_id: str) -> bool | None:
     return any(isinstance(r, dict) and str(r.get("ref_id") or "") == ref_id for r in rows) if isinstance(rows, list) else None
 
 
+def _park_alert_payload(entry: dict[str, Any]) -> tuple[str, str, str]:
+    owner = entry.get("owner")
+    recipient = str(entry.get("recipient") or ("sovworks_architect" if owner == "architect" else entry.get("owner", "neon")))
+    topic = str(entry.get("topic") or f"Story parked ({owner}): {entry.get('reason')} ({str(entry.get('story_id') or '')[:12]})")[:120]
+    body = str(entry.get("body") or (
+        f"Story `{entry['story_id']}` in sprint `{entry['sprint_id']}` parked (occurrence `{entry.get('occurrence_id') or 'legacy'}`).\n"
+        f"- Owner: `{owner}`\n- Reason: `{entry['reason']}`\n"
+        f"- Attempts: `{entry.get('attempts', 0)}`\n- PR: `{entry.get('pr_number')}`\n"
+        f"- Detail: {entry.get('detail_preview') or ''}"
+    ))
+    return recipient, topic, body
+
+
 def _attempt_notify_entry(agile: Any, entry: dict[str, Any], *, now_ts: float | None = None, ignore_backoff: bool = False) -> bool:
     if entry.get("notified"):
         return True
     cur_ts = datetime.now(UTC).timestamp() if now_ts is None else now_ts
     if not ignore_backoff and cur_ts < float(entry.get("next_notify_at") or 0.0):
         return False
-    recipient = str(entry.get("recipient") or ("sovworks_architect" if entry.get("owner") == "architect" else entry.get("owner", "neon")))
+    recipient, topic, body = _park_alert_payload(entry)
     ref_id = _alert_ref_id(entry)
     exists = _already_posted_ref(agile, recipient, ref_id)
     if exists is True:
@@ -368,13 +381,6 @@ def _attempt_notify_entry(agile: Any, entry: dict[str, Any], *, now_ts: float | 
         entry.update({"lookup_failures": fails, "next_notify_at": cur_ts + _backoff_seconds(fails)})
         return False
     entry["notify_attempts"] = int(entry.get("notify_attempts") or 0) + 1
-    topic = str(entry.get("topic") or f"Story parked ({entry.get('owner')}): {entry.get('reason')} ({str(entry.get('story_id') or '')[:12]})")[:120]
-    body = str(entry.get("body") or (
-        f"Story `{entry['story_id']}` in sprint `{entry['sprint_id']}` parked (occurrence `{entry.get('occurrence_id') or 'legacy'}`).\n"
-        f"- Owner: `{entry['owner']}`\n- Reason: `{entry['reason']}`\n"
-        f"- Attempts: `{entry.get('attempts', 0)}`\n- PR: `{entry.get('pr_number')}`\n"
-        f"- Detail: {entry.get('detail_preview') or ''}"
-    ))
     try:
         agile.rpc("post_handoff", recipient=recipient, topic=topic, body=body, ref_id=ref_id)
         entry.update({"notified": True, "next_notify_at": 0.0})

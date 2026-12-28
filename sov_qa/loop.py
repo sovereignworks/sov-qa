@@ -312,6 +312,62 @@ def _post_breaker_once(agile: AgileClient, sprint_id: str, reason: str, count: i
         print(f"sprint_breaker_notify_failed:{sprint_id}:{reason}:{type(exc).__name__}", file=sys.stderr)
 
 
+def _run_author_attempt(
+    *, story: dict, feedback: str, pr_number: int | None, attempt: int, recovered_in_story: bool,
+    repo_slug: str, mirror_dir: str | Path, push_url: str, enrolled: dict,
+    agent: AgentClient, agile: AgileClient, gh_builder: GitHubClient, select: dict | None,
+    require_bwrap: bool, tel: dict,
+) -> tuple[dict, dict, int | None, bool, str | None]:
+    t0 = time.monotonic()
+    auth = author_story(
+        story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
+        agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
+        require_bwrap=require_bwrap, initial_feedback=feedback,
+    )
+    _add_phase_time(tel, "coding", t0)
+    tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
+    recovered_in_story = recovered_in_story or attempt > 1 or int(auth.get("rounds") or 1) > 1
+    if not auth.get("ok"):
+        return story, auth, pr_number, recovered_in_story, str(auth.get("reason") or "author_failed")
+    raw_pr = auth.get("pr_number")
+    pr_number = int(raw_pr) if raw_pr is not None else None
+    if pr_number is None:
+        return story, auth, None, recovered_in_story, "missing_pr_number"
+    return {**story, "status": "in_review"}, auth, pr_number, recovered_in_story, None
+
+
+def _run_ci_and_review_step(
+    *, auth: dict, pr_number: int, sid: str, attempt: int, max_attempts: int,
+    repo_slug: str, enrolled: dict, gh_builder: GitHubClient, gh_reviewer: GitHubClient,
+    rev_agent: AgentClient, rev_agile: AgileClient, mirror_sync_cmd: list[str] | None,
+    owner: str, short: str, ci_check: str, ci_timeout_s: float,
+    reviewer_id: str, ledger_path: str | Path | None, review_profile: str, tel: dict,
+) -> tuple[str, dict | None, str, str, dict | None]:
+    sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+    if not sync_ok:
+        return "return", None, "mirror_sync_failed", "", {"detail": sync_err, "sprint_fatal": True}
+    t0 = time.monotonic()
+    ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
+    _add_phase_time(tel, "ci_wait", t0)
+    if not ci_ok:
+        if _is_ci_timeout(ci_detail):
+            return "return", None, "ci_timeout", "", {"commit_sha": auth["commit_sha"], "detail": ci_detail}
+        return "continue", None, "ci_failed", ci_detail, None
+    rev = _timed_review_pr(
+        tel, repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
+        agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"),
+        reviewer_id=reviewer_id, ledger_path=ledger_path,
+        task_key=f"{owner}/{short}:story:{sid}", expected_head_sha=str(auth["commit_sha"]),
+        review_profile=review_profile,
+    )
+    if rev.get("approved"):
+        return "break", rev, "", "", None
+    reason = str(rev.get("reason") or "changes_requested")
+    if rev.get("retryable") or rev.get("stop_automatic_calls") or attempt >= max_attempts:
+        return "break", rev, reason, "", None
+    return "continue", rev, reason, _review_feedback(rev), None
+
+
 def _run_story_build_review(
     *, story: dict, sid: str, recovered: dict | None, max_story_attempts: int,
     repo_slug: str, mirror_dir: str | Path, push_url: str, enrolled: dict,
@@ -322,53 +378,35 @@ def _run_story_build_review(
     require_bwrap: bool, review_profile: str, tel: dict,
 ) -> tuple[dict | None, dict | None, int | None, str, int, bool, dict | None]:
     feedback, auth, rev, last_fail_reason, pr_number, recovered_in_story = "", None, None, "author_failed", None, False
+    max_attempts = max(1, max_story_attempts)
     attempt = 0
-    for attempt in range(1, max(1, max_story_attempts) + 1):
+    for attempt in range(1, max_attempts + 1):
         if attempt == 1 and recovered is not None:
             auth, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
         else:
-            t0 = time.monotonic()
-            auth = author_story(
-                story, repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
-                agent=agent, agile=agile, gh=gh_builder, pr_number=pr_number, select=select,
-                require_bwrap=require_bwrap, initial_feedback=feedback,
+            story, auth, pr_number, recovered_in_story, err = _run_author_attempt(
+                story=story, feedback=feedback, pr_number=pr_number, attempt=attempt,
+                recovered_in_story=recovered_in_story, repo_slug=repo_slug, mirror_dir=mirror_dir,
+                push_url=push_url, enrolled=enrolled, agent=agent, agile=agile, gh_builder=gh_builder,
+                select=select, require_bwrap=require_bwrap, tel=tel,
             )
-            _add_phase_time(tel, "coding", t0)
-            tel["model_calls"]["author"] += max(1, int(auth.get("rounds") or 1))
-            recovered_in_story = recovered_in_story or attempt > 1 or int(auth.get("rounds") or 1) > 1
-            if not auth.get("ok"):
-                last_fail_reason = str(auth.get("reason") or "author_failed")
+            if err is not None:
+                last_fail_reason = err
                 break
-            raw_pr = auth.get("pr_number")
-            pr_number = int(raw_pr) if raw_pr is not None else None
-            if pr_number is None:
-                last_fail_reason = "missing_pr_number"
-                break
-            story = {**story, "status": "in_review"}
-        sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
-        if not sync_ok:
-            return auth, rev, pr_number, "mirror_sync_failed", attempt, recovered_in_story, {"detail": sync_err, "sprint_fatal": True}
-        t0 = time.monotonic()
-        ci_ok, ci_detail = _wait_for_ci(gh_builder, owner, short, auth["commit_sha"], ci_check, timeout_s=ci_timeout_s)
-        _add_phase_time(tel, "ci_wait", t0)
-        if not ci_ok:
-            if _is_ci_timeout(ci_detail):
-                return auth, None, pr_number, "ci_timeout", attempt, recovered_in_story, {"commit_sha": auth["commit_sha"], "detail": ci_detail}
-            last_fail_reason, feedback, rev = "ci_failed", ci_detail, None
-            continue
-        rev = _timed_review_pr(
-            tel, repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_reviewer,
-            agent=rev_agent, agile=rev_agile, review_id=auth.get("review_id"),
-            reviewer_id=reviewer_id, ledger_path=ledger_path,
-            task_key=f"{owner}/{short}:story:{sid}", expected_head_sha=str(auth["commit_sha"]),
-            review_profile=review_profile,
+        assert auth is not None and pr_number is not None
+        action, rev, reason, feedback, extra = _run_ci_and_review_step(
+            auth=auth, pr_number=pr_number, sid=sid, attempt=attempt, max_attempts=max_attempts,
+            repo_slug=repo_slug, enrolled=enrolled, gh_builder=gh_builder, gh_reviewer=gh_reviewer,
+            rev_agent=rev_agent, rev_agile=rev_agile, mirror_sync_cmd=mirror_sync_cmd,
+            owner=owner, short=short, ci_check=ci_check, ci_timeout_s=ci_timeout_s,
+            reviewer_id=reviewer_id, ledger_path=ledger_path, review_profile=review_profile, tel=tel,
         )
-        if rev.get("approved"):
+        if reason:
+            last_fail_reason = reason
+        if action == "return":
+            return auth, rev, pr_number, last_fail_reason, attempt, recovered_in_story, extra
+        if action == "break":
             break
-        last_fail_reason = str(rev.get("reason") or "changes_requested")
-        if rev.get("retryable") or rev.get("stop_automatic_calls") or attempt >= max(1, max_story_attempts):
-            break
-        feedback = _review_feedback(rev)
     return auth, rev, pr_number, last_fail_reason, attempt, recovered_in_story, None
 
 
