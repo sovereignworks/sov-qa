@@ -302,10 +302,15 @@ def _resolve_routine_cmp_base(gh_read: GitHubClient, owner: str, short: str, bas
     return base_sha
 
 
+def _mirror_tree_args(mirror_root: Path | None, short: str) -> tuple[Path | None, str]:
+    mirror_dir = (mirror_root / f"{short}.git") if mirror_root is not None else None
+    return (mirror_dir, "") if (mirror_dir is not None and mirror_dir.is_dir()) else (mirror_dir, "mirror_missing")
+
+
 def _check_protected_gate(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget, pr: dict[str, Any],
     full_repo: str, head_sha: str, revision_changed: bool, *, agile: AgileClient | None = None,
-    verdict_out: dict[str, Any] | None = None,
+    verdict_out: dict[str, Any] | None = None, mirror_root: Path | None = None,
 ) -> tuple[list[str], str, dict[str, Any] | None]:
     patches = gh_read.list_pr_file_patches(owner, short, target.pr_number)
     if not patches:
@@ -316,6 +321,7 @@ def _check_protected_gate(
         base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
         cmp_base = _resolve_routine_cmp_base(gh_read, owner, short, base_sha, head_sha)
         author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+        mirror_dir, mt_unavail = _mirror_tree_args(mirror_root, short)
         v3 = evaluate_v3_policy_gate(
             repo_slug=full_repo, pr_number=target.pr_number, pr_author_id=author_login,
             head_sha=head_sha, base_sha=base_sha, protected_files=protected,
@@ -323,6 +329,8 @@ def _check_protected_gate(
             fetch_head_file=lambda rel: _read_github_blob(gh_read, owner, short, head_sha, rel),
             fetch_handoffs=_routine_handoff_fetcher(agile),
             trusted_origin_author=target.origin_author,
+            mirror_dir=mirror_dir,
+            merge_tree_unavailable_reason=mt_unavail,
         )
         if v3["ok"]:
             if verdict_out is not None:

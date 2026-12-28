@@ -14,7 +14,8 @@ TWO_KEY_RECEIPT_KEYS = frozenset({
 DEFAULT_PRIMARY_DECIDERS = frozenset({"sovworks_architect"})
 DEFAULT_SECONDARY_DECIDERS = frozenset({"hq", "helm"})
 EVIDENCE_SCHEMA = "sov-qa.test-evidence/1"
-DEFAULT_EVIDENCE_EMITTERS = frozenset({"sovworks_architect", "hq", "helm", "sovworks-review"})
+DEFAULT_EVIDENCE_EMITTERS = frozenset({"sovworks-review"})
+DEFAULT_REQUIRED_EVIDENCE_CHECKS = frozenset({"refusal_proof", "story_run", "planted_faults"})
 DEFAULT_EVIDENCE_MAX_AGE = timedelta(hours=168)
 COOLING_OFF_WINDOW = timedelta(hours=24)
 MAX_CLOCK_SKEW = timedelta(seconds=60)
@@ -264,9 +265,13 @@ def _check_evidence_body(
     head_sha: str,
     base_sha: str,
     expected_merge_tree: str,
+    required_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
 ) -> str | None:
     if body.get("schema") != EVIDENCE_SCHEMA:
         return "evidence_invalid_schema"
+    run_id = body.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip() or any(ch.isspace() for ch in run_id):
+        return "evidence_missing_run_id"
     for field, want in (
         ("repo", repo_slug), ("pr_number", int(pr_number)),
         ("head_sha", head_sha), ("base_sha", base_sha),
@@ -277,7 +282,12 @@ def _check_evidence_body(
     if body.get("result") != "pass":
         return "evidence_failed"
     checks = body.get("checks")
-    if not isinstance(checks, dict) or not checks or any(v != "pass" for v in checks.values()):
+    if not isinstance(checks, dict) or not checks:
+        return "evidence_failed"
+    missing_req = sorted(name for name in required_checks if name not in checks)
+    if missing_req:
+        return f"evidence_missing_required_checks:{','.join(missing_req)}"
+    if any(v != "pass" for v in checks.values()):
         return "evidence_failed"
     if not isinstance(body.get("executed_by"), str) or not body["executed_by"].strip():
         return "evidence_missing_executor"
@@ -310,6 +320,44 @@ def _parse_evidence_row(
     return "ok", body, ts
 
 
+def _run_id_binding_entry(
+    row: Any, *, trusted_emitters: frozenset[str],
+) -> tuple[str, tuple[str, str, str]] | None:
+    if not isinstance(row, dict) or row.get("recipient") != "sovworks-review":
+        return None
+    if not str(row.get("ref_id") or "").startswith("test-evidence:"):
+        return None
+    sender = str(row.get("sender_id") or "").strip()
+    if sender not in trusted_emitters:
+        return None
+    try:
+        body = json.loads(str(row.get("body") or ""), object_pairs_hook=_no_dup_keys)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("schema") != EVIDENCE_SCHEMA or body.get("decision") == "REVOKE":
+        return None
+    rid = body.get("run_id")
+    return (
+        (rid.strip(), (str(body.get("head_sha") or ""), str(body.get("base_sha") or ""), str(body.get("tested_merge_tree") or "")))
+        if isinstance(rid, str) and rid.strip()
+        else None
+    )
+
+
+def _collect_run_id_bindings(
+    rows: Iterable[dict[str, Any]],
+    *,
+    trusted_emitters: frozenset[str],
+) -> dict[str, set[tuple[str, str, str]]]:
+    """Map every run_id emitted by a trusted sender to the set of (head, base, merge_tree) tuples it claimed."""
+    bindings: dict[str, set[tuple[str, str, str]]] = {}
+    for row in rows:
+        item = _run_id_binding_entry(row, trusted_emitters=trusted_emitters)
+        if item is not None:
+            bindings.setdefault(item[0], set()).add(item[1])
+    return bindings
+
+
 def _classify_evidence_row(
     row: Any,
     *,
@@ -322,7 +370,9 @@ def _classify_evidence_row(
     pr_author: str,
     now_utc: datetime,
     trusted_emitters: frozenset[str],
+    required_checks: frozenset[str],
     max_age: timedelta,
+    run_bindings: dict[str, set[tuple[str, str, str]]],
 ) -> tuple[str, datetime | None]:
     """Classify one evidence row as skip, pass, revoke, or a rejection reason."""
     status, body, ts = _parse_evidence_row(
@@ -337,9 +387,13 @@ def _classify_evidence_row(
     err = _check_evidence_body(
         body, repo_slug=repo_slug, pr_number=pr_number,
         head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
+        required_checks=required_checks,
     )
     if err is not None:
         return err, None
+    rid = str(body["run_id"]).strip()
+    if len(run_bindings.get(rid, set())) > 1:
+        return f"evidence_reused_run_id:{rid}", None
     return ("evidence_stale", None) if now_utc - ts > max_age else ("pass", ts)
 
 
@@ -354,21 +408,27 @@ def verify_test_evidence(
     pr_author: str,
     now_utc: datetime,
     trusted_emitters: frozenset[str] = DEFAULT_EVIDENCE_EMITTERS,
+    required_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
     max_age: timedelta = DEFAULT_EVIDENCE_MAX_AGE,
+    prior_evidence_rows: Iterable[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
-    """Verify trusted, fresh, non-revoked test evidence bound to exact repo/head/base/tested_merge_tree."""
+    """Verify trusted, fresh, non-revoked, non-reused test evidence bound to exact repo/head/base/tested_merge_tree."""
     if not _is_hex40(expected_merge_tree):
         return False, "evidence_missing_merge_tree"
     if rows is None:
         return False, "evidence_missing"
+    row_list = list(rows)
+    all_for_replay = row_list + (list(prior_evidence_rows) if prior_evidence_rows is not None else [])
+    run_bindings = _collect_run_id_bindings(all_for_replay, trusted_emitters=trusted_emitters)
     ref_want = f"test-evidence:{repo_slug}#{pr_number}"
     outcomes = [
         _classify_evidence_row(
             row, ref_want=ref_want, repo_slug=repo_slug, pr_number=pr_number,
             head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
-            pr_author=pr_author, now_utc=now_utc, trusted_emitters=trusted_emitters, max_age=max_age,
+            pr_author=pr_author, now_utc=now_utc, trusted_emitters=trusted_emitters,
+            required_checks=required_checks, max_age=max_age, run_bindings=run_bindings,
         )
-        for row in rows
+        for row in row_list
     ]
     passes = [ts for kind, ts in outcomes if kind == "pass" and ts is not None]
     revokes = [ts for kind, ts in outcomes if kind == "revoke" and ts is not None]
@@ -378,6 +438,44 @@ def verify_test_evidence(
     if revokes and max(revokes) >= max(passes):
         return False, "evidence_revoked"
     return True, "evidence_verified"
+
+
+def _check_trust_root_gate(
+    *,
+    pair: tuple[str, str, datetime],
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    author: str,
+    now: datetime,
+    cooling_off: timedelta,
+    evidence_rows: Iterable[dict[str, Any]] | None,
+    expected_merge_tree: str,
+    merge_tree_unavailable_reason: str,
+    trusted_evidence_emitters: frozenset[str],
+    required_evidence_checks: frozenset[str],
+    evidence_max_age: timedelta,
+    prior_evidence_rows: Iterable[dict[str, Any]] | None,
+) -> tuple[bool, str]:
+    use_evidence = cooling_off == timedelta(0) and (_is_hex40(expected_merge_tree) or not merge_tree_unavailable_reason)
+    if use_evidence:
+        # A signer may never prove his own case by emitting evidence for this PR.
+        non_signer_emitters = trusted_evidence_emitters - {pair[0], pair[1]}
+        return verify_test_evidence(
+            evidence_rows, repo_slug=repo_slug, pr_number=pr_number,
+            head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
+            pr_author=author, now_utc=now,
+            trusted_emitters=non_signer_emitters, required_checks=required_evidence_checks,
+            max_age=evidence_max_age, prior_evidence_rows=prior_evidence_rows,
+        )
+    effective_cool = COOLING_OFF_WINDOW if cooling_off == timedelta(0) else cooling_off
+    unlock_at = pair[2] + effective_cool
+    if now < unlock_at:
+        remaining = int((unlock_at - now).total_seconds())
+        suffix = f":merge_tree_fallback_24h:{merge_tree_unavailable_reason}" if cooling_off == timedelta(0) else ""
+        return False, f"cooling_off_active:{remaining}s{suffix}"
+    return True, ""
 
 
 def verify_two_key_approval(
@@ -397,8 +495,11 @@ def verify_two_key_approval(
     cooling_off: timedelta = COOLING_OFF_WINDOW,
     evidence_rows: Iterable[dict[str, Any]] | None = None,
     expected_merge_tree: str = "",
+    merge_tree_unavailable_reason: str = "",
     trusted_evidence_emitters: frozenset[str] = DEFAULT_EVIDENCE_EMITTERS,
+    required_evidence_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
     evidence_max_age: timedelta = DEFAULT_EVIDENCE_MAX_AGE,
+    prior_evidence_rows: Iterable[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     """Verify paired distinct non-author receipts using server created_at, revocations, and cooling or evidence."""
     author = resolve_actual_author_principal(pr_author_id, trusted_origin_author=trusted_origin_author)
@@ -426,22 +527,20 @@ def verify_two_key_approval(
     if pair is None:
         all_reasons = sorted(set(rev_p + rev_s + rejections))
         return False, f"missing_distinct_pair:{','.join(all_reasons) or 'insufficient_receipts'}"
-    later_ts = pair[2]
     if is_trust_root:
-        if cooling_off == timedelta(0):
-            ev_ok, ev_msg = verify_test_evidence(
-                evidence_rows, repo_slug=repo_slug, pr_number=pr_number,
-                head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
-                pr_author=author, now_utc=now,
-                trusted_emitters=trusted_evidence_emitters, max_age=evidence_max_age,
-            )
-            if not ev_ok:
-                return False, ev_msg
-        else:
-            unlock_at = later_ts + cooling_off
-            if now < unlock_at:
-                remaining = int((unlock_at - now).total_seconds())
-                return False, f"cooling_off_active:{remaining}s"
+        tr_ok, tr_msg = _check_trust_root_gate(
+            pair=pair, repo_slug=repo_slug, pr_number=pr_number,
+            head_sha=head_sha, base_sha=base_sha, author=author, now=now,
+            cooling_off=cooling_off, evidence_rows=evidence_rows,
+            expected_merge_tree=expected_merge_tree,
+            merge_tree_unavailable_reason=merge_tree_unavailable_reason,
+            trusted_evidence_emitters=trusted_evidence_emitters,
+            required_evidence_checks=required_evidence_checks,
+            evidence_max_age=evidence_max_age,
+            prior_evidence_rows=prior_evidence_rows,
+        )
+        if not tr_ok:
+            return False, tr_msg
     return True, f"ok:{pair[0]}+{pair[1]}"
 
 

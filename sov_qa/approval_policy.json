@@ -26,12 +26,15 @@
     "schema": "sov-qa.test-evidence/1",
     "ref_id_prefix": "test-evidence:",
     "trusted_emitters": [
-      "sovworks_architect",
-      "hq",
-      "helm",
       "sovworks-review"
     ],
-    "max_age_hours": 168
+    "required_checks": [
+      "refusal_proof",
+      "story_run",
+      "planted_faults"
+    ],
+    "max_age_hours": 168,
+    "max_age_reason": "Matches weekly sprint cadence; any base-branch advance already invalidates evidence via base_sha binding."
   },
   "legacy_ceilings": {
     "sovereignworks/sov-canary": {
