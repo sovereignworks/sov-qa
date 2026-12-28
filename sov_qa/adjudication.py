@@ -460,6 +460,11 @@ def _verify_protected_approvals(
     return "protected_approval_required", None
 
 
+def _is_seat_recovery_hold(prev: dict[str, Any]) -> bool:
+    dec = prev.get("architect_decision")
+    return isinstance(dec, dict) and dec.get("reason") == "seat_recovery_exhausted"
+
+
 def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
     prior_sha = parsed["expected_prior_round_sha"]
     head_sha = parsed["head_sha"]
@@ -467,7 +472,7 @@ def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: 
     if anc.returncode != 0:
         return "prior_round_not_ancestor"
     policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
-    if not policy_paths:
+    if not policy_paths and not _is_seat_recovery_hold(prev):
         return "prior_policy_paths_missing"
     diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{prior_sha}..{head_sha}")
     if diff_p.returncode != 0:
@@ -475,9 +480,10 @@ def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: 
     changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
     if not changed:
         return "repair_diff_empty"
-    unrelated = [p for p in changed if p not in policy_paths]
-    if unrelated:
-        return f"unrelated_repair_path:{unrelated[0]}"
+    if policy_paths:
+        unrelated = [p for p in changed if p not in policy_paths]
+        if unrelated:
+            return f"unrelated_repair_path:{unrelated[0]}"
     return None
 
 
@@ -511,6 +517,12 @@ def _verify_findings_resolved(
     dissent = prev.get("dissent_history") or []
     last_entry = dissent[-1] if dissent and isinstance(dissent[-1], dict) else {}
     last_findings = list(last_entry.get("findings") or prev.get("findings") or [])
+    if not last_findings and _is_seat_recovery_hold(prev):
+        dec = prev.get("architect_decision") or {}
+        last_findings = [
+            f for f in (dec.get("findings") or [])
+            if isinstance(f, str) and not (f.startswith("Seat ") and "infra/routing fault:" in f)
+        ]
     if not last_findings:
         return [], "prior_findings_absent"
     expected = [_finding_fingerprint(f) for f in last_findings]
@@ -573,14 +585,24 @@ def _check_replay_or_hold(
         return None, f"ledger_status_ineligible:{prev.get('status')}"
     dec = prev.get("architect_decision")
     reason = dec.get("reason") if isinstance(dec, dict) else None
-    if reason != "round_2_needs_more_work":
+    if reason not in {"round_2_needs_more_work", "seat_recovery_exhausted"}:
         return None, f"ledger_hold_ineligible:{reason}"
-    if "in_progress_head_sha" in prev or "reserved_at" in prev:
+    if "reserved_at" in prev:
         return None, "review_in_progress"
-    if str(prev.get("last_reviewed_sha") or "").strip().lower() != parsed["expected_prior_round_sha"]:
-        return None, "prior_round_sha_mismatch"
-    if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
-        return None, "parent_prior_sha_mismatch"
+    if reason == "seat_recovery_exhausted":
+        dec_head = str((dec or {}).get("head_sha") or "").strip().lower()
+        if not dec_head or dec_head != parsed["expected_prior_round_sha"]:
+            return None, "prior_round_sha_mismatch"
+        in_prog = str(prev.get("in_progress_head_sha") or "").strip().lower()
+        if in_prog and in_prog != parsed["expected_prior_round_sha"]:
+            return None, "review_in_progress"
+    else:
+        if "in_progress_head_sha" in prev:
+            return None, "review_in_progress"
+        if str(prev.get("last_reviewed_sha") or "").strip().lower() != parsed["expected_prior_round_sha"]:
+            return None, "prior_round_sha_mismatch"
+        if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
+            return None, "parent_prior_sha_mismatch"
     origin = _resolve_origin_author(prev, pr, trusted_origin_author)
     if not origin:
         return None, "author_identity_missing"
@@ -684,7 +706,10 @@ def _persist_adjudication(
     archived = list(prev.get("archived_architect_decisions") or [])
     prior_dec = prev.get("architect_decision")
     if isinstance(prior_dec, dict):
-        archived.append({**prior_dec, "adjudicated_by": parsed["adjudicator"], "adjudicated_at": now, "handoff_id": parsed["handoff_id"], "proof_sha256": proof_sha})
+        entry = {**prior_dec, "adjudicated_by": parsed["adjudicator"], "adjudicated_at": now, "handoff_id": parsed["handoff_id"], "proof_sha256": proof_sha}
+        if prev.get("in_progress_head_sha"):
+            entry["interrupted_head_sha"] = prev["in_progress_head_sha"]
+        archived.append(entry)
     updated = {
         **prev, "status": "approved", "approved_sha": parsed["head_sha"], "base_sha": parsed["base_sha"],
         "approved_by_adjudication": True, "adjudication_handoff_id": parsed["handoff_id"],
@@ -693,6 +718,8 @@ def _persist_adjudication(
         "alias_keys": sorted(_all_alias_keys(ledger, resolved_tk, pr_key)),
     }
     updated.pop("architect_decision", None)
+    if _is_seat_recovery_hold(prev):
+        updated.pop("in_progress_head_sha", None)
     _store_aliased_entry(ledger, resolved_tk, pr_key, updated)
     _save_ledger(ledger_file, ledger)
 
