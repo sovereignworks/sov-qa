@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -1248,6 +1249,93 @@ def review_direct_pr(
         )
 
 
+_SAFE_PR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]{1,8}$")
+_SAFE_TASK_KEY_RE = re.compile(r"^[A-Za-z0-9._:/#-]{1,128}$")
+_SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SAFE_VERDICTS = frozenset({"APPROVE", "CHANGES_REQUESTED", "INFRA_ERROR", "HOLD", "PENDING", "SKIP"})
+_SAFE_FAMILIES = frozenset({"openai", "anthropic", "google", "xai", "meta", "cursor", "muse", "local", ""})
+
+
+def _stable_code(raw: object) -> str:
+    head = str(raw or "").strip().lower().split(":", 1)[0]
+    return head if _SAFE_CODE_RE.fullmatch(head) else ("unspecified" if head else "")
+
+
+def _safe_cli_seats(raw: object) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        fam = str(s.get("family") or "").strip().lower()
+        verd = str(s.get("verdict") or "").strip().upper()
+        out.append({"family": fam if fam in _SAFE_FAMILIES else "other", "verdict": verd if verd in _SAFE_VERDICTS else "UNKNOWN"})
+    return out
+
+
+def _safe_cli_pending_ids(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [cid for p in raw if isinstance(p, str) and _SAFE_ID_RE.fullmatch(cid := p.strip())]
+
+
+def _safe_sha40(raw: object) -> str:
+    val = str(raw or "").strip().lower()
+    return val if (len(val) == 40 and all(c in "0123456789abcdef" for c in val)) else ""
+
+
+def _safe_architect_decision(raw_dec: object) -> dict | None:
+    if not isinstance(raw_dec, dict):
+        return None
+    tk = str(raw_dec.get("task_key") or "").strip()
+    safe_tk = tk if _SAFE_TASK_KEY_RE.fullmatch(tk) else ("unreadable" if tk else "")
+    pk = str(raw_dec.get("pr_key") or "").strip()
+    prior = _safe_sha40(raw_dec.get("prior_sha"))
+    findings = raw_dec.get("findings")
+    return {
+        "next_owner": "architect" if str(raw_dec.get("next_owner") or "") == "architect" else "operator",
+        "reason": _stable_code(raw_dec.get("reason")),
+        "stop_automatic_calls": bool(raw_dec.get("stop_automatic_calls")),
+        "task_key": safe_tk,
+        "pr_key": pk if _SAFE_PR_KEY_RE.fullmatch(pk) else "",
+        "head_sha": _safe_sha40(raw_dec.get("head_sha")),
+        "prior_sha": prior or None,
+        "round_number": int(raw_dec["round_number"]) if type(raw_dec.get("round_number")) is int else None,
+        "max_rounds": int(raw_dec["max_rounds"]) if type(raw_dec.get("max_rounds")) is int else None,
+        "findings_count": len(findings) if isinstance(findings, list) else 0,
+        "details_source": "review_ledger",
+    }
+
+
+def _safe_cli_summary(result: dict) -> dict:
+    """Stable-code scalar summary for CLI stdout (consumer: sov_qa/routine_pr.py); never prints raw errors or tokens."""
+    repo_val = str(result.get("repo") or "").strip()
+    out: dict = {
+        "ok": bool(result.get("ok")),
+        "approved": bool(result.get("approved")),
+        "retryable": bool(result.get("retryable")),
+        "stop_automatic_calls": bool(result.get("stop_automatic_calls")),
+        "escalate_to_architect": bool(result.get("escalate_to_architect")),
+        "reason": _stable_code(result.get("reason")),
+        "repo": repo_val if _SAFE_REPO_RE.fullmatch(repo_val) else "",
+        "pr_number": int(result["pr_number"]) if type(result.get("pr_number")) is int else None,
+        "head_sha": _safe_sha40(result.get("head_sha")),
+        "round_number": int(result["round_number"]) if type(result.get("round_number")) is int else None,
+        "check_id": int(result["check_id"]) if type(result.get("check_id")) is int else None,
+        "seats": _safe_cli_seats(result.get("seats")),
+    }
+    pending_ids = _safe_cli_pending_ids(result.get("pending_call_ids"))
+    if pending_ids:
+        out["pending_call_ids"] = pending_ids
+    safe_dec = _safe_architect_decision(result.get("architect_decision"))
+    if safe_dec is not None:
+        out["architect_decision"] = safe_dec
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-review-direct")
     for flag, kw in (
@@ -1289,7 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
         agile=agile_client,
         trusted_origin_author=args.origin_author,
     )
-    print(json.dumps(result, indent=2))
+    print(json.dumps(_safe_cli_summary(result), indent=2))
     return 0 if result.get("approved") else (2 if result.get("retryable") else 1)
 
 

@@ -269,6 +269,7 @@ class GitHubClient:
                 "id": int(item.get("id") or 0), "name": str(item.get("name") or ""),
                 "status": str(item.get("status") or ""), "conclusion": item.get("conclusion"),
                 "app_id": (item.get("app") or {}).get("id"), "completed_at": str(item.get("completed_at") or ""),
+                "head_sha": str(item.get("head_sha") or ""),
                 "output_summary": str((item.get("output") or {}).get("summary") or ""),
             }
             for item in (data if isinstance(data, dict) else {}).get("check_runs", [])
