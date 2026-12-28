@@ -448,21 +448,15 @@ def _bounded_two_key_cfg(pol: dict[str, Any]) -> tuple[frozenset[str], frozenset
     tk_cfg: dict[str, Any] = raw_tk if isinstance(raw_tk, dict) else {}
     prim = frozenset(str(x) for x in (tk_cfg.get("primary_deciders") or ())) & DEFAULT_PRIMARY_DECIDERS or DEFAULT_PRIMARY_DECIDERS
     sec = frozenset(str(x) for x in (tk_cfg.get("secondary_deciders") or ())) & DEFAULT_SECONDARY_DECIDERS or DEFAULT_SECONDARY_DECIDERS
-    cool = timedelta(hours=max(24, int(tk_cfg.get("cooling_off_hours") or 24)))
+    raw_hours = tk_cfg.get("cooling_off_hours")
+    cool = timedelta(hours=24 if isinstance(raw_hours, bool) or not isinstance(raw_hours, int) or raw_hours < 0 else raw_hours)
     return prim, sec, cool
 
 
 def evaluate_v3_policy_gate(
-    *,
-    repo_slug: str,
-    pr_number: int,
-    pr_author_id: str,
-    head_sha: str,
-    base_sha: str,
-    protected_files: list[str],
-    fetch_base_file: Callable[[str], str | None],
-    fetch_head_file: Callable[[str], str | None],
-    fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
+    *, repo_slug: str, pr_number: int, pr_author_id: str, head_sha: str, base_sha: str,
+    protected_files: list[str], fetch_base_file: Callable[[str], str | None],
+    fetch_head_file: Callable[[str], str | None], fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
     trusted_origin_author: str = "",
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
