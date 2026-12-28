@@ -453,8 +453,10 @@ def _verify_evidence_checks_and_git(
     policy_paths: list[str],
 ) -> tuple[int | None, dict[str, Any] | None, str]:
     adj = ev.get("adjudication")
-    is_adj = ev.get("approval_kind") == "adjudication" and isinstance(adj, dict)
+    is_adj = ev.get("approval_kind") == "adjudication"
     if is_adj:
+        if not isinstance(adj, dict):
+            return None, None, "adjudication_record_malformed"
         orig_check_id, chk_err = _verify_adjudicated_check_run(
             orig_checks, check_name=check_name, app_id=review_app_id, adj=adj, approved_sha=ev["approved_sha"],
         )
@@ -470,8 +472,10 @@ def _verify_evidence_checks_and_git(
     )
     if git_proof is None:
         return None, None, git_err
-    if is_adj and (adj_git_err := _verify_adjudicated_git_identity(mirror, ev["approved_sha"], adj)):
-        return None, None, adj_git_err
+    if is_adj:
+        assert isinstance(adj, dict)
+        if adj_git_err := _verify_adjudicated_git_identity(mirror, ev["approved_sha"], adj):
+            return None, None, adj_git_err
     return orig_check_id, git_proof, ""
 
 
