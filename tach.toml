@@ -10,10 +10,6 @@ path = "sov_qa.approval_gate"
 depends_on = ["sov_qa.two_key_gate"]
 
 [[modules]]
-path = "sov_qa.evidence_producer"
-depends_on = ["sov_qa.approval_gate", "sov_qa.two_key_gate"]
-
-[[modules]]
 path = "sov_qa.ast_metrics"
 depends_on = []
 

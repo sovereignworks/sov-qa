@@ -17,7 +17,7 @@
       "hq",
       "helm"
     ],
-    "cooling_off_hours": 0,
+    "cooling_off_hours": 24,
     "receipt_schema": "sov-qa.two-key-approval/1",
     "recipient": "sovworks-review",
     "ref_id_prefix": "two-key:"
@@ -33,26 +33,6 @@
       "story_run",
       "planted_faults"
     ],
-    "scenario_commands": {
-      "refusal_proof": [
-        "python3",
-        "-m",
-        "unittest",
-        "tests/test_approval_gate.py"
-      ],
-      "story_run": [
-        "python3",
-        "-m",
-        "unittest",
-        "tests/test_v3_wiring_and_gates.py"
-      ],
-      "planted_faults": [
-        "python3",
-        "-m",
-        "unittest",
-        "tests/test_two_key_gate.py"
-      ]
-    },
     "max_age_hours": 168,
     "max_age_reason": "Matches weekly sprint cadence; any base-branch advance already invalidates evidence via base_sha binding."
   },
@@ -89,7 +69,6 @@
     "sov_qa/approval_policy.json",
     "sov_qa/approval_gate.py",
     "sov_qa/two_key_gate.py",
-    "sov_qa/evidence_producer.py",
     "sov_qa/policy.py",
     "sov_qa/ast_metrics.py",
     "sov_qa/review.py",
