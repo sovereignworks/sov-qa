@@ -79,6 +79,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "author_family": "google", "attempts": 2, "rounds_completed": 2, "max_rounds": 2,
             "base_sha": self.shas["base_sha"], "last_reviewed_sha": self.shas["r2_sha"],
             "policy_paths": ["tools/runner.py"],
+            "trusted_origin_author": "neon",
             "dissent_history": [
                 {"round": 1, "head_sha": self.shas["r1_sha"], "approved": False, "findings": ["r1 issue"]},
                 {"round": 2, "head_sha": self.shas["r2_sha"], "approved": False, "findings": self.findings},
@@ -215,31 +216,50 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         )
         for name, disp, gh, agile, needle in cases:
             with self.subTest(case=name):
+                orig_led = json.loads(self.ledger.read_text(encoding="utf-8"))
                 origin = "sovworks_architect" if name == "self_adjudication_origin" else "neon"
-                res = adjudicate_pr_round_cap(
-                    repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=disp,
-                    enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
-                    mirror_root=self.mirror_root, task_key=self.task_key,
-                    trusted_origin_author=origin,
-                )
-                self.assertFalse(res["ok"] or res["approved"])
-                self.assertIn(needle, res["reason"])
-                self.assertEqual(gh.posted_checks, [])
+                if name == "self_adjudication_origin":
+                    for k in (self.task_key, self.pr_key):
+                        orig_led[k]["trusted_origin_author"] = "sovworks_architect"
+                    self.ledger.write_text(json.dumps(orig_led), encoding="utf-8")
+                try:
+                    res = adjudicate_pr_round_cap(
+                        repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=disp,
+                        enrolled=enrolled, gh=gh, agile=agile, ledger_path=self.ledger,
+                        mirror_root=self.mirror_root, task_key=self.task_key,
+                        trusted_origin_author=origin,
+                    )
+                    self.assertFalse(res["ok"] or res["approved"])
+                    self.assertIn(needle, res["reason"])
+                    self.assertEqual(gh.posted_checks, [])
+                finally:
+                    if name == "self_adjudication_origin":
+                        for k in (self.task_key, self.pr_key):
+                            orig_led[k]["trusted_origin_author"] = "neon"
+                        self.ledger.write_text(json.dumps(orig_led), encoding="utf-8")
 
-        # Missing origin author identity fails closed.
+        # Missing origin author identity fails closed (both PR user and ledger origin absent).
         class _NoUserGH(_FakeGH):
             def get_pr(self, owner: str, repo: str, number: int) -> dict[str, Any]:
                 d = super().get_pr(owner, repo, number)
                 d.pop("user", None)
                 return d
-        gh_nouser = _NoUserGH(self.shas)
-        res_nouser = adjudicate_pr_round_cap(
-            repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
-            enrolled=enrolled, gh=gh_nouser, agile=good_agile, ledger_path=self.ledger,
-            mirror_root=self.mirror_root, task_key=self.task_key,
-        )
-        self.assertFalse(res_nouser["ok"])
-        self.assertEqual(res_nouser["reason"], "author_identity_missing")
+        saved_led = json.loads(self.ledger.read_text(encoding="utf-8"))
+        no_orig_led = json.loads(self.ledger.read_text(encoding="utf-8"))
+        for k in (self.task_key, self.pr_key):
+            no_orig_led[k].pop("trusted_origin_author", None)
+        self.ledger.write_text(json.dumps(no_orig_led), encoding="utf-8")
+        try:
+            gh_nouser = _NoUserGH(self.shas)
+            res_nouser = adjudicate_pr_round_cap(
+                repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
+                enrolled=enrolled, gh=gh_nouser, agile=good_agile, ledger_path=self.ledger,
+                mirror_root=self.mirror_root, task_key=self.task_key,
+            )
+            self.assertFalse(res_nouser["ok"])
+            self.assertEqual(res_nouser["reason"], "author_identity_missing")
+        finally:
+            self.ledger.write_text(json.dumps(saved_led), encoding="utf-8")
 
         # Protected file with exact-head @markcromwell approval passes (narrow missing-receipt fallback).
         gh_ok = _FakeGH(self.shas, files=["sov_qa/adjudication.py"], reviews=[{"state": "APPROVED", "commit_id": self.shas["head_sha"], "user": {"login": "markcromwell"}}])
@@ -389,6 +409,9 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "resolved_findings": [_finding_fingerprint(f) for f in self.findings], "test_evidence": ev_good,
             "ci_required_checks": [],
         }
+        wf_data = json.loads(wf_ledger.read_text(encoding="utf-8"))
+        wf_data[wf_key]["trusted_origin_author"] = "neon"
+        wf_ledger.write_text(json.dumps(wf_data), encoding="utf-8")
         wf_gh = _FakeGH(wf_shas, checks=[])
         res_dry = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-workflow", pr_number=51, disposition=wf_disp,
@@ -429,6 +452,11 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         agile = _FakeAgile([self._handoff_row()])
 
         # (a1) Bot-only submitter (sovworks-builder[bot]) without trusted origin fails closed with 0 writes.
+        saved_led = json.loads(self.ledger.read_text(encoding="utf-8"))
+        no_orig = json.loads(self.ledger.read_text(encoding="utf-8"))
+        for k in (self.task_key, self.pr_key):
+            no_orig[k].pop("trusted_origin_author", None)
+        self.ledger.write_text(json.dumps(no_orig), encoding="utf-8")
         gh_bot = _FakeGH(self.shas)
         res_bot = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
@@ -440,6 +468,10 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         self.assertEqual(gh_bot.posted_checks, [])
 
         # (a2) Alias self-adjudication (architect vs sovworks_architect) fails closed with 0 writes.
+        alias_led = json.loads(json.dumps(saved_led))
+        for k in (self.task_key, self.pr_key):
+            alias_led[k]["trusted_origin_author"] = "architect"
+        self.ledger.write_text(json.dumps(alias_led), encoding="utf-8")
         gh_alias = _FakeGH(self.shas)
         res_alias = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(),
@@ -449,6 +481,7 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         self.assertFalse(res_alias["ok"] or res_alias["approved"])
         self.assertEqual(res_alias["reason"], "self_adjudication_forbidden")
         self.assertEqual(gh_alias.posted_checks, [])
+        self.ledger.write_text(json.dumps(saved_led), encoding="utf-8")
 
         # (b1) dry_run=True on protected v3-approved PR performs ZERO check-run writes.
         v3_ok = {
@@ -481,6 +514,20 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
                                 enrolled=enrolled, gh=gh_rej, agile=agile, ledger_path=self.ledger,
                                 mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author=origin,
                             )
+                    elif label == "self_alias":
+                        cur_led = json.loads(self.ledger.read_text(encoding="utf-8"))
+                        orig_copy = json.loads(json.dumps(cur_led))
+                        for k in (self.task_key, self.pr_key):
+                            cur_led[k]["trusted_origin_author"] = "architect"
+                        self.ledger.write_text(json.dumps(cur_led), encoding="utf-8")
+                        try:
+                            res_rej = adjudicate_pr_round_cap(
+                                repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(**disp_ov),
+                                enrolled=enrolled, gh=gh_rej, agile=agile, ledger_path=self.ledger,
+                                mirror_root=self.mirror_root, task_key=self.task_key, trusted_origin_author=origin,
+                            )
+                        finally:
+                            self.ledger.write_text(json.dumps(orig_copy), encoding="utf-8")
                     else:
                         res_rej = adjudicate_pr_round_cap(
                             repo_slug="sovereignworks/sov-qa", pr_number=117, disposition=self._disp(**disp_ov),

@@ -569,7 +569,6 @@ def _confirm_origin_pair(pr_login: str, trusted: str, op_origin: str) -> tuple[s
 
 def _resolve_origin_author(
     prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str,
-    *, require_independent_origin: bool = False,
 ) -> tuple[str, str | None]:
     pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
     op_origin = str(trusted_origin_author or "").strip()
@@ -579,21 +578,15 @@ def _resolve_origin_author(
     direct = resolve_actual_author_principal(pr_login, trusted_origin_author="")
     if direct:
         return _confirm_origin_pair(pr_login, direct, op_origin)
-    if require_independent_origin:
-        return "", "author_identity_missing"
-    if not op_origin:
-        return "", "author_identity_missing"
-    resolved = resolve_actual_author_principal(pr_login, trusted_origin_author=op_origin)
-    return (resolved, None) if resolved else ("", "author_identity_missing")
+    # Never accept an unchecked operator claim when neither ledger nor GitHub login proves origin.
+    return "", "author_identity_missing"
 
 
 def _check_origin_and_self(
     prev: dict[str, Any], parsed: dict[str, Any], pr: dict[str, Any] | None,
-    trusted_origin_author: str, *, require_independent_origin: bool = False,
+    trusted_origin_author: str,
 ) -> str | None:
-    origin, origin_err = _resolve_origin_author(
-        prev, pr, trusted_origin_author, require_independent_origin=require_independent_origin,
-    )
+    origin, origin_err = _resolve_origin_author(prev, pr, trusted_origin_author)
     if origin_err or not origin:
         return origin_err or "author_identity_missing"
     adj = parsed["adjudicator"].lower()
@@ -604,7 +597,7 @@ def _check_origin_and_self(
 
 def _check_replay_or_hold(
     prev: dict[str, Any], parsed: dict[str, Any], *, pr: dict[str, Any] | None = None,
-    trusted_origin_author: str = "", require_independent_origin: bool = False,
+    trusted_origin_author: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     replay, rep_err = _find_replay_record(prev, parsed)
     if replay is not None or rep_err is not None:
@@ -623,9 +616,7 @@ def _check_replay_or_hold(
         return None, "prior_round_sha_mismatch"
     if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
         return None, "parent_prior_sha_mismatch"
-    if (auth_err := _check_origin_and_self(
-        prev, parsed, pr, trusted_origin_author, require_independent_origin=require_independent_origin,
-    )) is not None:
+    if (auth_err := _check_origin_and_self(prev, parsed, pr, trusted_origin_author)) is not None:
         return None, auth_err
     return None, None
 
@@ -787,7 +778,6 @@ def adjudicate_pr_round_cap(
     task_key: str | None = None,
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
     trusted_origin_author: str = "",
-    require_independent_origin: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Verify an authenticated Architect handoff against exact refs/CI/ledger and publish sov-qa/review idempotently."""
@@ -807,10 +797,7 @@ def adjudicate_pr_round_cap(
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
         prev = _load_task_entry(ledger, resolved_tk, pr_key)
-        replay, hold_err = _check_replay_or_hold(
-            prev, parsed, pr=pr, trusted_origin_author=trusted_origin_author,
-            require_independent_origin=require_independent_origin,
-        )
+        replay, hold_err = _check_replay_or_hold(prev, parsed, pr=pr, trusted_origin_author=trusted_origin_author)
         if hold_err is not None:
             return _fail(hold_err)
         if replay is not None:
@@ -875,7 +862,6 @@ def main(argv: list[str] | None = None) -> int:
         agile=AgileClient(agile_tok, base_url=args.agile_url),
         ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root),
         task_key=args.task_key, trusted_origin_author=args.origin_author,
-        require_independent_origin=True,
     )
     approved = bool(res.get("ok") and res.get("approved"))
     print("adjudication_approved" if approved else "adjudication_rejected")

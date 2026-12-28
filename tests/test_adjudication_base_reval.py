@@ -247,7 +247,7 @@ class TestAdjudicationBaseRevalidation(unittest.TestCase):
             res_unchecked = adjudicate_pr_round_cap(
                 repo_slug=REPO, pr_number=PR_NUM, disposition=_make_disposition(shas),
                 enrolled=enrolled, gh=gh, agile=agile, ledger_path=ledger, mirror_root=mirror_root,
-                trusted_origin_author="neon", require_independent_origin=True,
+                trusted_origin_author="neon",
             )
             self.assertFalse(res_unchecked["ok"])
             self.assertEqual(res_unchecked["reason"], "author_identity_missing")
@@ -422,6 +422,92 @@ class TestAdjudicationBaseRevalidation(unittest.TestCase):
                 mirror_root=mirror_root, short="sov-shell", orig_checks=orig_checks, new_head_checks=[],
             )
             self.assertEqual(err_chg, "contribution_diff_changed")
+
+    def test_review_direct_main_never_leaks_planted_tokens(self) -> None:
+        import contextlib
+        import io
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from sov_qa import review_direct
+
+        gh_canary = "CANARY_GH_TOK_1a2b3c4d5e6f"
+        ag_canary = "CANARY_AG_TOK_7a8b9c0d1e2f"
+        agile_canary = "CANARY_AGILE_TOK_3a4b5c6d7e8f"
+        mode = "gh_err"
+
+        class _Loopback(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self._respond()
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+                self._respond()
+
+            def _respond(self):
+                if mode == "gh_err":
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"message": f"boom {gh_canary}"}).encode("utf-8"))
+                    return
+                if self.path.startswith("/repos/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "state": "open", "draft": False, "labels": [], "user": {"login": "neon"},
+                        "head": {"sha": "a" * 40, "repo": {"full_name": REPO}},
+                        "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": REPO}},
+                    }).encode("utf-8"))
+                    return
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": f"agent boom {ag_canary} {agile_canary}"}).encode("utf-8"))
+
+            def log_message(self, *_a):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Loopback)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            with tempfile.TemporaryDirectory() as td_s:
+                td = Path(td_s)
+                tok_files = []
+                for nm, val in (("gh", gh_canary), ("ag", ag_canary), ("agile", agile_canary)):
+                    p = td / nm
+                    p.write_text(f"{val}\n", encoding="utf-8")
+                    p.chmod(0o600)
+                    tok_files.append(str(p))
+                enrolled = td / "enrolled.json"
+                enrolled.write_text(json.dumps({"owner": "sovereignworks", "external_product_repos": ["sov-shell"]}), encoding="utf-8")
+                argv = [
+                    "--repo", REPO, "--pr", str(PR_NUM), "--author-family", "google",
+                    "--enrolled-repos", str(enrolled),
+                    "--github-api", url, "--agent-url", url, "--agile-url", f"{url}/mcp",
+                    "--github-token-file", tok_files[0], "--agent-token-file", tok_files[1], "--agile-token-file", tok_files[2],
+                    "--ledger-file", str(td / "ledger.json"),
+                ]
+                for mode in ("gh_err", "ag_err"):
+                    from sov_qa.http_util import HttpClientError
+
+                    out, err = io.StringIO(), io.StringIO()
+                    raised = ""
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        try:
+                            rc = review_direct.main(argv)
+                            self.assertNotEqual(rc, 0)
+                        except HttpClientError as exc:
+                            raised = str(exc)
+                    blob = out.getvalue() + err.getvalue() + raised
+                    for c in (gh_canary, ag_canary, agile_canary):
+                        self.assertNotIn(c, blob)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
