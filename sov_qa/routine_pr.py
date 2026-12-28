@@ -418,7 +418,7 @@ def _evaluate_review_gate(
 def _pre_merge_refresh_checks(
     gh_read: GitHubClient, owner: str, short: str, target: RoutinePRTarget,
     full_repo: str, head_sha: str, state: dict[str, Any], failure_router: Callable[[dict[str, Any]], None] | None,
-    *, agile: AgileClient | None = None,
+    *, agile: AgileClient | None = None, mirror_root: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     live_pr = gh_read.get_pr(owner, short, target.pr_number)
     if (elig := _check_pr_eligibility(live_pr, target, full_repo)) is not None:
@@ -427,7 +427,7 @@ def _pre_merge_refresh_checks(
         return live_pr, {}, _res(ok=True, action="waiting", reason="head_sha_changed_before_merge", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha)
     if (m_blk := _check_mergeability(live_pr, target, full_repo, head_sha, state, failure_router)) is not None:
         return live_pr, {}, m_blk
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, live_pr, full_repo, head_sha, False, agile=agile)
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, live_pr, full_repo, head_sha, False, agile=agile, mirror_root=mirror_root)
     if prot_hold is not None:
         return live_pr, {}, {**prot_hold, "human_approved_by": ""}
     return live_pr, {"protected_files": protected, "human_approved_by": approver}, None
@@ -436,9 +436,9 @@ def _pre_merge_refresh_checks(
 def _merge_exact_head(
     gh_read: GitHubClient, gh_merge: GitHubClient, owner: str, short: str, target: RoutinePRTarget,
     full_repo: str, head_sha: str, required_map: dict[str, set[int]], state: dict[str, Any], failure_router: Callable[[dict[str, Any]], None] | None,
-    *, agile: AgileClient | None = None,
+    *, agile: AgileClient | None = None, mirror_root: Path | None = None,
 ) -> dict[str, Any]:
-    live_pr, fresh_meta, block = _pre_merge_refresh_checks(gh_read, owner, short, target, full_repo, head_sha, state, failure_router, agile=agile)
+    live_pr, fresh_meta, block = _pre_merge_refresh_checks(gh_read, owner, short, target, full_repo, head_sha, state, failure_router, agile=agile, mirror_root=mirror_root)
     if block is not None:
         return block
     if target.use_merge_queue:
@@ -580,6 +580,7 @@ def _reconcile_locked(
     *, gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]],
     failure_router: Callable[[dict[str, Any]], None] | None, state: dict[str, Any], dry_run: bool,
     ci_rerun_client: GitHubClient | None = None, agile: AgileClient | None = None,
+    mirror_root: Path | None = None,
 ) -> dict[str, Any]:
     pr = gh_read.get_pr(owner, short, target.pr_number)
     if (elig := _check_pr_eligibility(pr, target, full_repo)) is not None:
@@ -588,7 +589,7 @@ def _reconcile_locked(
     rev_changed = bool(state.get("last_head_sha")) and state["last_head_sha"] != head_sha
     state["last_head_sha"] = head_sha
     v3_meta: dict[str, Any] = {}
-    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile, verdict_out=v3_meta)
+    protected, approver, prot_hold = _check_protected_gate(gh_read, owner, short, target, pr, full_repo, head_sha, rev_changed, agile=agile, verdict_out=v3_meta, mirror_root=mirror_root)
     if prot_hold is not None:
         return prot_hold
     if (m_blk := _check_mergeability(pr, target, full_repo, head_sha, state, failure_router, dry_run=dry_run)) is not None:
@@ -611,14 +612,14 @@ def _reconcile_locked(
         return {**_res(ok=True, action="ready_to_merge", reason="dry_run_merge_eligible", repo=full_repo, pr_number=target.pr_number, head_sha=head_sha), **meta}
     if gh_merge is None:
         return _merge_missing_hold(target, ci_checks, checks, full_repo, head_sha, meta)
-    return {**meta, **_merge_exact_head(gh_read, gh_merge, owner, short, target, full_repo, head_sha, required_map, state, failure_router, agile=agile)}
+    return {**meta, **_merge_exact_head(gh_read, gh_merge, owner, short, target, full_repo, head_sha, required_map, state, failure_router, agile=agile, mirror_root=mirror_root)}
 
 
 def reconcile_routine_pr(
     target: RoutinePRTarget, *, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
     review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
     state_dir: Path | None = None, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
-    agile: AgileClient | None = None,
+    agile: AgileClient | None = None, mirror_root: Path | None = None,
 ) -> dict[str, Any]:
     """Reconcile one explicitly authorized PR through protected-path, CI, review, and non-deploying merge gates."""
     ci_checks = _validate_target(target)
@@ -628,7 +629,7 @@ def reconcile_routine_pr(
         p = (state_dir / f"{key}.json") if state_dir is not None else None
         raw = json.loads(p.read_text(encoding="utf-8")) if (p is not None and p.is_file()) else None
         state = raw if isinstance(raw, dict) else {"last_head_sha": "", "routed": {}, "history": []}
-        res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile)
+        res = _reconcile_locked(target, ci_checks, owner, short, full_repo, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner or default_review_runner(), failure_router=failure_router, state=state, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile, mirror_root=mirror_root)
         if not dry_run:
             _save_state(state_dir, key, state, res)
         return res

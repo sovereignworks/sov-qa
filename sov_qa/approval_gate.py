@@ -514,8 +514,7 @@ def _resolve_evidence_inputs(
         if not expected_merge_tree and mirror_dir is not None
         else (expected_merge_tree, merge_tree_unavailable_reason)
     )
-    if eff_unavail:
-        return None, eff_tree, eff_unavail, None
+    # Always read evidence rows even when the mirror is missing so failed/revoked/invalid rows still hold.
     ev_rows = fetch_handoffs(f"test-evidence:{repo_slug}#{pr_number}")
     if len(ev_rows) >= AGILE_HANDOFF_FETCH_LIMIT:
         return None, eff_tree, eff_unavail, "evidence_handoff_list_truncated"
@@ -537,7 +536,6 @@ def evaluate_v3_policy_gate(
     expected_merge_tree: str = "",
     mirror_dir: Path | None = None,
     merge_tree_unavailable_reason: str = "",
-    prior_evidence_rows: Iterable[dict[str, Any]] | None = None,
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -588,7 +586,7 @@ def evaluate_v3_policy_gate(
         evidence_rows=ev_rows, expected_merge_tree=eff_tree,
         merge_tree_unavailable_reason=eff_unavail,
         trusted_evidence_emitters=ev_emitters, required_evidence_checks=ev_req_checks,
-        evidence_max_age=ev_max_age, prior_evidence_rows=prior_evidence_rows,
+        evidence_max_age=ev_max_age,
     )
     return {**base_out, "ok": ok, "reason": msg, "approved_by": msg.split(":", 1)[1] if ok and ":" in msg else ""}
 

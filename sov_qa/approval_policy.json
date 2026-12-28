@@ -69,6 +69,7 @@
     "sov_qa/approval_policy.json",
     "sov_qa/approval_gate.py",
     "sov_qa/two_key_gate.py",
+    "sov_qa/evidence_producer.py",
     "sov_qa/policy.py",
     "sov_qa/ast_metrics.py",
     "sov_qa/review.py",
