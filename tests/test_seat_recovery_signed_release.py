@@ -238,39 +238,84 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
             r_down = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-54", agile=agile, agent=_FakeAgent(fail=True), ledger_path=p_down)
             self.assertEqual((r_down["released"], r_down["reason"]), (False, "agent_metadata_unavailable"))
 
-    def test_crash_after_inflight_persist_before_call_id_replays_same_key(self) -> None:
-        runs_by_key: dict[str, dict[str, Any]] = {}
+    def test_crash_fallback_and_retry_same_replay_exact_select_and_conflict_halts(self) -> None:
+        import copy
 
-        class _IdemAgent:
+        class _Crash(BaseException):
+            pass
+
+        class _RouterStandin:
+            def __init__(self, *, crash_first: bool = False) -> None:
+                self.crash_first = crash_first
+                self.by_key: dict[str, tuple[str, dict[str, Any]]] = {}
+                self.sent: list[dict[str, Any]] = []
+
             def call_and_wait(self, payload: dict[str, Any], on_call_created: Any = None) -> dict[str, Any]:
+                self.sent.append(copy.deepcopy(payload))
+                if self.crash_first:
+                    self.crash_first = False
+                    raise _Crash
                 key = str(payload["idempotency_key"])
-                if key not in runs_by_key:
-                    runs_by_key[key] = {
-                        "id": "call-crash-1", "state": "done", "family": "xai",
-                        "answer": json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []}),
-                    }
+                digest = rd._payload_sha256(payload)
+                if key in self.by_key:
+                    prev_sha, prev_run = self.by_key[key]
+                    if prev_sha != digest:
+                        return {"id": None, "state": "failed", "error": "http_409: idempotency_conflict"}
+                    if on_call_created is not None:
+                        on_call_created(prev_run["id"])
+                    return dict(prev_run)
+                fam = str((payload.get("select") or {}).get("family") or "xai")
+                run = {"id": f"call-{len(self.by_key) + 1}", "state": "done", "family": fam, "answer": json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []})}
+                self.by_key[key] = (digest, run)
                 if on_call_created is not None:
-                    on_call_created(runs_by_key[key]["id"])
-                return dict(runs_by_key[key])
+                    on_call_created(run["id"])
+                return dict(run)
 
-        seat_st: dict[str, Any] = {
-            "seat_idx": 0, "status": "in_flight", "call_id": None,
-            "attempts": 1, "same_family_retries": 0, "fallback_attempts": 0,
-            "primary_family": "xai", "family": "xai", "tried_families": ["xai"],
-        }
-        state, out = rd._recover_or_run_seat(
-            agent=_IdemAgent(), base_payload={"prompt": "p"}, seat_idx=0, seat_st=seat_st,  # type: ignore[arg-type]
-            primary_alias=None, used_families={"openai"}, unavailable_families=set(),
-            candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
-            retry_backoff_s=0.0, sleep_fn=lambda _s: None,
-            idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+        cases = (
+            ("alias_plus_family", {"alias": "top-review", "family": "xai"}, "initial", {"seat_idx": 0, "status": "new", "attempts": 0, "same_family_retries": 0, "fallback_attempts": 0, "tried_families": []}),
+            ("fallback_google_after_xai", {"family": "google", "review_tier": "top"}, "fallback", {"seat_idx": 0, "status": "new", "attempts": 1, "same_family_retries": 0, "fallback_attempts": 0, "primary_family": "xai", "family": "xai", "tried_families": ["xai"]}),
+            ("retry_same", {"family": "xai", "review_tier": "top"}, "retry_same", {"seat_idx": 0, "status": "new", "attempts": 1, "same_family_retries": 0, "fallback_attempts": 0, "primary_family": "xai", "family": "xai", "tried_families": ["xai"]}),
         )
-        self.assertEqual(state, "completed")
-        self.assertIsNotNone(out)
-        assert out is not None
-        self.assertEqual(out["call_id"], "call-crash-1")
-        self.assertEqual(len(runs_by_key), 1)
-        self.assertEqual(list(runs_by_key.keys()), [f"review:{TASK_KEY}:{HEAD}:r1:s0:a1"])
+        for name, sel, mode, seat in cases:
+            with self.subTest(case=name):
+                saved: dict[str, Any] = {}
+                router = _RouterStandin(crash_first=True)
+                try:
+                    rd._dispatch_seat_attempt(
+                        agent=router, base_payload={"prompt": "P"}, seat_st=seat, sel=sel, mode=mode,  # type: ignore[arg-type]
+                        used_families={"openai"}, unavailable_families=set(),
+                        persist_fn=lambda *_a, _s=saved, _st=seat: _s.update(copy.deepcopy(_st)),
+                        retry_backoff_s=0.0, sleep_fn=lambda _s: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+                    )
+                except _Crash:
+                    pass
+                state, out = rd._recover_or_run_seat(
+                    agent=router, base_payload={"prompt": "P"}, seat_idx=0, seat_st=saved,  # type: ignore[arg-type]
+                    primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
+                    candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
+                    retry_backoff_s=0.0, sleep_fn=lambda _s: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+                )
+                self.assertEqual(state, "completed", (name, out))
+                self.assertEqual(router.sent[0], router.sent[1])
+                self.assertEqual(len(router.by_key), 1)
+
+                # Same key + altered prompt text MUST halt WITHOUT sending!
+                bad_saved = copy.deepcopy(seat)
+                router_m = _RouterStandin()
+                m_state, m_out, _m_kind = rd._replay_inflight_no_call_id(
+                    agent=router_m, base_payload={"prompt": "DIFFERENT"}, seat_idx=0, seat_st=bad_saved,  # type: ignore[arg-type]
+                    primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
+                    persist_fn=lambda *_a: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+                )
+                self.assertEqual(m_state, "routing_fault")
+                self.assertEqual(m_out["summary"] if m_out else "", "idempotency_replay_payload_mismatch")
+                self.assertEqual(len(router_m.sent), 0)
+
+        # Router returning idempotency_conflict MUST stop with routing_fault (never retry/fallback)!
+        st_c: dict[str, Any] = {"seat_idx": 0, "status": "in_flight", "attempts": 1, "tried_families": ["xai"]}
+        c_st, c_out, c_kind = rd._record_seat_call_result(st_c, {"id": None, "state": "failed", "error": "http_409: idempotency_conflict"}, "xai", {"openai"}, set(), lambda *_a: None)
+        self.assertEqual((c_st, c_kind), ("routing_fault", "idempotency_conflict"))
+        self.assertIn("idempotency_conflict", (c_out or {}).get("summary", ""))
 
 
 if __name__ == "__main__":

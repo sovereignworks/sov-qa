@@ -403,6 +403,12 @@ def _record_seat_call_result(
         seat_st.update({"family": rfam, "primary_family": str(seat_st.get("primary_family") or rfam), "tried_families": sorted({*list(seat_st.get("tried_families") or []), rfam})})
     if run.get("id"):
         seat_st["call_id"] = run["id"]
+    err_text = str(run.get("error") or run.get("state") or "")
+    if "idempotency_conflict" in err_text.lower():
+        reason = f"reviewer_idempotency_conflict:{err_text}"
+        seat_st.update({"status": "routing_fault", "last_outcome": "idempotency_conflict", "last_error": reason})
+        persist_fn("pending_seat_recovery")
+        return "routing_fault", {"call_id": run.get("id"), "family": rfam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, "idempotency_conflict"
     outcome = _classify_call_outcome(run)
     if outcome == "done":
         st, out = _finalize_seat_done(seat_st, run, used_families, persist_fn)
@@ -413,9 +419,13 @@ def _record_seat_call_result(
         return "pending", None, "pending"
     if outcome == "unavailable" and rfam:
         unavailable_families.add(rfam)
-    seat_st.update({"status": outcome, "last_outcome": outcome, "last_error": str(run.get("error") or run.get("state") or outcome)})
+    seat_st.update({"status": outcome, "last_outcome": outcome, "last_error": err_text or outcome})
     persist_fn()
     return None, None, outcome
+
+
+def _payload_sha256(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _dispatch_seat_attempt(
@@ -427,12 +437,19 @@ def _dispatch_seat_attempt(
     if mode == "retry_same" and retry_backoff_s > 0:
         sleep_fn(retry_backoff_s)
     sfam = str(sel.get("family") or "").strip().lower()
+    attempt_num = int(seat_st.get("attempts") or 0) + 1
+    dispatch_select = dict(sel)
+    req_payload = {**base_payload, "select": dispatch_select}
+    if idempotency_prefix:
+        req_payload["idempotency_key"] = f"{idempotency_prefix}:s{seat_st.get('seat_idx', 0)}:a{attempt_num}"
     seat_st.update({
-        "status": "in_flight", "call_id": None, "attempts": int(seat_st.get("attempts") or 0) + 1,
+        "status": "in_flight", "call_id": None, "attempts": attempt_num,
         "same_family_retries": int(seat_st.get("same_family_retries") or 0) + (1 if mode == "retry_same" else 0),
         "fallback_attempts": int(seat_st.get("fallback_attempts") or 0) + (1 if mode == "fallback" else 0),
         "primary_family": str(seat_st.get("primary_family") or sfam),
         "tried_families": sorted({*list(seat_st.get("tried_families") or []), *([sfam] if sfam else [])}),
+        "dispatch_select": dispatch_select,
+        "dispatch_payload_sha256": _payload_sha256(req_payload),
     })
     persist_fn()
 
@@ -440,9 +457,6 @@ def _dispatch_seat_attempt(
         seat_st["call_id"] = cid
         persist_fn("pending_seat_recovery")
 
-    req_payload = {**base_payload, "select": sel}
-    if idempotency_prefix:
-        req_payload["idempotency_key"] = f"{idempotency_prefix}:s{seat_st.get('seat_idx', 0)}:a{seat_st['attempts']}"
     run = _invoke_agent_safe(agent, req_payload, on_call_created=_on_created)
     return _record_seat_call_result(seat_st, run, sfam, used_families, unavailable_families, persist_fn)
 
@@ -459,13 +473,26 @@ def _replay_inflight_no_call_id(
     primary_alias: str | None, used_families: set[str], unavailable_families: set[str],
     persist_fn: Callable[..., None], idempotency_prefix: str,
 ) -> tuple[str | None, dict | None, str]:
-    fam = str(seat_st.get("family") or seat_st.get("primary_family") or "").strip().lower()
-    sel: dict = {"family": fam, "review_tier": "top"} if fam else ({"alias": primary_alias} if primary_alias else {})
+    _ = primary_alias
+    stored_sel = seat_st.get("dispatch_select")
+    stored_sha = str(seat_st.get("dispatch_payload_sha256") or "")
+    if not isinstance(stored_sel, dict) or not stored_sha:
+        reason = "idempotency_replay_missing_dispatch_record"
+        seat_st.update({"status": "routing_fault", "last_outcome": reason, "last_error": reason})
+        persist_fn("pending_seat_recovery")
+        return "routing_fault", {"call_id": None, "family": "", "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
+    sel = dict(stored_sel)
+    fam = str(sel.get("family") or "").strip().lower()
     req_payload = {
         **base_payload,
         "select": sel,
         "idempotency_key": f"{idempotency_prefix}:s{seat_idx}:a{int(seat_st.get('attempts') or 1)}",
     }
+    if _payload_sha256(req_payload) != stored_sha:
+        reason = "idempotency_replay_payload_mismatch"
+        seat_st.update({"status": "routing_fault", "last_outcome": reason, "last_error": reason})
+        persist_fn("pending_seat_recovery")
+        return "routing_fault", {"call_id": None, "family": fam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
 
     def _on_created(cid: str) -> None:
         seat_st["call_id"] = cid
