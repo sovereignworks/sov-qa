@@ -276,6 +276,16 @@ class TestTrustedAdjudicationRereadExtra(unittest.TestCase):
                     self.assertEqual(state["architect_hold"]["architect_decision"]["findings_count"], 2)
                     self.assertEqual(state["architect_hold"]["architect_decision"]["details_source"], "review_ledger")
                     self.assertNotIn("SUPER_SECRET_TOKEN_12345", json.dumps(routed[0]))
+        # Verify real loop/default task_key shapes are preserved; invalid non-empty becomes 'unreadable'.
+        for raw_tk, expected_tk in (
+            ("sovereignworks/sov-workflow#54", "sovereignworks/sov-workflow#54"),
+            ("sovereignworks/sov-qa:story:3f2a9c1b", "sovereignworks/sov-qa:story:3f2a9c1b"),
+            ("task-1", "task-1"),
+            ("bad key with spaces", "unreadable"),
+            ("", ""),
+        ):
+            dec = rd._safe_architect_decision({"task_key": raw_tk})
+            self.assertEqual(dec["task_key"] if dec else None, expected_tk)
 
 
 if __name__ == "__main__":

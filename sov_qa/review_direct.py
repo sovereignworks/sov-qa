@@ -1250,6 +1250,7 @@ def review_direct_pr(
 
 
 _SAFE_PR_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]{1,8}$")
+_SAFE_TASK_KEY_RE = re.compile(r"^[A-Za-z0-9._:/#-]{1,128}$")
 _SAFE_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -1290,6 +1291,7 @@ def _safe_architect_decision(raw_dec: object) -> dict | None:
     if not isinstance(raw_dec, dict):
         return None
     tk = str(raw_dec.get("task_key") or "").strip()
+    safe_tk = tk if _SAFE_TASK_KEY_RE.fullmatch(tk) else ("unreadable" if tk else "")
     pk = str(raw_dec.get("pr_key") or "").strip()
     prior = _safe_sha40(raw_dec.get("prior_sha"))
     findings = raw_dec.get("findings")
@@ -1297,7 +1299,7 @@ def _safe_architect_decision(raw_dec: object) -> dict | None:
         "next_owner": "architect" if str(raw_dec.get("next_owner") or "") == "architect" else "operator",
         "reason": _stable_code(raw_dec.get("reason")),
         "stop_automatic_calls": bool(raw_dec.get("stop_automatic_calls")),
-        "task_key": tk if _SAFE_ID_RE.fullmatch(tk) else "",
+        "task_key": safe_tk,
         "pr_key": pk if _SAFE_PR_KEY_RE.fullmatch(pk) else "",
         "head_sha": _safe_sha40(raw_dec.get("head_sha")),
         "prior_sha": prior or None,
