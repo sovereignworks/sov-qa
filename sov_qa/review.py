@@ -848,7 +848,11 @@ def _record_preflight_error(
     expected_head_sha: str,
     live_head_sha: str,
 ) -> None:
-    """Append a zero-seat preflight mismatch to ledger history without locking status."""
+    """Append a zero-seat preflight mismatch to ledger history without locking status.
+
+    Note: a round already running concurrently builds its entry from an earlier
+    snapshot, so one diagnostic preflight note can be lost on overwrite; acceptable for a note.
+    """
     if ledger_file is None:
         return
     with _review_file_lock(ledger_file):

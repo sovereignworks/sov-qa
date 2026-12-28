@@ -36,6 +36,15 @@ class TestZeroSeatStaleHeadPreflight(unittest.TestCase):
             self.assertEqual((first["ok"], first["reason"], first["model_calls"], len(ag1.calls)), (False, "stale_head_evidence", 0, 0))
             mid = json.loads(ledger.read_text(encoding="utf-8"))["t-typo"]
             self.assertNotEqual(mid.get("status"), "awaiting_architect_decision")
+            self.assertNotIn("status", mid)
+            self.assertEqual(review_mod._entry_rank(mid), (0, 0, 0))
+            self.assertEqual(
+                review_mod._check_round_preconditions(
+                    mid, task_key="t-typo", pr_key="sovereignworks/sov-canary#87",
+                    head_sha=SHA1, max_rounds=2,
+                ),
+                (None, 1),
+            )
             self.assertEqual(len(mid["preflight_errors"]), 1)
             self.assertEqual(mid["preflight_errors"][0]["expected_head_sha"], SHA2)
             self.assertEqual(mid["preflight_errors"][0]["live_head_sha"], SHA1)
