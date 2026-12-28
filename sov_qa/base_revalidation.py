@@ -15,6 +15,7 @@ from typing import Any
 SOVWORKS_REVIEWER_APP_ID = 6105695
 GITHUB_ACTIONS_APP_ID = 15368
 DEFAULT_APPROVED_DESTINATION_REF = "main"
+TEST_FORMAT_REVAL_REPOS = frozenset({"sovereignworks/sov-qa"})
 VALID_DIFF_STATUSES = frozenset({"A", "D", "M", "T"})
 CANONICAL_FAMILIES = frozenset({"google", "anthropic", "openai", "xai", "meta"})
 HOLD_LABELS = frozenset({
@@ -292,8 +293,12 @@ def should_attempt_base_revalidation(prev: dict[str, Any], head_sha: str, base_s
     return bool(approved_sha and old_base and new_head and new_base and new_head != approved_sha and new_base != old_base)
 
 
-def should_attempt_test_format_revalidation(prev: dict[str, Any], head_sha: str, base_sha: str) -> bool:
-    """Return True only when an approved SHA exists, base is unchanged, and head moved."""
+def should_attempt_test_format_revalidation(
+    prev: dict[str, Any], head_sha: str, base_sha: str, *, full_repo: str = "",
+) -> bool:
+    """Return True only for allowlisted repo when approved SHA exists, base is unchanged, and head moved."""
+    if full_repo and full_repo.strip().lower() not in TEST_FORMAT_REVAL_REPOS:
+        return False
     approved_sha = _is_sha40(prev.get("approved_sha"))
     old_base = _is_sha40(prev.get("base_sha"))
     new_head = _is_sha40(head_sha)
@@ -314,10 +319,12 @@ def _is_test_py_path(path: str) -> bool:
 def _verify_ci_test_check(checks: list[dict[str, Any]], *, app_id: int = GITHUB_ACTIONS_APP_ID) -> tuple[int | None, str]:
     matches = [c for c in checks if isinstance(c, dict) and c.get("name") == "test" and c.get("app_id") == app_id]
     if not matches:
-        return None, "ci_test_check_not_success"
+        return None, "ci_test_check_pending"
     latest = max(matches, key=lambda c: (int(c.get("id") or 0), str(c.get("completed_at") or "")))
-    if str(latest.get("status") or "").lower() != "completed" or str(latest.get("conclusion") or "").lower() != "success":
-        return None, "ci_test_check_not_success"
+    if str(latest.get("status") or "").lower() != "completed":
+        return None, "ci_test_check_pending"
+    if str(latest.get("conclusion") or "").lower() != "success":
+        return None, "ci_test_check_failed"
     return int(latest.get("id") or 0), ""
 
 
@@ -419,6 +426,8 @@ def evaluate_test_format_revalidation(
     ci_app_id: int = GITHUB_ACTIONS_APP_ID,
 ) -> tuple[dict[str, Any] | None, str]:
     """Validate narrow AST- and comment-identical test-only formatting on a direct child of approved head."""
+    if full_repo.strip().lower() not in TEST_FORMAT_REVAL_REPOS:
+        return None, "test_format_repo_ineligible"
     if (pre_err := _check_pr_preconditions(pr, full_repo, head_sha, expected_head_sha)):
         return None, pre_err
     ev, ev_err = _validate_ledger_evidence(prev, task_key=task_key, pr_key=pr_key, author_family=author_family, needed=needed)
@@ -427,6 +436,12 @@ def evaluate_test_format_revalidation(
     clean_head = _is_sha40(head_sha)
     if _is_sha40(base_sha) != ev["old_base_sha"] or clean_head == ev["approved_sha"]:
         return None, "test_format_base_or_head_ineligible"
+    mirror = (mirror_root / f"{short}.git") if mirror_root is not None else Path("/nonexistent")
+    git_proof, git_err = _verify_test_format_only(
+        mirror, approved_sha=ev["approved_sha"], new_head=clean_head, policy_paths=policy_paths,
+    )
+    if git_proof is None:
+        return None, git_err
     orig_check_id, chk_err = _verify_trusted_check_run(
         orig_checks, check_name=check_name, app_id=review_app_id, author_family=author_family, seats=ev["seats"],
     )
@@ -435,12 +450,6 @@ def evaluate_test_format_revalidation(
     ci_test_check_id, ci_err = _verify_ci_test_check(new_head_checks, app_id=ci_app_id)
     if ci_test_check_id is None:
         return None, ci_err
-    mirror = (mirror_root / f"{short}.git") if mirror_root is not None else Path("/nonexistent")
-    git_proof, git_err = _verify_test_format_only(
-        mirror, approved_sha=ev["approved_sha"], new_head=clean_head, policy_paths=policy_paths,
-    )
-    if git_proof is None:
-        return None, git_err
     new_base_ref = str((pr.get("base") or {}).get("ref") or "").strip()
     mode = "test_only_format_revalidation"
     proof_sha256 = _sha256_json({

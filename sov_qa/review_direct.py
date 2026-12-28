@@ -948,7 +948,7 @@ def _begin_round_recovery(
 
 _RETRYABLE_REVAL_REASONS = frozenset({
     "mirror_unavailable", "mirror_commit_missing", "base_revalidation_transient_error",
-    "ci_test_check_not_success",
+    "ci_test_check_pending",
     "live_pr_ref_changed", "live_pr_not_open_or_draft", "live_pr_hold_label_present", "live_pr_cross_repo_mismatch",
 })
 
@@ -1004,48 +1004,12 @@ def _stamp_revalidation_check(
     return int((posted or {}).get("id") or 0), False
 
 
-def _try_base_only_revalidation(
-    *, gh: GitHubClient, owner: str, short: str, full_repo: str, pr_number: int, pr: dict,
-    ledger_file: Path, task_key: str, pr_key: str, clean_author: str, head_sha: str, base_sha: str,
-    max_rounds: int, expected_head_sha: str | None, policy_paths: list[str], mirror_root: Path | None,
+def _finish_revalidation(
+    *, gh: GitHubClient, owner: str, short: str, full_repo: str, pr_number: int,
+    ledger_file: Path, task_key: str, pr_key: str, prev: dict, proof: dict,
+    clean_author: str, head_sha: str, base_sha: str, needed: int,
     advisory_budget_lines: list[str], budget_telemetry: dict | None, advisory_budget_edit: bool,
-    review_app_id: int, approved_destination_ref: str,
-) -> dict | None:
-    prev = _read_ledger_entry_readonly(ledger_file, task_key, pr_key)
-    base_move = should_attempt_base_revalidation(prev, head_sha, base_sha)
-    test_fmt = (not base_move) and should_attempt_test_format_revalidation(prev, head_sha, base_sha)
-    if not base_move and not test_fmt:
-        return None
-    mirror_ok = mirror_root is not None and (mirror_root / f"{short}.git").is_dir()
-    if not mirror_ok and prev.get("status") == "approved":
-        return None
-    needed = max(1, required_reviewer_families(policy_paths))
-    try:
-        orig_checks = gh.list_check_runs(owner, short, str(prev["approved_sha"]).strip().lower())
-        new_checks = gh.list_check_runs(owner, short, head_sha)
-    except (HttpClientError, TimeoutError, OSError):
-        return _retryable_result("base_revalidation_transient_error", full_repo, pr_number, head_sha, clean_author, [])
-    if test_fmt:
-        proof, reval_err = evaluate_test_format_revalidation(
-            prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
-            author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
-            expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
-            orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
-            review_app_id=review_app_id,
-        )
-    else:
-        proof, reval_err = evaluate_base_revalidation(
-            prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
-            author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
-            expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
-            orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
-            review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
-        )
-    if proof is None:
-        return _fail_base_revalidation(
-            ledger_file, task_key, pr_key, prev, reason=reval_err, full_repo=full_repo,
-            pr_number=pr_number, head_sha=head_sha, clean_author=clean_author, max_rounds=max_rounds,
-        )
+) -> dict:
     try:
         live_pr = gh.get_pr(owner, short, pr_number)
     except (HttpClientError, TimeoutError, OSError):
@@ -1078,6 +1042,87 @@ def _try_base_only_revalidation(
         "statement_growth": telemetry.get("statement_growth"),
         "stop_automatic_calls": False, "escalate_to_architect": False, "next_owner": None,
     }
+
+
+def _handle_test_format_revalidation(
+    *, gh: GitHubClient, owner: str, short: str, full_repo: str, pr_number: int, pr: dict,
+    ledger_file: Path, task_key: str, pr_key: str, prev: dict, clean_author: str,
+    head_sha: str, base_sha: str, expected_head_sha: str | None, policy_paths: list[str],
+    mirror_root: Path | None, orig_checks: list[dict], new_checks: list[dict], needed: int,
+    advisory_budget_lines: list[str], budget_telemetry: dict | None, advisory_budget_edit: bool,
+    review_app_id: int,
+) -> dict | None:
+    proof, reval_err = evaluate_test_format_revalidation(
+        prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
+        author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
+        expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
+        orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
+        review_app_id=review_app_id,
+    )
+    if proof is None:
+        if reval_err == "ci_test_check_pending":
+            return _retryable_result(reval_err, full_repo, pr_number, head_sha, clean_author, [])
+        if reval_err == "ci_test_check_failed":
+            return {"ok": False, "approved": False, "retryable": False, "reason": reval_err, "head_sha": head_sha, "seats": []}
+        return None
+    return _finish_revalidation(
+        gh=gh, owner=owner, short=short, full_repo=full_repo, pr_number=pr_number,
+        ledger_file=ledger_file, task_key=task_key, pr_key=pr_key, prev=prev, proof=proof,
+        clean_author=clean_author, head_sha=head_sha, base_sha=base_sha, needed=needed,
+        advisory_budget_lines=advisory_budget_lines, budget_telemetry=budget_telemetry,
+        advisory_budget_edit=advisory_budget_edit,
+    )
+
+
+def _try_base_only_revalidation(
+    *, gh: GitHubClient, owner: str, short: str, full_repo: str, pr_number: int, pr: dict,
+    ledger_file: Path, task_key: str, pr_key: str, clean_author: str, head_sha: str, base_sha: str,
+    max_rounds: int, expected_head_sha: str | None, policy_paths: list[str], mirror_root: Path | None,
+    advisory_budget_lines: list[str], budget_telemetry: dict | None, advisory_budget_edit: bool,
+    review_app_id: int, approved_destination_ref: str,
+) -> dict | None:
+    prev = _read_ledger_entry_readonly(ledger_file, task_key, pr_key)
+    base_move = should_attempt_base_revalidation(prev, head_sha, base_sha)
+    test_fmt = (not base_move) and should_attempt_test_format_revalidation(prev, head_sha, base_sha, full_repo=full_repo)
+    if not base_move and not test_fmt:
+        return None
+    mirror_ok = mirror_root is not None and (mirror_root / f"{short}.git").is_dir()
+    if not mirror_ok and prev.get("status") == "approved":
+        return None
+    needed = max(1, required_reviewer_families(policy_paths))
+    try:
+        orig_checks = gh.list_check_runs(owner, short, str(prev["approved_sha"]).strip().lower())
+        new_checks = gh.list_check_runs(owner, short, head_sha)
+    except (HttpClientError, TimeoutError, OSError):
+        return _retryable_result("base_revalidation_transient_error", full_repo, pr_number, head_sha, clean_author, [])
+    if test_fmt:
+        return _handle_test_format_revalidation(
+            gh=gh, owner=owner, short=short, full_repo=full_repo, pr_number=pr_number, pr=pr,
+            ledger_file=ledger_file, task_key=task_key, pr_key=pr_key, prev=prev, clean_author=clean_author,
+            head_sha=head_sha, base_sha=base_sha, expected_head_sha=expected_head_sha, policy_paths=policy_paths,
+            mirror_root=mirror_root, orig_checks=orig_checks, new_checks=new_checks, needed=needed,
+            advisory_budget_lines=advisory_budget_lines, budget_telemetry=budget_telemetry,
+            advisory_budget_edit=advisory_budget_edit, review_app_id=review_app_id,
+        )
+    proof, reval_err = evaluate_base_revalidation(
+        prev=prev, pr=pr, full_repo=full_repo, task_key=task_key, pr_key=pr_key,
+        author_family=clean_author, needed=needed, head_sha=head_sha, base_sha=base_sha,
+        expected_head_sha=expected_head_sha, policy_paths=policy_paths, mirror_root=mirror_root, short=short,
+        orig_checks=orig_checks, new_head_checks=new_checks, check_name=REVIEW_CHECK_NAME,
+        review_app_id=review_app_id, approved_destination_ref=approved_destination_ref,
+    )
+    if proof is None:
+        return _fail_base_revalidation(
+            ledger_file, task_key, pr_key, prev, reason=reval_err, full_repo=full_repo,
+            pr_number=pr_number, head_sha=head_sha, clean_author=clean_author, max_rounds=max_rounds,
+        )
+    return _finish_revalidation(
+        gh=gh, owner=owner, short=short, full_repo=full_repo, pr_number=pr_number,
+        ledger_file=ledger_file, task_key=task_key, pr_key=pr_key, prev=prev, proof=proof,
+        clean_author=clean_author, head_sha=head_sha, base_sha=base_sha, needed=needed,
+        advisory_budget_lines=advisory_budget_lines, budget_telemetry=budget_telemetry,
+        advisory_budget_edit=advisory_budget_edit,
+    )
 
 
 def _run_direct_pr_round(
