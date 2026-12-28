@@ -636,13 +636,17 @@ def _extract_covered_fps(resolved_items: list[Any]) -> tuple[set[str], str | Non
     return covered, None
 
 
+def _ancestry_hold_findings(prev: dict[str, Any], last_entry: dict[str, Any], extra_findings: list[str] | None) -> list[str]:
+    dec = prev.get("architect_decision") or {}
+    combined = [*list(last_entry.get("findings") or []), *list(prev.get("findings") or []), *list(dec.get("findings") or [])]
+    return [*list(dict.fromkeys(combined)), *(extra_findings or [])]
+
+
 def _collect_prior_findings(prev: dict[str, Any], extra_findings: list[str] | None) -> list[str]:
     dissent = prev.get("dissent_history") or []
     last_entry = dissent[-1] if dissent and isinstance(dissent[-1], dict) else {}
     if _is_ancestry_hold(prev):
-        dec = prev.get("architect_decision") or {}
-        combined = [*list(last_entry.get("findings") or []), *list(prev.get("findings") or []), *list(dec.get("findings") or [])]
-        return [*list(dict.fromkeys(combined)), *(extra_findings or [])]
+        return _ancestry_hold_findings(prev, last_entry, extra_findings)
     last_findings = list(last_entry.get("findings") or prev.get("findings") or [])
     if _is_seat_recovery_hold(prev):
         dec = prev.get("architect_decision") or {}
