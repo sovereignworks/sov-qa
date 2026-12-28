@@ -191,7 +191,13 @@ def _parse_adjudication_shas(rec: dict[str, Any], approved_sha: str, old_base_sh
     return {"tree_sha": tree_sha, "parent_sha": parent_sha, "expected_prior_round_sha": prior_sha}, ""
 
 
-def _validate_adjudication_dissent(prev: dict[str, Any], expected_prior_sha: str) -> tuple[dict[str, Any] | None, str]:
+def _norm_finding_fp(text: str) -> str:
+    return hashlib.sha256(" ".join(str(text or "").strip().lower().split()).encode("utf-8")).hexdigest()[:16]
+
+
+def _validate_adjudication_dissent(
+    prev: dict[str, Any], expected_prior_sha: str, resolved_fps: list[str],
+) -> tuple[dict[str, Any] | None, str]:
     if _is_sha40(prev.get("last_reviewed_sha")) != expected_prior_sha:
         return None, "ledger_last_reviewed_sha_mismatch"
     history = prev.get("dissent_history")
@@ -202,6 +208,12 @@ def _validate_adjudication_dissent(prev: dict[str, Any], expected_prior_sha: str
         return None, "adjudication_prior_dissent_mismatch"
     if latest.get("out_of_scope_critical_findings") or latest.get("conflicting_findings"):
         return None, "ledger_unresolved_findings"
+    raw_findings = latest.get("findings")
+    if not isinstance(raw_findings, list) or not raw_findings:
+        return None, "adjudication_prior_dissent_missing_findings"
+    required_fps = {_norm_finding_fp(f) for f in raw_findings}
+    if not required_fps.issubset(set(resolved_fps)) or set(resolved_fps) != required_fps:
+        return None, "adjudication_unresolved_findings"
     return latest, ""
 
 
@@ -226,7 +238,7 @@ def _validate_adjudication_record(
     shas, sha_err = _parse_adjudication_shas(rec, approved_sha, old_base_sha)
     if shas is None:
         return None, None, sha_err
-    latest, dis_err = _validate_adjudication_dissent(prev, shas["expected_prior_round_sha"])
+    latest, dis_err = _validate_adjudication_dissent(prev, shas["expected_prior_round_sha"], list(fps))
     if latest is None:
         return None, None, dis_err
     adj = {
@@ -308,7 +320,7 @@ def _verify_adjudicated_check_run(
         return None, "trusted_adjudication_check_missing"
     chk = matched[0]
     chk_sha = _is_sha40(chk.get("head_sha"))
-    if chk_sha and chk_sha != approved_sha:
+    if not chk_sha or chk_sha != approved_sha:
         return None, "trusted_adjudication_check_head_mismatch"
     if str(chk.get("status") or "").lower() != "completed" or str(chk.get("conclusion") or "").lower() != "success":
         return None, "trusted_review_check_not_success"

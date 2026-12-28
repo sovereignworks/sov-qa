@@ -243,6 +243,15 @@ class TestAdjudicationBaseRevalidation(unittest.TestCase):
             self.assertFalse(res_missing["ok"])
             self.assertEqual(res_missing["reason"], "author_identity_missing")
 
+            # Operator --origin-author alone MUST NOT replace missing ledger provenance on a bot PR.
+            res_unchecked = adjudicate_pr_round_cap(
+                repo_slug=REPO, pr_number=PR_NUM, disposition=_make_disposition(shas),
+                enrolled=enrolled, gh=gh, agile=agile, ledger_path=ledger, mirror_root=mirror_root,
+                trusted_origin_author="neon", require_independent_origin=True,
+            )
+            self.assertFalse(res_unchecked["ok"])
+            self.assertEqual(res_unchecked["reason"], "author_identity_missing")
+
     def test_full_hold_adjudication_base_revalidation_and_tamper_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td_s:
             td = Path(td_s)
@@ -267,7 +276,7 @@ class TestAdjudicationBaseRevalidation(unittest.TestCase):
             self.assertFalse(prev["dissent_history"][-1]["approved"])
             self.assertTrue(should_attempt_base_revalidation(prev, shas["merged_head_sha"], shas["new_base_sha"]))
 
-            orig_checks = list(gh.posted_checks)
+            orig_checks = [{**c, "head_sha": shas["head_sha"]} for c in gh.posted_checks]
             proof, err = evaluate_base_revalidation(
                 prev=prev, pr=_pr_obj(shas["merged_head_sha"], shas["new_base_sha"]),
                 full_repo=REPO, task_key=TASK_KEY, pr_key=TASK_KEY, author_family="google", needed=1,
@@ -358,6 +367,32 @@ class TestAdjudicationBaseRevalidation(unittest.TestCase):
                 mirror_root=mirror_root, short="sov-shell", orig_checks=wrong_id_chk, new_head_checks=[],
             )
             self.assertNotEqual(err_id, "")
+
+            # Original check run with absent, empty, or wrong head_sha MUST fail closed.
+            no_head = {k: v for k, v in orig_checks[0].items() if k != "head_sha"}
+            for bad_chk in (no_head, {**orig_checks[0], "head_sha": ""}, {**orig_checks[0], "head_sha": "0" * 40}):
+                _, err_h = evaluate_base_revalidation(
+                    prev=prev, pr=_pr_obj(shas["merged_head_sha"], shas["new_base_sha"]),
+                    full_repo=REPO, task_key=TASK_KEY, pr_key=TASK_KEY, author_family="google", needed=1,
+                    head_sha=shas["merged_head_sha"], base_sha=shas["new_base_sha"],
+                    expected_head_sha=shas["merged_head_sha"], policy_paths=["sov_shell/app.py"],
+                    mirror_root=mirror_root, short="sov-shell", orig_checks=[bad_chk], new_head_checks=[],
+                )
+                self.assertEqual(err_h, "trusted_adjudication_check_head_mismatch")
+
+            # Extra unresolved R2 finding MUST fail closed (exact last-dissent coverage required).
+            extra_finding_prev = {
+                **prev,
+                "dissent_history": [{**prev["dissent_history"][-1], "findings": [FINDING_TEXT, "second unresolved finding"]}],
+            }
+            _, err_unres = evaluate_base_revalidation(
+                prev=extra_finding_prev, pr=_pr_obj(shas["merged_head_sha"], shas["new_base_sha"]),
+                full_repo=REPO, task_key=TASK_KEY, pr_key=TASK_KEY, author_family="google", needed=1,
+                head_sha=shas["merged_head_sha"], base_sha=shas["new_base_sha"],
+                expected_head_sha=shas["merged_head_sha"], policy_paths=["sov_shell/app.py"],
+                mirror_root=mirror_root, short="sov-shell", orig_checks=orig_checks, new_head_checks=[],
+            )
+            self.assertEqual(err_unres, "adjudication_unresolved_findings")
 
             # Tampered handoff body digest in ledger MUST fail closed.
             bad_digest_prev = {
