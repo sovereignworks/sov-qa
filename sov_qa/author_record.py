@@ -56,20 +56,24 @@ def record_author_provenance(
     )
 
 
-def _validate_author_row(
-    row: dict[str, Any], *, repo_slug: str, pr_number: int, head_sha: str,
-) -> tuple[dict[str, str] | None, str]:
+def _check_author_envelope(row: dict[str, Any], repo_slug: str, pr_number: int) -> tuple[str, str]:
     sender = row.get("sender_id")
     if not isinstance(sender, str) or not sender or sender != sender.strip():
-        return None, "author_record_malformed_sender"
+        return "", "author_record_malformed_sender"
     if sender.casefold() in BOT_SUBMITTER_LOGINS:
-        return None, "author_record_bot_sender"
+        return "", "author_record_bot_sender"
     if row.get("recipient") != AUTHOR_RECORD_RECIPIENT:
-        return None, "author_record_wrong_recipient"
+        return "", "author_record_wrong_recipient"
     if row.get("ref_id") != author_record_ref_id(repo_slug, pr_number):
-        return None, "author_record_wrong_ref_id"
+        return "", "author_record_wrong_ref_id"
+    return sender, ""
+
+
+def _parse_author_payload(
+    raw_body: Any, sender: str, repo_slug: str, pr_number: int, head_sha: str,
+) -> tuple[dict[str, str] | None, str]:
     try:
-        obj = json.loads(str(row.get("body") or ""))
+        obj = json.loads(str(raw_body or ""))
     except (ValueError, TypeError):
         return None, "author_record_invalid_json"
     if not isinstance(obj, dict) or obj.get("schema") != AUTHOR_RECORD_SCHEMA:
@@ -93,6 +97,15 @@ def _validate_author_row(
         "lane": lane,
         "head_sha": rec_sha,
     }, ""
+
+
+def _validate_author_row(
+    row: dict[str, Any], *, repo_slug: str, pr_number: int, head_sha: str,
+) -> tuple[dict[str, str] | None, str]:
+    sender, env_err = _check_author_envelope(row, repo_slug, pr_number)
+    if env_err:
+        return None, env_err
+    return _parse_author_payload(row.get("body"), sender, repo_slug, pr_number, head_sha)
 
 
 def extract_verified_author_record(
@@ -127,6 +140,25 @@ def extract_verified_author_record(
     return first, ""
 
 
+def _map_non_bot_login(raw: str) -> str:
+    clean = str(raw or "").strip().lower()
+    if not clean or clean in BOT_SUBMITTER_LOGINS:
+        return ""
+    return GITHUB_LOGIN_TO_PRINCIPAL.get(clean, "")
+
+
+def _check_caller_confirmation(principal: str, caller_origin: str) -> str:
+    clean_caller = str(caller_origin or "").strip()
+    if not clean_caller:
+        return ""
+    mapped_caller = GITHUB_LOGIN_TO_PRINCIPAL.get(clean_caller.casefold(), clean_caller)
+    if mapped_caller.casefold() in BOT_SUBMITTER_LOGINS:
+        return "author_identity_missing"
+    if principal.casefold() != mapped_caller.casefold():
+        return "author_identity_conflict"
+    return ""
+
+
 def resolve_verified_author_principal(
     *,
     github_login: str,
@@ -137,13 +169,9 @@ def resolve_verified_author_principal(
     caller_origin: str = "",
 ) -> tuple[str, str]:
     """Resolve non-bot author principal from verified builder record or mapped GitHub login; never trust bare caller_origin."""
-    login = str(github_login or "").strip().lower()
-    mapped_login = "" if (not login or login in BOT_SUBMITTER_LOGINS) else GITHUB_LOGIN_TO_PRINCIPAL.get(login, "")
-    clean_caller = str(caller_origin or "").strip()
-    mapped_caller = GITHUB_LOGIN_TO_PRINCIPAL.get(clean_caller.casefold(), clean_caller) if clean_caller else ""
-    if mapped_caller and mapped_caller.casefold() in BOT_SUBMITTER_LOGINS:
+    mapped_login = _map_non_bot_login(github_login)
+    if caller_origin and _map_non_bot_login(caller_origin) == "" and str(caller_origin).strip().lower() in BOT_SUBMITTER_LOGINS:
         return "", "author_identity_missing"
-
     rec: dict[str, str] | None = None
     rec_err = "author_record_missing"
     if author_rows is not None:
@@ -152,12 +180,10 @@ def resolve_verified_author_principal(
         )
         if rec_err == "author_record_conflict":
             return "", "author_record_conflict"
-
     principal = rec["principal"] if rec is not None else mapped_login
     if not principal:
         return "", rec_err if author_rows is not None else "author_identity_missing"
     if rec is not None and mapped_login and rec["principal"].casefold() != mapped_login.casefold():
         return "", "author_identity_conflict"
-    if mapped_caller and principal.casefold() != mapped_caller.casefold():
-        return "", "author_identity_conflict"
-    return principal, ""
+    conf_err = _check_caller_confirmation(principal, caller_origin)
+    return ("", conf_err) if conf_err else (principal, "")
