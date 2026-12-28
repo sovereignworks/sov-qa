@@ -328,6 +328,52 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
         )
         self.assertEqual((res["ok"], res["reason"]), (False, "unrelated_repair_path:tools/runner.py"))
 
+    def test_seat_recovery_rejects_intermediate_commit_outside_policy_paths(self) -> None:
+        work = self.root / "work_inter"
+        mirror = self.root / "sov-qa-inter.git"
+        work.mkdir()
+        _git(work, "init", "-b", "main")
+        (work / "tools").mkdir()
+        (work / "tools" / "runner.py").write_text("x = 1\n", encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-m", "base")
+        base_sha = _git(work, "rev-parse", "HEAD")
+        _git(work, "checkout", "-b", "feat/inter")
+        (work / "tools" / "runner.py").write_text("x = 2\n", encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-m", "r1")
+        r1_sha = _git(work, "rev-parse", "HEAD")
+        (work / "outside.py").write_text("y = 1\n", encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-m", "intermediate-outside")
+        parent_sha = _git(work, "rev-parse", "HEAD")
+        (work / "tools" / "runner.py").write_text("x = 3\n", encoding="utf-8")
+        _git(work, "add", "-A")
+        _git(work, "commit", "-m", "final-inside")
+        head_sha = _git(work, "rev-parse", "HEAD")
+        tree_sha = _git(work, "rev-parse", "HEAD^{tree}")
+        subprocess.run(["git", "clone", "--bare", str(work), str(mirror)], check=True, capture_output=True)
+        shas = {"base_sha": base_sha, "expected_prior_round_sha": r1_sha, "parent_sha": parent_sha, "head_sha": head_sha, "tree_sha": tree_sha}
+        lp = self._base_ledger(
+            "l_inter.json",
+            policy_paths=["tools/runner.py"],
+            in_progress_head_sha=r1_sha,
+            architect_decision={"next_owner": "architect", "reason": "seat_recovery_exhausted", "head_sha": r1_sha, "findings": [self.old_finding], "stop_automatic_calls": True},
+        )
+        disp, agile = self._disp_and_agile(
+            prior_sha=r1_sha, parent_sha=parent_sha, head_sha=head_sha, tree_sha=tree_sha, base_sha=base_sha,
+            paired=self._paired(head_sha=parent_sha), allowed_paths=["tools/runner.py"],
+        )
+        inter_mirror = self.root / "inter_mirror"
+        inter_mirror.mkdir()
+        (inter_mirror / "sov-qa.git").symlink_to(mirror)
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
+            enrolled=self.enrolled, gh=_FakeGH(shas), agile=agile, ledger_path=lp, mirror_root=inter_mirror,
+            verify_call_fn=lambda _rec: (True, ""),
+        )
+        self.assertEqual((res["ok"], res["reason"]), (False, "unrelated_repair_path:outside.py"))
+
     def test_round_two_hold_does_not_claim_verified_calls_without_verifier(self) -> None:
         r2_entry: dict[str, Any] = {
             "task_key": "sovereignworks/sov-qa#141",

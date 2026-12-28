@@ -569,19 +569,25 @@ def _verify_changed_paths(mirror_dir: Path, from_sha: str, to_sha: str, allowed:
     return f"unrelated_repair_path:{unrelated[0]}" if unrelated else None
 
 
-def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
+def _verify_seat_recovery_scope(mirror_dir: Path, policy_paths: set[str], parsed: dict[str, Any]) -> str | None:
+    raw_allowed = parsed.get("allowed_repair_paths")
+    allowed = {str(p).strip() for p in raw_allowed if isinstance(p, str) and p.strip()} if isinstance(raw_allowed, list) else set()
+    if not allowed:
+        return "allowed_repair_paths_missing"
+    effective = (allowed & policy_paths) if policy_paths else allowed
     prior_sha, head_sha = parsed["expected_prior_round_sha"], parsed["head_sha"]
+    if _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, parsed["parent_sha"]).returncode != 0:
+        return "prior_round_not_ancestor"
+    err = _verify_changed_paths(mirror_dir, parsed["parent_sha"], head_sha, effective)
+    return err if (err is not None or not policy_paths) else _verify_changed_paths(mirror_dir, prior_sha, head_sha, policy_paths)
+
+
+def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
     policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
     if _is_seat_recovery_hold(prev):
-        raw_allowed = parsed.get("allowed_repair_paths")
-        allowed = {str(p).strip() for p in raw_allowed if isinstance(p, str) and p.strip()} if isinstance(raw_allowed, list) else set()
-        if not allowed:
-            return "allowed_repair_paths_missing"
-        effective = (allowed & policy_paths) if policy_paths else allowed
-        anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, parsed["parent_sha"])
-        return "prior_round_not_ancestor" if anc.returncode != 0 else _verify_changed_paths(mirror_dir, parsed["parent_sha"], head_sha, effective)
-    anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha)
-    if anc.returncode != 0:
+        return _verify_seat_recovery_scope(mirror_dir, policy_paths, parsed)
+    prior_sha, head_sha = parsed["expected_prior_round_sha"], parsed["head_sha"]
+    if _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha).returncode != 0:
         return "prior_round_not_ancestor"
     return "prior_policy_paths_missing" if not policy_paths else _verify_changed_paths(mirror_dir, prior_sha, head_sha, policy_paths)
 
