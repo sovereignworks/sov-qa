@@ -14,14 +14,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_SECRET_RE = re.compile(
+_AUTH_PATTERN = re.compile(
     r"(?i)(token|secret|password|authorization|api[_-]?key|bearer)([=:\s]+)[^\s,;\"']+"
     r"|\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b"
 )
 
 
-def _scrub_secrets(text: str) -> str:
-    return _SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]" if m.group(1) else "[REDACTED]", str(text or ""))
+def _redact_detail(text: str) -> str:
+    return _AUTH_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]" if m.group(1) else "[REDACTED]", str(text or ""))
 
 _ARCHITECT_REASONS = frozenset({
     "round_2_needs_more_work", "review_round_cap_reached", "seat_recovery_exhausted",
@@ -328,17 +328,19 @@ def compute_blocked_stories(
 def _save_full_detail(
     state_file: str | Path | None, sprint_id: str, story_id: str, occurrence_id: str, detail: str, max_chars: int,
 ) -> tuple[str, str | None]:
-    redacted = _scrub_secrets(str(detail or ""))
-    if len(redacted) <= max_chars:
-        return redacted, None
+    cleaned = _redact_detail(str(detail or ""))
+    if len(cleaned) <= max_chars:
+        return cleaned, None
     if state_file is None:
-        return f"{redacted[:max_chars]}... (cut at {max_chars} chars; no state_file for full log)", None
+        return f"{cleaned[:max_chars]}... (cut at {max_chars} chars; no state_file for full log)", None
     base = Path(state_file).parent / "park_details"
     base.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", f"{sprint_id}_{story_id}_{occurrence_id}")
     out = base / f"{safe}.log"
-    out.write_text(redacted, encoding="utf-8")
-    return f"{redacted[:max_chars]}... (cut at {max_chars} chars, full text at {out})", str(out)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(cleaned)
+    return f"{cleaned[:max_chars]}... (cut at {max_chars} chars, full text at {out})", str(out)
 
 
 def _alert_ref_id(entry: dict[str, Any]) -> str:
