@@ -51,6 +51,9 @@ RECEIPT_KEYS = frozenset({
     "head_sha", "tree_sha", "base_sha", "parent_sha",
     "expected_prior_round_sha", "no_new_findings", "resolved_fingerprints",
 })
+OPTIONAL_RECEIPT_KEYS = frozenset({"test_evidence", "paired_dissents", "allowed_repair_paths", "author_family"})
+CANONICAL_FAMILIES = frozenset({"google", "anthropic", "openai", "xai", "meta"})
+VALID_VERDICTS = frozenset({"APPROVE", "CHANGES_REQUESTED"})
 HOLD_LABELS = frozenset({"hold", "do-not-merge", "wip", "needs-human-decision", "blocked"})
 DISPOSITION_SCHEMA_VERSION = 1
 GITHUB_ACTIONS_APP_ID = 15368
@@ -134,13 +137,17 @@ def _validate_disposition_shape(disp: Any) -> tuple[dict[str, Any] | None, str |
     if not isinstance(resolved, list):
         return None, "missing_resolved_findings"
     req_checks = disp.get("ci_required_checks")
-    return {
+    out: dict[str, Any] = {
         "handoff_id": handoff_id, "adjudicator": adjudicator,
         "repo": str(disp.get("repo") or "").strip(), "pr_number": int(disp.get("pr_number") or 0),
         "task_key": str(disp.get("task_key") or "").strip(), **shas,
         "resolved_findings": resolved, "test_evidence": dict(disp["test_evidence"]),
         "ci_required_checks": list(req_checks) if isinstance(req_checks, list) else [],
-    }, None
+    }
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+        if opt in disp:
+            out[opt] = disp[opt]
+    return out, None
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -166,7 +173,7 @@ def _parse_strict_receipt_json(body: str) -> tuple[dict[str, Any] | None, str | 
     if not isinstance(obj, dict):
         return None, "handoff_receipt_keys_mismatch"
     keys = set(obj)
-    if keys != RECEIPT_KEYS and keys != (RECEIPT_KEYS | {"test_evidence"}):
+    if not (RECEIPT_KEYS <= keys <= (RECEIPT_KEYS | OPTIONAL_RECEIPT_KEYS)):
         return None, "handoff_receipt_keys_mismatch"
     fps = obj.get("resolved_fingerprints")
     if not isinstance(fps, list) or not fps or not all(isinstance(x, str) and len(x) == 16 and all(c in _HEX64_CHARS for c in x) for x in fps):
@@ -200,6 +207,9 @@ def _verify_receipt_fields(obj: dict[str, Any], full_repo: str, pr_number: int, 
     for field in ("head_sha", "tree_sha", "base_sha", "parent_sha", "expected_prior_round_sha"):
         if obj[field] != parsed[field]:
             return f"handoff_body_ref_mismatch:{field}"
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+        if (opt in obj or opt in parsed) and (opt not in obj or opt not in parsed or obj[opt] != parsed[opt]):
+            return f"handoff_receipt_{opt}_mismatch"
     return _verify_receipt_test_evidence(obj, parsed, full_repo)
 
 
@@ -465,14 +475,93 @@ def _is_seat_recovery_hold(prev: dict[str, Any]) -> bool:
     return isinstance(dec, dict) and dec.get("reason") == "seat_recovery_exhausted"
 
 
+def _has_newer_dissent_on_head(prev: dict[str, Any], head_sha: str) -> bool:
+    for entry in prev.get("dissent_history") or []:
+        if isinstance(entry, dict) and str(entry.get("head_sha") or "").strip().lower() == head_sha:
+            return True
+    dec = prev.get("architect_decision")
+    if isinstance(dec, dict):
+        for entry in dec.get("dissent") or []:
+            if isinstance(entry, dict) and str(entry.get("head_sha") or "").strip().lower() == head_sha:
+                return True
+    return False
+
+
+def _verify_paired_dissents(
+    prev: dict[str, Any], parsed: dict[str, Any], *, verify_call_fn=None,
+) -> tuple[list[str], str | None]:
+    if _has_newer_dissent_on_head(prev, parsed["head_sha"]):
+        return [], "newer_dissent_on_head"
+    author_fam = str(parsed.get("author_family") or "").strip().lower()
+    binding_fam = str(((prev.get("seat_recovery") or {}).get("binding") or {}).get("author_family") or "").strip().lower()
+    if binding_fam and author_fam and author_fam != binding_fam:
+        return [], "author_family_mismatch"
+    author_fam = author_fam or binding_fam
+    if author_fam not in CANONICAL_FAMILIES:
+        return [], "author_family_missing"
+    dissents = parsed.get("paired_dissents")
+    if not isinstance(dissents, list) or len(dissents) < 2:
+        return [], "paired_dissents_insufficient"
+    seen_ids: set[str] = set()
+    families: set[str] = set()
+    all_findings: list[str] = []
+    for rec in dissents:
+        if not isinstance(rec, dict):
+            return [], "paired_dissent_invalid"
+        cid = str(rec.get("call_id") or "").strip()
+        fam = str(rec.get("family") or "").strip().lower()
+        verdict = str(rec.get("verdict") or "").strip().upper()
+        r_sha = str(rec.get("head_sha") or "").strip().lower()
+        r_findings = rec.get("findings")
+        if not cid or cid in seen_ids:
+            return [], "paired_dissent_call_id_invalid"
+        if fam not in CANONICAL_FAMILIES or verdict not in VALID_VERDICTS or not isinstance(r_findings, list):
+            return [], "paired_dissent_invalid"
+        if fam == author_fam:
+            return [], "paired_dissents_builder_family"
+        if r_sha == parsed["head_sha"]:
+            return [], "newer_dissent_on_head"
+        if r_sha != parsed["parent_sha"]:
+            return [], "paired_dissent_head_mismatch"
+        if verify_call_fn is not None:
+            ok_call, call_err = verify_call_fn(rec)
+            if not ok_call:
+                return [], f"paired_dissent_call_unverified:{call_err}"
+        seen_ids.add(cid)
+        families.add(fam)
+        for f in r_findings:
+            if not isinstance(f, str) or not f.strip():
+                return [], "paired_dissent_finding_invalid"
+            all_findings.append(f)
+    if len(families) < 2:
+        return [], "paired_dissents_same_family"
+    return all_findings, None
+
+
 def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
     prior_sha = parsed["expected_prior_round_sha"]
     head_sha = parsed["head_sha"]
+    if _is_seat_recovery_hold(prev):
+        raw_allowed = parsed.get("allowed_repair_paths")
+        allowed = {str(p).strip() for p in raw_allowed if isinstance(p, str) and p.strip()} if isinstance(raw_allowed, list) else set()
+        if not allowed:
+            return "allowed_repair_paths_missing"
+        anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, parsed["parent_sha"])
+        if anc.returncode != 0:
+            return "prior_round_not_ancestor"
+        diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{parsed['parent_sha']}..{head_sha}")
+        if diff_p.returncode != 0:
+            return "repair_diff_unavailable"
+        changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
+        if not changed:
+            return "repair_diff_empty"
+        unrelated = [p for p in changed if p not in allowed]
+        return f"unrelated_repair_path:{unrelated[0]}" if unrelated else None
     anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha)
     if anc.returncode != 0:
         return "prior_round_not_ancestor"
     policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
-    if not policy_paths and not _is_seat_recovery_hold(prev):
+    if not policy_paths:
         return "prior_policy_paths_missing"
     diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{prior_sha}..{head_sha}")
     if diff_p.returncode != 0:
@@ -480,10 +569,9 @@ def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: 
     changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
     if not changed:
         return "repair_diff_empty"
-    if policy_paths:
-        unrelated = [p for p in changed if p not in policy_paths]
-        if unrelated:
-            return f"unrelated_repair_path:{unrelated[0]}"
+    unrelated = [p for p in changed if p not in policy_paths]
+    if unrelated:
+        return f"unrelated_repair_path:{unrelated[0]}"
     return None
 
 
@@ -513,6 +601,7 @@ def _extract_covered_fps(resolved_items: list[Any]) -> tuple[set[str], str | Non
 
 def _verify_findings_resolved(
     prev: dict[str, Any], resolved_items: list[Any], receipt_fps: list[str],
+    *, extra_findings: list[str] | None = None,
 ) -> tuple[list[str], str | None]:
     dissent = prev.get("dissent_history") or []
     last_entry = dissent[-1] if dissent and isinstance(dissent[-1], dict) else {}
@@ -523,9 +612,11 @@ def _verify_findings_resolved(
             f for f in (dec.get("findings") or [])
             if isinstance(f, str) and not (f.startswith("Seat ") and "infra/routing fault:" in f)
         ]
+    if extra_findings:
+        last_findings = [*last_findings, *extra_findings]
     if not last_findings:
         return [], "prior_findings_absent"
-    expected = [_finding_fingerprint(f) for f in last_findings]
+    expected = list(dict.fromkeys(_finding_fingerprint(f) for f in last_findings))
     expected_set = set(expected)
     if set(receipt_fps) != expected_set:
         return [], "handoff_receipt_findings_mismatch"
@@ -551,6 +642,9 @@ def _compute_proof_sha256(
         "resolved_fingerprints": resolved_fps, "test_evidence": parsed["test_evidence"],
         "trusted_required_checks": list(trusted_names),
     }
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+        if opt in parsed:
+            payload[opt] = parsed[opt]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -616,6 +710,7 @@ def _publish_check_idempotent(
     gh: GitHubClient, owner: str, short: str, checks: list[dict[str, Any]],
     parsed: dict[str, Any], proof_sha: str, handoff_body_sha: str,
     resolved_count: int, review_app_id: int,
+    *, seat_recovery: bool = False,
 ) -> tuple[int, bool]:
     for chk in checks:
         ok_meta = (
@@ -626,8 +721,20 @@ def _publish_check_idempotent(
         summary_text = str(chk.get("output_summary") or (chk.get("output") or {}).get("summary") or "")
         if ok_meta and proof_sha in summary_text:
             return int(chk.get("id") or 0), True
+    if seat_recovery:
+        title = "Adjudicated after seat_recovery_exhausted (paired prior dissents)"
+        header = (
+            f"Trusted Architect adjudication after `seat_recovery_exhausted` on `{parsed['head_sha']}` "
+            f"(NOT a reviewer approval of `{parsed['head_sha']}`).\n\n"
+            f"- Paired dissent calls on parent `{parsed['parent_sha']}`: "
+            f"`{', '.join(r['call_id'] + ':' + r['family'] for r in parsed.get('paired_dissents', []))}`\n"
+            f"- Allowed repair paths: `{', '.join(parsed.get('allowed_repair_paths', []))}`\n"
+        )
+    else:
+        title = "Approved by trusted post-R2 Architect adjudication"
+        header = f"Trusted post-R2 Architect adjudication approved corrections on `{parsed['head_sha']}`.\n\n"
     summary = (
-        f"Trusted post-R2 Architect adjudication approved corrections on `{parsed['head_sha']}`.\n\n"
+        f"{header}"
         f"- Handoff: `{parsed['handoff_id']}` (body SHA-256 `{handoff_body_sha}`)\n"
         f"- Adjudicator: `{parsed['adjudicator']}`\n"
         f"- Tree: `{parsed['tree_sha']}`\n- Parent: `{parsed['parent_sha']}`\n- Base: `{parsed['base_sha']}`\n"
@@ -637,7 +744,7 @@ def _publish_check_idempotent(
     )
     posted = gh.create_check_run(
         owner, short, name=REVIEW_CHECK_NAME, head_sha=parsed["head_sha"],
-        conclusion="success", title="Approved by trusted post-R2 Architect adjudication", summary=summary,
+        conclusion="success", title=title, summary=summary,
     )
     return int((posted or {}).get("id") or 0), False
 
@@ -695,7 +802,7 @@ def _persist_adjudication(
     resolved_fps: list[str], proof_sha: str, handoff_body_sha: str, check_id: int,
 ) -> None:
     now = datetime.now(UTC).isoformat()
-    record = {
+    record: dict[str, Any] = {
         "handoff_id": parsed["handoff_id"], "handoff_body_sha256": handoff_body_sha,
         "adjudicator": parsed["adjudicator"], "adjudicated_at": now,
         "head_sha": parsed["head_sha"], "tree_sha": parsed["tree_sha"], "base_sha": parsed["base_sha"],
@@ -703,6 +810,9 @@ def _persist_adjudication(
         "resolved_fingerprints": resolved_fps, "test_evidence": parsed["test_evidence"],
         "proof_sha256": proof_sha, "check_run_id": check_id, "model_calls": 0,
     }
+    for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
+        if opt in parsed:
+            record[opt] = parsed[opt]
     archived = list(prev.get("archived_architect_decisions") or [])
     prior_dec = prev.get("architect_decision")
     if isinstance(prior_dec, dict):
@@ -774,6 +884,7 @@ def adjudicate_pr_round_cap(
     task_key: str | None = None,
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
     trusted_origin_author: str = "",
+    verify_call_fn=None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Verify an authenticated Architect handoff against exact refs/CI/ledger and publish sov-qa/review idempotently."""
@@ -798,7 +909,13 @@ def adjudicate_pr_round_cap(
             return _fail(hold_err)
         if replay is not None:
             return {"ok": True, "approved": True, "idempotent_retry": True, "reason": "adjudication_already_recorded", "check_run_id": replay["check_run_id"], "proof_sha256": replay["proof_sha256"], "head_sha": parsed["head_sha"], "handoff_id": parsed["handoff_id"], "model_calls": 0}
-        resolved_fps, find_err = _verify_findings_resolved(prev, parsed["resolved_findings"], receipt_fps)
+        seat_rec = _is_seat_recovery_hold(prev)
+        extra_findings: list[str] = []
+        if seat_rec:
+            extra_findings, pair_err = _verify_paired_dissents(prev, parsed, verify_call_fn=verify_call_fn)
+            if pair_err is not None:
+                return _fail(pair_err)
+        resolved_fps, find_err = _verify_findings_resolved(prev, parsed["resolved_findings"], receipt_fps, extra_findings=extra_findings)
         if find_err is not None:
             return _fail(find_err)
         mirror_dir = (mirror_root or Path("/var/lib/sovworks/mirrors")) / f"{short}.git"
@@ -814,7 +931,7 @@ def adjudicate_pr_round_cap(
                 "resolved_findings_count": len(resolved_fps), "model_calls": 0,
             }
         _publish_pending_policy_check(gh, owner, short, pending_policy)
-        check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id)
+        check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id, seat_recovery=seat_rec)
         _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id)
     return {
         "ok": True, "approved": True, "idempotent_retry": idempotent, "repo": f"{owner}/{short}",
@@ -833,6 +950,39 @@ def _load_enrolled_repos(path: str | Path) -> dict[str, Any]:
     raise ValueError("invalid_enrolled_repos")
 
 
+def _make_agent_call_verifier(agent_url: str, agent_token: str):
+    """Return a read-only sov-agent /v1/calls/{id} verifier bound to call_id, family, verdict, and head_sha."""
+    import urllib.error
+    import urllib.request
+
+    base = agent_url.rstrip("/")
+
+    def _verify(rec: dict[str, Any]) -> tuple[bool, str]:
+        req = urllib.request.Request(f"{base}/v1/calls/{rec['call_id']}", headers={"Authorization": f"Bearer {agent_token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            return False, f"lookup_failed:{type(exc).__name__}"
+        if str(data.get("id") or "") != rec["call_id"] or data.get("state") != "done":
+            return False, "call_not_completed"
+        if str(data.get("family") or "").strip().lower() != str(rec["family"]).strip().lower():
+            return False, "family_mismatch"
+        ans = str(data.get("answer") or "")
+        try:
+            start = ans.index("{")
+            obj = json.loads(ans[start : ans.rindex("}") + 1])
+        except ValueError:
+            return False, "verdict_json_missing"
+        if str(obj.get("head_sha") or "").strip().lower() != str(rec["head_sha"]).strip().lower():
+            return False, "verdict_head_mismatch"
+        if str(obj.get("verdict") or "").strip().upper() != str(rec["verdict"]).strip().upper():
+            return False, "verdict_mismatch"
+        return True, ""
+
+    return _verify
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-qa-adjudicate")
     parser.add_argument("--repo", required=True)
@@ -842,6 +992,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-api", default="https://api.github.com")
     parser.add_argument("--agile-url", default="http://127.0.0.1:18780")
     parser.add_argument("--agile-token-file", required=True)
+    parser.add_argument("--agent-url", default="http://127.0.0.1:18790")
+    parser.add_argument("--agent-token-file", default=None)
     parser.add_argument("--enrolled-repos", default=str(DEFAULT_ENROLLED_REPOS_PATH))
     parser.add_argument("--ledger-file", default=str(DEFAULT_REVIEW_LEDGER_PATH))
     parser.add_argument("--mirror-root", default="/var/lib/sovworks/mirrors")
@@ -850,12 +1002,14 @@ def main(argv: list[str] | None = None) -> int:
     disp = json.loads(Path(args.disposition_file).read_text(encoding="utf-8"))
     gh_tok = load_token_file(args.github_token_file)
     agile_tok = load_token_file(args.agile_token_file)
+    verify_fn = _make_agent_call_verifier(args.agent_url, load_token_file(args.agent_token_file)) if args.agent_token_file else None
     res = adjudicate_pr_round_cap(
         repo_slug=args.repo, pr_number=args.pr, disposition=disp,
         enrolled=_load_enrolled_repos(args.enrolled_repos),
         gh=GitHubClient(gh_tok, api_base=args.github_api),
         agile=AgileClient(agile_tok, base_url=args.agile_url),
         ledger_path=args.ledger_file, mirror_root=Path(args.mirror_root), task_key=args.task_key,
+        verify_call_fn=verify_fn,
     )
     approved = bool(res.get("ok") and res.get("approved"))
     print("adjudication_approved" if approved else "adjudication_rejected")

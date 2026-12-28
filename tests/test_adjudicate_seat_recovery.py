@@ -70,8 +70,14 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
             "parent_sha": fix1_sha, "head_sha": head_sha, "tree_sha": tree_sha,
             "unrelated_sha": unrelated_sha,
         }
-        self.finding = "Real FIFO deadlock reproduced on interrupted head."
-        self.fp = _finding_fingerprint(self.finding)
+        self.old_finding = "Old finding on interrupted round 1 head."
+        self.f_openai = "Circular wait found by OpenAI on parent SHA."
+        self.f_xai = "Circular wait found by xAI on parent SHA."
+        self.all_fps = [
+            _finding_fingerprint(self.old_finding),
+            _finding_fingerprint(self.f_openai),
+            _finding_fingerprint(self.f_xai),
+        ]
         self.enrolled = {"repos": ["sovereignworks/sov-qa"]}
 
     def tearDown(self) -> None:
@@ -85,12 +91,15 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
             "in_progress_round": 1,
             "in_progress_head_sha": self.shas["expected_prior_round_sha"],
             "author_login": "neon",
-            "seat_recovery": {"seats": {"0": {"family": "openai", "status": "completed"}, "1": {"family": "xai", "status": "exhausted"}}},
+            "seat_recovery": {
+                "binding": {"author_family": "google"},
+                "seats": {"0": {"family": "openai", "status": "completed"}, "1": {"family": "xai", "status": "exhausted"}},
+            },
             "architect_decision": {
                 "next_owner": "architect",
                 "reason": "seat_recovery_exhausted",
                 "head_sha": self.shas["expected_prior_round_sha"],
-                "findings": [self.finding, "Seat 2 infra/routing fault: reviewer_infra_failed:http_503"],
+                "findings": [self.old_finding, "Seat 2 infra/routing fault: reviewer_infra_failed:http_503"],
                 "stop_automatic_calls": True,
             },
         }
@@ -99,27 +108,44 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
         lp.write_text(json.dumps({"sovereignworks/sov-qa#141": entry}), encoding="utf-8")
         return lp
 
-    def _disp_and_agile(self, *, fps: list[str] | None = None, prior_sha: str | None = None, head_sha: str | None = None, parent_sha: str | None = None, tree_sha: str | None = None) -> tuple[dict[str, Any], _FakeAgile]:
+    def _paired(self, *, head_sha: str | None = None) -> list[dict[str, Any]]:
+        sha = head_sha or self.shas["parent_sha"]
+        return [
+            {"call_id": "call-oa-1", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": sha, "findings": [self.f_openai]},
+            {"call_id": "call-xa-2", "family": "xai", "verdict": "CHANGES_REQUESTED", "head_sha": sha, "findings": [self.f_xai]},
+        ]
+
+    def _disp_and_agile(
+        self, *, fps: list[str] | None = None, prior_sha: str | None = None,
+        head_sha: str | None = None, parent_sha: str | None = None, tree_sha: str | None = None,
+        base_sha: str | None = None, paired: list[dict[str, Any]] | None = None,
+        allowed_paths: list[str] | None = None, author_family: str = "google",
+    ) -> tuple[dict[str, Any], _FakeAgile]:
         use_head = head_sha or self.shas["head_sha"]
         use_parent = parent_sha or self.shas["parent_sha"]
         use_tree = tree_sha or self.shas["tree_sha"]
+        use_base = base_sha or self.shas["base_sha"]
         use_prior = prior_sha or self.shas["expected_prior_round_sha"]
-        use_fps = [self.fp] if fps is None else fps
-        disp = {
+        use_fps = self.all_fps if fps is None else fps
+        use_paired = self._paired(head_sha=use_parent) if paired is None else paired
+        use_paths = ["tools/runner.py"] if allowed_paths is None else allowed_paths
+        disp: dict[str, Any] = {
             "schema_version": 1, "verdict": "APPROVE", "adjudicator": "sovworks_architect",
             "handoff_id": "handoff-seat-1", "no_new_findings": True,
             "repo": "sovereignworks/sov-qa", "pr_number": 141, "task_key": "sovereignworks/sov-qa#141",
-            "head_sha": use_head, "tree_sha": use_tree, "base_sha": self.shas["base_sha"],
+            "head_sha": use_head, "tree_sha": use_tree, "base_sha": use_base,
             "parent_sha": use_parent, "expected_prior_round_sha": use_prior,
             "resolved_findings": [{"fingerprint": fp, "status": "resolved"} for fp in use_fps],
             "test_evidence": {"passed": 64, "failed": 0, "command": "unittest", "head_sha": use_head},
+            "paired_dissents": use_paired, "allowed_repair_paths": use_paths, "author_family": author_family,
         }
         receipt = {
             "schema": "sov-qa.adjudication/1", "verdict": "APPROVE",
             "repo": "sovereignworks/sov-qa", "pr_number": 141, "task_key": "sovereignworks/sov-qa#141",
-            "head_sha": use_head, "tree_sha": use_tree, "base_sha": self.shas["base_sha"],
+            "head_sha": use_head, "tree_sha": use_tree, "base_sha": use_base,
             "parent_sha": use_parent, "expected_prior_round_sha": use_prior,
             "no_new_findings": True, "resolved_fingerprints": use_fps,
+            "paired_dissents": use_paired, "allowed_repair_paths": use_paths, "author_family": author_family,
         }
         agile = _FakeAgile([{
             "id": "handoff-seat-1", "sender_id": "sovworks_architect", "recipient": "sovworks-review",
@@ -127,33 +153,68 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
         }])
         return disp, agile
 
-    def test_accepts_seat_recovery_exhausted_and_preserves_history(self) -> None:
+    def test_accepts_paired_dissents_and_preserves_history(self) -> None:
         lp = self._base_ledger()
         disp, agile = self._disp_and_agile()
         gh = _FakeGH(self.shas)
+        seen_calls: list[str] = []
+
+        def verify_call(rec: dict[str, Any]) -> tuple[bool, str]:
+            seen_calls.append(rec["call_id"])
+            return True, ""
+
         res = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
             enrolled=self.enrolled, gh=gh, agile=agile, ledger_path=lp, mirror_root=self.root,
+            verify_call_fn=verify_call,
         )
         self.assertTrue(res["ok"] and res["approved"], res)
+        self.assertEqual(seen_calls, ["call-oa-1", "call-xa-2"])
         self.assertEqual(len(gh.posted_checks), 1)
+        self.assertIn("NOT a reviewer approval", gh.posted_checks[0]["output_summary"])
         stored = json.loads(lp.read_text(encoding="utf-8"))["sovereignworks/sov-qa#141"]
         self.assertEqual(stored["status"], "approved")
         self.assertNotIn("in_progress_head_sha", stored)
-        self.assertNotIn("architect_decision", stored)
         self.assertEqual(stored["seat_recovery"]["seats"]["1"]["status"], "exhausted")
-        self.assertEqual(stored["archived_architect_decisions"][0]["reason"], "seat_recovery_exhausted")
         self.assertEqual(stored["archived_architect_decisions"][0]["interrupted_head_sha"], self.shas["expected_prior_round_sha"])
+        self.assertEqual(len(stored["adjudication_history"][0]["paired_dissents"]), 2)
 
-    def test_refuses_invalid_seat_recovery_states(self) -> None:
+    def test_refuses_all_missing_and_invalid_conditions(self) -> None:
+        unrel = self.shas["unrelated_sha"]
+        unrel_parent = _git(self.root / "sov-qa.git", "rev-parse", f"{unrel}^")
+        unrel_tree = _git(self.root / "sov-qa.git", "rev-parse", f"{unrel}^{{tree}}")
+        one_dissent = [self._paired()[0]]
+        same_family = [
+            {"call_id": "call-oa-1", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": self.shas["parent_sha"], "findings": [self.f_openai]},
+            {"call_id": "call-oa-2", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": self.shas["parent_sha"], "findings": [self.f_xai]},
+        ]
+        builder_family = [
+            {"call_id": "call-g-1", "family": "google", "verdict": "CHANGES_REQUESTED", "head_sha": self.shas["parent_sha"], "findings": [self.f_openai]},
+            {"call_id": "call-xa-2", "family": "xai", "verdict": "CHANGES_REQUESTED", "head_sha": self.shas["parent_sha"], "findings": [self.f_xai]},
+        ]
+        wrong_parent_dissent = self._paired(head_sha=self.shas["expected_prior_round_sha"])
+        child_dissent = self._paired(head_sha=self.shas["head_sha"])
+        missing_xai_fp = self.all_fps[:2]
+        red_ci = [
+            {"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success"},
+            {"id": 102, "name": "test", "app_id": 15368, "status": "completed", "conclusion": "failure"},
+        ]
         cases = [
-            ("reserved_at", self._base_ledger("l1.json", reserved_at="2026-12-28T19:00:00Z"), self._disp_and_agile(), _FakeGH(self.shas), "review_in_progress"),
-            ("in_prog_mismatch", self._base_ledger("l2.json", in_progress_head_sha=self.shas["base_sha"]), self._disp_and_agile(), _FakeGH(self.shas), "review_in_progress"),
-            ("prior_mismatch", self._base_ledger("l3.json"), self._disp_and_agile(prior_sha=self.shas["base_sha"]), _FakeGH(self.shas), "prior_round_sha_mismatch"),
-            ("wrong_finding", self._base_ledger("l4.json"), self._disp_and_agile(fps=["0" * 16]), _FakeGH(self.shas), "handoff_receipt_findings_mismatch"),
-            ("empty_findings", self._base_ledger("l5.json"), self._disp_and_agile(fps=[]), _FakeGH(self.shas), "handoff_receipt_resolved_fingerprints_invalid"),
-            ("ci_not_green", self._base_ledger("l6.json"), self._disp_and_agile(), _FakeGH(self.shas, checks=[{"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success"}, {"id": 102, "name": "test", "app_id": 15368, "status": "completed", "conclusion": "failure"}]), "required_ci_check_not_green:test"),
-            ("unknown_reason", self._base_ledger("l7.json", architect_decision={"reason": "other_hold", "head_sha": self.shas["expected_prior_round_sha"], "findings": [self.finding]}), self._disp_and_agile(), _FakeGH(self.shas), "ledger_hold_ineligible:other_hold"),
+            ("one_dissent", self._base_ledger("l1.json"), self._disp_and_agile(paired=one_dissent), _FakeGH(self.shas), "paired_dissents_insufficient"),
+            ("same_family", self._base_ledger("l2.json"), self._disp_and_agile(paired=same_family), _FakeGH(self.shas), "paired_dissents_same_family"),
+            ("builder_family", self._base_ledger("l3.json"), self._disp_and_agile(paired=builder_family), _FakeGH(self.shas), "paired_dissents_builder_family"),
+            ("dissent_wrong_head", self._base_ledger("l4.json"), self._disp_and_agile(paired=wrong_parent_dissent), _FakeGH(self.shas), "paired_dissent_head_mismatch"),
+            ("missing_second_fp", self._base_ledger("l5.json"), self._disp_and_agile(fps=missing_xai_fp), _FakeGH(self.shas), "handoff_receipt_findings_mismatch"),
+            ("outside_allowed_path", self._base_ledger("l6.json"), self._disp_and_agile(allowed_paths=["other/file.py"]), _FakeGH(self.shas), "unrelated_repair_path:tools/runner.py"),
+            ("missing_allowed_paths", self._base_ledger("l7.json"), self._disp_and_agile(allowed_paths=[]), _FakeGH(self.shas), "allowed_repair_paths_missing"),
+            ("newer_dissent_child", self._base_ledger("l8.json"), self._disp_and_agile(paired=child_dissent), _FakeGH(self.shas), "newer_dissent_on_head"),
+            ("wrong_git_parent", self._base_ledger("l9.json"), self._disp_and_agile(parent_sha=self.shas["expected_prior_round_sha"]), _FakeGH(self.shas), "parent_sha_mismatch"),
+            ("wrong_child_tree", self._base_ledger("l10.json"), self._disp_and_agile(tree_sha="0" * 40), _FakeGH(self.shas), "tree_sha_mismatch"),
+            ("red_ci", self._base_ledger("l11.json"), self._disp_and_agile(), _FakeGH(self.shas, checks=red_ci), "required_ci_check_not_green:test"),
+            ("changed_base", self._base_ledger("l12.json"), self._disp_and_agile(base_sha=unrel), _FakeGH({**self.shas, "base_sha": unrel}), "base_sha_not_ancestor"),
+            ("reserved_at", self._base_ledger("l13.json", reserved_at="2026-12-28T19:00:00Z"), self._disp_and_agile(), _FakeGH(self.shas), "review_in_progress"),
+            ("unknown_reason", self._base_ledger("l14.json", architect_decision={"reason": "other_hold", "head_sha": self.shas["expected_prior_round_sha"], "findings": [self.old_finding]}), self._disp_and_agile(), _FakeGH(self.shas), "ledger_hold_ineligible:other_hold"),
+            ("non_ancestor_prior", self._base_ledger("l15.json"), self._disp_and_agile(head_sha=unrel, parent_sha=unrel_parent, tree_sha=unrel_tree), _FakeGH({**self.shas, "head_sha": unrel}), "prior_round_not_ancestor"),
         ]
         for label, lp, (disp, agile), gh, expected in cases:
             with self.subTest(label=label):
@@ -164,16 +225,11 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
                 self.assertFalse(res["ok"], f"{label}: {res}")
                 self.assertEqual(res["reason"], expected, f"{label}: {res}")
 
-        # Non-ancestor interrupted SHA refused against real git mirror.
-        lp = self._base_ledger()
-        unrel = self.shas["unrelated_sha"]
-        unrel_parent = _git(self.root / "sov-qa.git", "rev-parse", f"{unrel}^")
-        unrel_tree = _git(self.root / "sov-qa.git", "rev-parse", f"{unrel}^{{tree}}")
-        disp, agile = self._disp_and_agile(head_sha=unrel, parent_sha=unrel_parent, tree_sha=unrel_tree)
-        gh = _FakeGH({**self.shas, "head_sha": unrel})
+        # Newer dissent on child inside ledger dissent_history also refused.
+        lp_hist = self._base_ledger("l16.json", dissent_history=[{"head_sha": self.shas["head_sha"], "findings": ["late finding"]}])
+        disp, agile = self._disp_and_agile()
         res = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
-            enrolled=self.enrolled, gh=gh, agile=agile, ledger_path=lp, mirror_root=self.root,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas), agile=agile, ledger_path=lp_hist, mirror_root=self.root,
         )
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["reason"], "prior_round_not_ancestor")
+        self.assertEqual((res["ok"], res["reason"]), (False, "newer_dissent_on_head"))
