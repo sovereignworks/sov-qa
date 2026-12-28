@@ -13,7 +13,15 @@ from pathlib import Path
 from .author import author_story
 from .http_util import AgentClient, AgileClient, GitHubClient, load_token_file
 from .oracle import load_uat_auth, run_oracle
-from .park_continue import is_blocked_by_parked, load_park_state, park_story_once
+from .park_continue import (
+    DEFAULT_BREAKER_THRESHOLD,
+    compute_blocked_stories,
+    is_breaker_reason,
+    load_park_state,
+    park_state_lock,
+    park_story_once,
+    reconcile_pending_alerts,
+)
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
     assert_external_product_repo,
@@ -245,17 +253,32 @@ def _record_park_or_pause(
 
 
 def _precheck_park_skip(
-    story: dict, sprint_id: str, parked_state: dict, parked_this_run: list[dict], blocked_this_run: list[dict],
+    story: dict, sprint_id: str, parked_state: dict, blocked_map: dict[str, list[str]],
+    parked_this_run: list[dict], blocked_this_run: list[dict],
 ) -> bool:
     sid = story["id"]
     if f"{sprint_id}:{sid}" in parked_state:
-        parked_this_run.append(parked_state[f"{sprint_id}:{sid}"])
+        if not any(p.get("story_id") == sid for p in parked_this_run):
+            parked_this_run.append(parked_state[f"{sprint_id}:{sid}"])
         return True
-    blockers = is_blocked_by_parked(story, sprint_id, parked_state)
-    if blockers:
-        blocked_this_run.append({"story_id": sid, "blocked_by": blockers})
+    reasons = blocked_map.get(sid)
+    if reasons:
+        blocked_this_run.append({"story_id": sid, "blocked_by": reasons})
         return True
     return False
+
+
+def _post_breaker_once(agile: AgileClient, sprint_id: str, reason: str, count: int) -> None:
+    try:
+        agile.rpc(
+            "post_handoff",
+            recipient="neon",
+            topic=f"Sprint breaker tripped: {reason} ({count}x)",
+            body=f"Sprint `{sprint_id}` paused after `{count}` consecutive external failures (`{reason}`).",
+            ref_id=f"sprint-breaker:{sprint_id}:{reason}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"sprint_breaker_notify_failed:{sprint_id}:{reason}:{type(exc).__name__}", file=sys.stderr)
 
 
 def _run_story_build_review(
@@ -349,6 +372,7 @@ def run_active_sprint(
     review_profile: str = "standard",
     park_and_continue: bool = False,
     park_state_file: str | Path | None = None,
+    breaker_threshold: int = DEFAULT_BREAKER_THRESHOLD,
 ) -> dict:
     """Execute all ready stories in the single human-approved active sprint; pause cleanly on escalation."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -370,136 +394,142 @@ def run_active_sprint(
     processed: list[dict] = []
     parked_this_run: list[dict] = []
     blocked_this_run: list[dict] = []
-    parked_state = load_park_state(park_state_file) if park_and_continue else {}
-    tel = _new_telemetry()
+    last_breaker_reason = ""
+    breaker_streak = 0
+    with park_state_lock(park_state_file if park_and_continue else None):
+        parked_state = load_park_state(park_state_file) if park_and_continue else {}
+        if park_and_continue:
+            reconcile_pending_alerts(agile, parked_state, park_state_file)
+        blocked_map = compute_blocked_stories(stories, sprint_id, parked_state) if park_and_continue else {}
+        tel = _new_telemetry()
 
-    for story in stories:
-        if story.get("status") in ("verified", "done"):
-            continue
-        sid = story["id"]
-        if park_and_continue and _precheck_park_skip(story, sprint_id, parked_state, parked_this_run, blocked_this_run):
-            continue
-        recovered_in_story = False
-        attempt = 0
-        try:
-            lint = agile.rpc("lint_story", story_id=sid)
-            if not lint.get("ok"):
-                paused = _record_park_or_pause(
-                    park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
-                    parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
-                    sid=sid, reason="story_lint_failed", processed=processed, tel=tel, detail=str(lint), lint=lint,
-                )
-                if paused is not None:
-                    return paused
+        for story in stories:
+            if story.get("status") in ("verified", "done"):
                 continue
+            sid = story["id"]
+            if park_and_continue and _precheck_park_skip(story, sprint_id, parked_state, blocked_map, parked_this_run, blocked_this_run):
+                continue
+            recovered_in_story = False
+            attempt = 0
+            merge_attempted = False
+            try:
+                lint = agile.rpc("lint_story", story_id=sid)
+                if not lint.get("ok"):
+                    paused = _record_park_or_pause(
+                        park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
+                        parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
+                        sid=sid, reason="story_lint_failed", processed=processed, tel=tel, detail=str(lint), lint=lint,
+                    )
+                    if paused is not None:
+                        return paused
+                    blocked_map = compute_blocked_stories(stories, sprint_id, parked_state)
+                    continue
 
-            prior = _already_delivered(agile, sid, f"{owner}/{short}") if story.get("status") == "in_review" else None
-            pr_number, merge_sha, delivery_id, author_family = None, None, None, None
+                prior = _already_delivered(agile, sid, f"{owner}/{short}") if story.get("status") == "in_review" else None
+                pr_number, merge_sha, delivery_id, author_family = None, None, None, None
 
-            if prior is not None:
-                merge_sha, delivery_id, author_family = prior["merge_sha"], prior["delivery_id"], prior["author_family"]
-                recovered_in_story = True
-            else:
-                if story.get("status") == "backlog":
-                    agile.rpc("transition_story", story_id=sid, new_status="ready")
-                    story = {**story, "status": "ready"}
-                recovered = recover_story_pr(gh_builder, agile, owner, short, sid) if story.get("status") == "in_review" else None
-                if recovered is not None and recovered.get("merged"):
-                    auth, pr_number, recovered_in_story = recovered, int(recovered["pr_number"]), True
-                    rev, last_fail_reason, extra_err = {"approved": True, "author_family": recovered.get("author_family")}, "", None
+                if prior is not None:
+                    merge_sha, delivery_id, author_family = prior["merge_sha"], prior["delivery_id"], prior["author_family"]
+                    recovered_in_story, merge_attempted = True, True
                 else:
-                    auth, rev, pr_number, last_fail_reason, attempt, rec_flag, extra_err = _run_story_build_review(
-                        story=story, sid=sid, recovered=recovered, max_story_attempts=max_story_attempts,
-                        repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
-                        agent=agent, agile=agile, gh_builder=gh_builder, gh_reviewer=gh_reviewer,
-                        rev_agent=rev_agent, rev_agile=rev_agile, mirror_sync_cmd=mirror_sync_cmd,
-                        owner=owner, short=short, ci_check=ci_check, ci_timeout_s=ci_timeout_s,
-                        reviewer_id=reviewer_id, ledger_path=ledger_path, select=select,
-                        require_bwrap=require_bwrap, review_profile=review_profile, tel=tel,
+                    if story.get("status") == "backlog":
+                        agile.rpc("transition_story", story_id=sid, new_status="ready")
+                        story = {**story, "status": "ready"}
+                    recovered = recover_story_pr(gh_builder, agile, owner, short, sid) if story.get("status") == "in_review" else None
+                    if recovered is not None and recovered.get("merged"):
+                        auth, pr_number, recovered_in_story, merge_attempted = recovered, int(recovered["pr_number"]), True, True
+                        rev, last_fail_reason, extra_err = {"approved": True, "author_family": recovered.get("author_family")}, "", None
+                    else:
+                        auth, rev, pr_number, last_fail_reason, attempt, rec_flag, extra_err = _run_story_build_review(
+                            story=story, sid=sid, recovered=recovered, max_story_attempts=max_story_attempts,
+                            repo_slug=repo_slug, mirror_dir=mirror_dir, push_url=push_url, enrolled=enrolled,
+                            agent=agent, agile=agile, gh_builder=gh_builder, gh_reviewer=gh_reviewer,
+                            rev_agent=rev_agent, rev_agile=rev_agile, mirror_sync_cmd=mirror_sync_cmd,
+                            owner=owner, short=short, ci_check=ci_check, ci_timeout_s=ci_timeout_s,
+                            reviewer_id=reviewer_id, ledger_path=ledger_path, select=select,
+                            require_bwrap=require_bwrap, review_profile=review_profile, tel=tel,
+                        )
+                        recovered_in_story = recovered_in_story or rec_flag
+                    if extra_err and extra_err.get("sprint_fatal"):
+                        return _pause(agile, sprint_id, sid, last_fail_reason, processed, telemetry=tel, pr_number=pr_number, detail=extra_err.get("detail"))
+                    if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
+                        if pr_number is not None:
+                            gh_builder.add_labels(owner, short, pr_number, ["needs-mark" if not park_and_continue else "parked"])
+                        paused = _record_park_or_pause(
+                            park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
+                            parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
+                            sid=sid, reason=last_fail_reason, processed=processed, tel=tel,
+                            attempts=attempt, pr_number=pr_number, review=rev, author=auth,
+                            detail=str((extra_err or {}).get("detail") or ""),
+                        )
+                        if paused is not None:
+                            return paused
+                        if is_breaker_reason(last_fail_reason):
+                            breaker_streak = breaker_streak + 1 if last_breaker_reason == last_fail_reason else 1
+                            last_breaker_reason = last_fail_reason
+                            if breaker_streak >= max(1, breaker_threshold):
+                                _post_breaker_once(agile, sprint_id, last_fail_reason, breaker_streak)
+                                return _pause(agile, sprint_id, sid, f"breaker_tripped:{last_fail_reason}", processed, telemetry=tel, parked=parked_this_run, blocked=blocked_this_run)
+                        else:
+                            last_breaker_reason, breaker_streak = "", 0
+                        blocked_map = compute_blocked_stories(stories, sprint_id, parked_state)
+                        continue
+                    merge_attempted = True
+                    t0 = time.monotonic()
+                    shipped = ship_pr(
+                        repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_builder, mirror_dir=mirror_dir,
+                        required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
+                        agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
                     )
-                    recovered_in_story = recovered_in_story or rec_flag
-                if extra_err and extra_err.get("sprint_fatal"):
-                    return _pause(agile, sprint_id, sid, last_fail_reason, processed, telemetry=tel, pr_number=pr_number, detail=extra_err.get("detail"))
-                if not auth or not auth.get("ok") or not rev or not rev.get("approved") or pr_number is None:
-                    if pr_number is not None:
-                        gh_builder.add_labels(owner, short, pr_number, ["needs-mark" if not park_and_continue else "parked"])
-                    paused = _record_park_or_pause(
-                        park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
-                        parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
-                        sid=sid, reason=last_fail_reason, processed=processed, tel=tel,
-                        attempts=attempt, pr_number=pr_number, review=rev, author=auth,
-                        detail=str((extra_err or {}).get("detail") or ""),
-                    )
-                    if paused is not None:
-                        return paused
-                    continue
+                    _add_phase_time(tel, "ship", t0)
+                    if not shipped.get("delivered"):
+                        return _pause(agile, sprint_id, sid, str(shipped.get("reason") or "ship_failed"), processed, telemetry=tel, ship=shipped)
+                    merge_sha, delivery_id, author_family = shipped["merge_sha"], shipped.get("delivery_id"), rev.get("author_family")
+
+                sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
+                if not sync_ok:
+                    return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, telemetry=tel, pr_number=pr_number, detail=sync_err)
+
+                cur_code = _story_code(story.get("title"))
+                if not uat_url:
+                    return _pause(agile, sprint_id, sid, "verification_incomplete_no_uat_url", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
+                deferred_codes = sprint_codes - verified_codes - ({cur_code} if cur_code else set())
                 t0 = time.monotonic()
-                shipped = ship_pr(
-                    repo_slug=repo_slug, pr_number=pr_number, enrolled=enrolled, gh=gh_builder, mirror_dir=mirror_dir,
-                    required_checks={ci_check: {GITHUB_ACTIONS_APP_ID}, REVIEW_CHECK_NAME: {review_app_id}},
-                    agile=rev_agile, story_id=sid, review_id=auth.get("review_id"), provenance_dir=provenance_dir,
+                tel["model_calls"]["oracle"] += 1
+                oracle_res = run_oracle(
+                    repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=rev_agent, agile=rev_agile,
+                    story_id=sid, delivery_id=delivery_id, author_family=author_family,
+                    plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
+                    deferred_story_codes=deferred_codes or None,
                 )
-                _add_phase_time(tel, "ship", t0)
-                if not shipped.get("delivered"):
-                    paused = _record_park_or_pause(
-                        park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
-                        parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
-                        sid=sid, reason=str(shipped.get("reason") or "ship_failed"), processed=processed, tel=tel,
-                        attempts=attempt, pr_number=pr_number, ship=shipped,
-                    )
-                    if paused is not None:
-                        return paused
-                    continue
-                merge_sha, delivery_id, author_family = shipped["merge_sha"], shipped.get("delivery_id"), rev.get("author_family")
+                _add_phase_time(tel, "oracle", t0)
+                if not oracle_res.get("ok") or not oracle_res.get("passed"):
+                    return _pause(agile, sprint_id, sid, "oracle_failed", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
-            sync_ok, sync_err = _run_mirror_sync(mirror_sync_cmd)
-            if not sync_ok:
-                return _pause(agile, sprint_id, sid, "mirror_sync_failed", processed, telemetry=tel, pr_number=pr_number, detail=sync_err)
-
-            cur_code = _story_code(story.get("title"))
-            if not uat_url:
-                return _pause(agile, sprint_id, sid, "verification_incomplete_no_uat_url", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, delivery_id=delivery_id)
-            deferred_codes = sprint_codes - verified_codes - ({cur_code} if cur_code else set())
-            t0 = time.monotonic()
-            tel["model_calls"]["oracle"] += 1
-            oracle_res = run_oracle(
-                repo_slug=repo_slug, uat_url=uat_url, enrolled=enrolled, agent=rev_agent, agile=rev_agile,
-                story_id=sid, delivery_id=delivery_id, author_family=author_family,
-                plan_out=plan_out, uat_auth=uat_auth, oracle_contract_path=oracle_contract_path,
-                deferred_story_codes=deferred_codes or None,
-            )
-            _add_phase_time(tel, "oracle", t0)
-            if not oracle_res.get("ok") or not oracle_res.get("passed"):
+                agile.rpc("transition_story", story_id=sid, new_status="verified")
+                if cur_code:
+                    verified_codes.add(cur_code)
+                last_breaker_reason, breaker_streak = "", 0
+                tel["autonomous_completions"] += 1
+                if recovered_in_story:
+                    tel["auto_recovered_failures"] += 1
+                processed.append({"story_id": sid, "pr_number": pr_number, "merge_sha": merge_sha, "delivery_id": delivery_id, "oracle": oracle_res})
+            except Exception as exc:  # noqa: BLE001
+                if merge_attempted:
+                    return _pause(agile, sprint_id, sid, f"post_merge_exception:{type(exc).__name__}", processed, telemetry=tel, detail=str(exc))
                 paused = _record_park_or_pause(
                     park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
                     parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
-                    sid=sid, reason="oracle_failed", processed=processed, tel=tel,
-                    attempts=attempt, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res,
+                    sid=sid, reason=f"exception:{type(exc).__name__}", processed=processed, tel=tel,
+                    attempts=attempt, detail=str(exc),
                 )
                 if paused is not None:
                     return paused
+                blocked_map = compute_blocked_stories(stories, sprint_id, parked_state)
                 continue
-
-            agile.rpc("transition_story", story_id=sid, new_status="verified")
-            if cur_code:
-                verified_codes.add(cur_code)
-            tel["autonomous_completions"] += 1
-            if recovered_in_story:
-                tel["auto_recovered_failures"] += 1
-            processed.append({"story_id": sid, "pr_number": pr_number, "merge_sha": merge_sha, "delivery_id": delivery_id, "oracle": oracle_res})
-        except Exception as exc:  # noqa: BLE001
-            paused = _record_park_or_pause(
-                park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
-                parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
-                sid=sid, reason=f"exception:{type(exc).__name__}", processed=processed, tel=tel,
-                attempts=attempt, detail=str(exc),
-            )
-            if paused is not None:
-                return paused
-            continue
 
     return {
-        "ok": not parked_this_run, "sprint_id": sprint_id,
+        "ok": not parked_this_run and not blocked_this_run, "sprint_id": sprint_id,
         "completed_count": len(processed), "parked_count": len(parked_this_run),
         "blocked_count": len(blocked_this_run),
         "parked": parked_this_run, "blocked": blocked_this_run,
