@@ -289,6 +289,7 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
                     )
                 except _Crash:
                     pass
+                bad_saved = copy.deepcopy(saved)
                 state, out = rd._recover_or_run_seat(
                     agent=router, base_payload={"prompt": "P"}, seat_idx=0, seat_st=saved,  # type: ignore[arg-type]
                     primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
@@ -299,23 +300,72 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
                 self.assertEqual(router.sent[0], router.sent[1])
                 self.assertEqual(len(router.by_key), 1)
 
-                # Same key + altered prompt text MUST halt WITHOUT sending!
-                bad_saved = copy.deepcopy(seat)
+                # Same key + altered prompt text MUST enter sticky idempotency_hold WITHOUT sending (including run 2)!
                 router_m = _RouterStandin()
-                m_state, m_out, _m_kind = rd._replay_inflight_no_call_id(
+                m_state, m_out = rd._recover_or_run_seat(
                     agent=router_m, base_payload={"prompt": "DIFFERENT"}, seat_idx=0, seat_st=bad_saved,  # type: ignore[arg-type]
                     primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
-                    persist_fn=lambda *_a: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+                    candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
+                    retry_backoff_s=0.0, sleep_fn=lambda _s: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
                 )
-                self.assertEqual(m_state, "routing_fault")
+                self.assertEqual((m_state, bad_saved["status"]), ("idempotency_hold", "idempotency_hold"))
                 self.assertEqual(m_out["summary"] if m_out else "", "idempotency_replay_payload_mismatch")
                 self.assertEqual(len(router_m.sent), 0)
+                m2_state, _m2_out = rd._recover_or_run_seat(
+                    agent=router_m, base_payload={"prompt": "DIFFERENT"}, seat_idx=0, seat_st=bad_saved,  # type: ignore[arg-type]
+                    primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
+                    candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
+                    retry_backoff_s=0.0, sleep_fn=lambda _s: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+                )
+                self.assertEqual((m2_state, len(router_m.sent)), ("idempotency_hold", 0))
+                self.assertIn("dispatch_select", bad_saved)
+                self.assertIn("dispatch_payload_sha256", bad_saved)
 
-        # Router returning idempotency_conflict MUST stop with routing_fault (never retry/fallback)!
-        st_c: dict[str, Any] = {"seat_idx": 0, "status": "in_flight", "attempts": 1, "tried_families": ["xai"]}
+        # Missing dispatch record MUST enter sticky idempotency_hold across two runs (0 calls sent)!
+        miss_seat: dict[str, Any] = {"seat_idx": 0, "status": "in_flight", "call_id": None, "attempts": 1, "tried_families": ["xai"]}
+        miss_router = _RouterStandin()
+        for _ in range(2):
+            ms, mout = rd._recover_or_run_seat(
+                agent=miss_router, base_payload={"prompt": "P"}, seat_idx=0, seat_st=miss_seat,  # type: ignore[arg-type]
+                primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
+                candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
+                retry_backoff_s=0.0, sleep_fn=lambda _s: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+            )
+            self.assertEqual((ms, miss_seat["status"], len(miss_router.sent)), ("idempotency_hold", "idempotency_hold", 0))
+            self.assertEqual((mout or {}).get("summary"), "idempotency_replay_missing_dispatch_record")
+
+        # Router returning idempotency_conflict MUST enter sticky idempotency_hold across two runs!
+        st_c: dict[str, Any] = {"seat_idx": 0, "status": "in_flight", "attempts": 1, "tried_families": ["xai"], "dispatch_select": {"family": "xai"}, "dispatch_payload_sha256": "abc"}
         c_st, c_out, c_kind = rd._record_seat_call_result(st_c, {"id": None, "state": "failed", "error": "http_409: idempotency_conflict"}, "xai", {"openai"}, set(), lambda *_a: None)
-        self.assertEqual((c_st, c_kind), ("routing_fault", "idempotency_conflict"))
+        self.assertEqual((c_st, c_kind, st_c["status"]), ("idempotency_hold", "idempotency_conflict", "idempotency_hold"))
         self.assertIn("idempotency_conflict", (c_out or {}).get("summary", ""))
+        c_router = _RouterStandin()
+        c2_st, _c2_out = rd._recover_or_run_seat(
+            agent=c_router, base_payload={"prompt": "P"}, seat_idx=0, seat_st=st_c,  # type: ignore[arg-type]
+            primary_alias="top-review", used_families={"openai"}, unavailable_families=set(),
+            candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
+            retry_backoff_s=0.0, sleep_fn=lambda _s: None, idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+        )
+        self.assertEqual((c2_st, len(c_router.sent)), ("idempotency_hold", 0))
+
+        # _handle_seat_recovery_outcome MUST escalate idempotency_hold persistently and preserve seat_recovery!
+        with tempfile.TemporaryDirectory() as td_s:
+            lf = Path(td_s) / "esc.json"
+            sr_cur = {"binding": {"pr_key": TASK_KEY}, "seats": {"0": dict(st_c)}}
+            lf.write_text(json.dumps({TASK_KEY: {"status": "in_progress", "seat_recovery": sr_cur}}), encoding="utf-8")
+            esc = rd._handle_seat_recovery_outcome(
+                "idempotency_hold", ledger_file=lf, task_key=TASK_KEY, pr_key=TASK_KEY, prev={},
+                full_repo=REPO, pr_number=PR, head_sha=HEAD, prior_sha=None, round_number=1, max_rounds=2,
+                clean_author="openai", seats=[c_out] if c_out else [], pending_ids=[],
+            )
+            self.assertIsNotNone(esc)
+            assert esc is not None
+            self.assertTrue(esc["stop_automatic_calls"])
+            self.assertFalse(esc["retryable"])
+            saved_esc = json.loads(lf.read_text(encoding="utf-8"))[TASK_KEY]
+            self.assertEqual(saved_esc["status"], "awaiting_architect_decision")
+            self.assertEqual(saved_esc["seat_recovery"]["seats"]["0"]["dispatch_select"], {"family": "xai"})
+            self.assertEqual(saved_esc["seat_recovery"]["seats"]["0"]["dispatch_payload_sha256"], "abc")
 
 
 if __name__ == "__main__":

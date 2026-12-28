@@ -406,9 +406,9 @@ def _record_seat_call_result(
     err_text = str(run.get("error") or run.get("state") or "")
     if "idempotency_conflict" in err_text.lower():
         reason = f"reviewer_idempotency_conflict:{err_text}"
-        seat_st.update({"status": "routing_fault", "last_outcome": "idempotency_conflict", "last_error": reason})
-        persist_fn("pending_seat_recovery")
-        return "routing_fault", {"call_id": run.get("id"), "family": rfam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, "idempotency_conflict"
+        seat_st.update({"status": "idempotency_hold", "last_outcome": "idempotency_conflict", "last_error": reason})
+        persist_fn("awaiting_architect_decision")
+        return "idempotency_hold", {"call_id": run.get("id"), "family": rfam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, "idempotency_conflict"
     outcome = _classify_call_outcome(run)
     if outcome == "done":
         st, out = _finalize_seat_done(seat_st, run, used_families, persist_fn)
@@ -478,9 +478,9 @@ def _replay_inflight_no_call_id(
     stored_sha = str(seat_st.get("dispatch_payload_sha256") or "")
     if not isinstance(stored_sel, dict) or not stored_sha:
         reason = "idempotency_replay_missing_dispatch_record"
-        seat_st.update({"status": "routing_fault", "last_outcome": reason, "last_error": reason})
-        persist_fn("pending_seat_recovery")
-        return "routing_fault", {"call_id": None, "family": "", "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
+        seat_st.update({"status": "idempotency_hold", "last_outcome": reason, "last_error": reason})
+        persist_fn("awaiting_architect_decision")
+        return "idempotency_hold", {"call_id": None, "family": "", "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
     sel = dict(stored_sel)
     fam = str(sel.get("family") or "").strip().lower()
     req_payload = {
@@ -490,9 +490,9 @@ def _replay_inflight_no_call_id(
     }
     if _payload_sha256(req_payload) != stored_sha:
         reason = "idempotency_replay_payload_mismatch"
-        seat_st.update({"status": "routing_fault", "last_outcome": reason, "last_error": reason})
-        persist_fn("pending_seat_recovery")
-        return "routing_fault", {"call_id": None, "family": fam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
+        seat_st.update({"status": "idempotency_hold", "last_outcome": reason, "last_error": reason})
+        persist_fn("awaiting_architect_decision")
+        return "idempotency_hold", {"call_id": None, "family": fam, "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason]}, reason
 
     def _on_created(cid: str) -> None:
         seat_st["call_id"] = cid
@@ -502,6 +502,14 @@ def _replay_inflight_no_call_id(
     return _record_seat_call_result(seat_st, run, fam, used_families, unavailable_families, persist_fn)
 
 
+def _idempotency_hold_tuple(seat_st: dict) -> tuple[str, dict]:
+    reason = str(seat_st.get("last_outcome") or seat_st.get("last_error") or "idempotency_hold")
+    return "idempotency_hold", {
+        "call_id": seat_st.get("call_id"), "family": str(seat_st.get("family") or ""),
+        "verdict": "INFRA_ERROR", "summary": reason, "findings": [reason],
+    }
+
+
 def _recover_or_run_seat(
     *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict, primary_alias: str | None,
     used_families: set[str], unavailable_families: set[str], candidate_families: tuple[str, ...],
@@ -509,6 +517,8 @@ def _recover_or_run_seat(
     idempotency_prefix: str = "",
 ) -> tuple[str, dict | None]:
     last_outcome = str(seat_st.get("last_outcome") or "")
+    if seat_st.get("status") == "idempotency_hold":
+        return _idempotency_hold_tuple(seat_st)
     if seat_st.get("status") == "in_flight":
         if seat_st.get("call_id") is None and idempotency_prefix and int(seat_st.get("attempts") or 0) >= 1:
             done_st, done_out, last_outcome = _replay_inflight_no_call_id(
@@ -980,6 +990,20 @@ def _handle_seat_recovery_outcome(
             "ok": False, "approved": False, "retryable": True, "reason": "seat_pending_reconciliation",
             "repo": full_repo, "pr_number": pr_number, "head_sha": head_sha, "author_family": clean_author,
             "pending_call_ids": pending_ids, "seats": seats,
+        }
+    if seat_status == "idempotency_hold":
+        hold_reason = str((seats[-1].get("summary") if seats else "") or "idempotency_hold").split(":", 1)[0]
+        dec = _build_architect_decision(
+            reason=hold_reason, task_key=task_key, pr_key=pr_key, head_sha=head_sha,
+            prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds,
+            findings=[f for s in seats for f in (s.get("findings") or [])],
+            dissent=list(prev.get("dissent_history") or []),
+        )
+        _persist_escalation(ledger_file, task_key, pr_key, prev, dec)
+        return {
+            **_retryable_result(hold_reason, full_repo, pr_number, head_sha, clean_author, seats),
+            "retryable": False, "stop_automatic_calls": True,
+            "escalate_to_architect": True, "next_owner": "architect", "architect_decision": dec,
         }
     if seat_status == "routing_fault" and not any(s.get("verdict") == "CHANGES_REQUESTED" for s in seats):
         return _record_retryable(ledger_file, task_key, pr_key, prev, head_sha, "reviewer_infra_failure", full_repo, pr_number, clean_author, seats)

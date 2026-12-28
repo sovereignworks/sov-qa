@@ -846,12 +846,15 @@ def _persist_escalation(
         return
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
+        cur = _load_task_entry(ledger, task_key, pr_key)
         entry = {
-            **_load_task_entry(ledger, task_key, pr_key),
+            **cur,
             **prev,
             "status": "awaiting_architect_decision",
             "architect_decision": decision,
         }
+        if isinstance(cur.get("seat_recovery"), dict):
+            entry["seat_recovery"] = cur["seat_recovery"]
         _store_aliased_entry(ledger, task_key, pr_key, entry)
         _save_ledger(ledger_file, ledger)
 

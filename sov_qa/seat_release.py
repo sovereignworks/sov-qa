@@ -28,7 +28,7 @@ REVIEWER_CALLER = "sovworks-review"
 ALLOWED_RELEASE_REASON = "seat_recovery_exhausted"
 ALLOWED_ADJUDICATORS = frozenset({"sovworks_architect"})
 _SAFE_DEAD_STATES = frozenset({"failed", "cancelled"})
-_BLOCKING_SEAT_STATUSES = frozenset({"in_flight", "completed", "done", "approved", "rejected"})
+_BLOCKING_SEAT_STATUSES = frozenset({"in_flight", "idempotency_hold", "completed", "done", "approved", "rejected"})
 _REQUIRED_RECEIPT_KEYS = frozenset({
     "schema", "action", "repo", "pr_number", "head_sha", "base_sha", "reason", "round_number",
 })
