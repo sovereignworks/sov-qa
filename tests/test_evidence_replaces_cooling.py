@@ -196,31 +196,31 @@ class EvidenceGateTests(unittest.TestCase):
             _approval_row("hq", "secondary", digest=self.digest, ts=T0),
         ]
 
-    def test_shipped_policy_stays_at_24h_until_producer_lands(self) -> None:
-        self.assertEqual(self.pol["two_key"]["cooling_off_hours"], 24)
+    def test_shipped_policy_removes_idle_wait_independently_of_producer(self) -> None:
+        self.assertEqual(self.pol["two_key"]["cooling_off_hours"], 0)
         self.assertEqual(self.pol["evidence_gate"]["trusted_emitters"], ["sovworks-review"])
+        # Immediate eligibility right after second distinct non-author approval clears (zero idle wait).
         res = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
             trusted_origin_author="neon", head_sha=HEAD_SHA, base_sha=BASE_SHA,
             protected_files=["sov_qa/approval_gate.py"],
             fetch_base_file=lambda _: "old", fetch_head_file=lambda _: "new",
-            fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [_evidence_row(ts=T0)],
-            expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=10), policy=self.pol,
+            fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [],
+            expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=1), policy=self.pol,
         )
-        self.assertFalse(res["ok"])
-        self.assertIn("cooling_off_active:", str(res["reason"]))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["reason"], "ok:sovworks_architect+hq")
 
-    def test_zero_cooling_absent_and_stale_completed_at_fall_back_to_24h(self) -> None:
-        res_abs = evaluate_v3_policy_gate(
+    def test_zero_cooling_stale_completed_at_refused_and_valid_passes(self) -> None:
+        res_ok = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
             trusted_origin_author="neon", head_sha=HEAD_SHA, base_sha=BASE_SHA,
             protected_files=["sov_qa/approval_gate.py"],
             fetch_base_file=lambda _: "old", fetch_head_file=lambda _: "new",
-            fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [],
-            expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=10), policy=self.pol_zero,
+            fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [_evidence_row(ts=T0)],
+            expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=1), policy=self.pol_zero,
         )
-        self.assertFalse(res_abs["ok"])
-        self.assertIn("evidence_missing_fallback_24h", str(res_abs["reason"]))
+        self.assertTrue(res_ok["ok"], res_ok)
 
         stale_ev = _evidence_row(ts=T0, completed_at=T0 - timedelta(days=10))
         res_stale = evaluate_v3_policy_gate(
@@ -232,7 +232,7 @@ class EvidenceGateTests(unittest.TestCase):
             expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=10), policy=self.pol_zero,
         )
         self.assertFalse(res_stale["ok"])
-        self.assertIn("evidence_stale_fallback_24h", str(res_stale["reason"]))
+        self.assertEqual(res_stale["reason"], "evidence_stale")
 
     def test_latest_authoritative_result_counts_and_conflicts_refuse(self) -> None:
         ev_pass = _evidence_row(run_id="r1", result="pass", ts=T0)

@@ -17,7 +17,7 @@
       "hq",
       "helm"
     ],
-    "cooling_off_hours": 24,
+    "cooling_off_hours": 0,
     "receipt_schema": "sov-qa.two-key-approval/1",
     "recipient": "sovworks-review",
     "ref_id_prefix": "two-key:"

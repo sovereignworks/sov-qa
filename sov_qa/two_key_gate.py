@@ -437,9 +437,9 @@ def _decide_latest_auth(
     if completed_at is None or completed_at > now_utc + MAX_CLOCK_SKEW:
         return "refused", "evidence_future_completed_at"
     if not _is_hex40(expected_merge_tree):
-        return "fallback_24h", f"merge_tree_fallback_24h:{merge_tree_unavailable_reason or 'missing'}"
+        return "absent", f"merge_tree_unavailable:{merge_tree_unavailable_reason or 'missing'}"
     if now_utc - completed_at > max_age:
-        return "fallback_24h", "evidence_stale_fallback_24h"
+        return "refused", "evidence_stale"
     return "verified", "evidence_verified"
 
 
@@ -488,8 +488,8 @@ def _evaluate_evidence_status(
             merge_tree_unavailable_reason=merge_tree_unavailable_reason, max_age=max_age,
         )
     if not _is_hex40(expected_merge_tree):
-        return "fallback_24h", f"merge_tree_fallback_24h:{merge_tree_unavailable_reason or 'missing'}"
-    return "fallback_24h", "evidence_missing_fallback_24h"
+        return "absent", f"merge_tree_unavailable:{merge_tree_unavailable_reason or 'missing'}"
+    return "absent", "evidence_absent"
 
 
 def verify_test_evidence(
@@ -533,7 +533,6 @@ def _check_trust_root_gate(
     required_evidence_checks: frozenset[str],
     evidence_max_age: timedelta,
 ) -> tuple[bool, str]:
-    fallback_reason = ""
     if cooling_off == timedelta(0):
         # A signer may never prove his own case by emitting evidence for this PR.
         non_signer_emitters = trusted_evidence_emitters - {pair[0], pair[1]}
@@ -545,16 +544,14 @@ def _check_trust_root_gate(
             trusted_emitters=non_signer_emitters, required_checks=required_evidence_checks,
             max_age=evidence_max_age,
         )
-        if ev_status == "verified":
-            return True, ""
-        if ev_status == "refused":
-            return False, ev_reason
-        fallback_reason = f":{ev_reason}"
-    effective_cool = COOLING_OFF_WINDOW if cooling_off == timedelta(0) else cooling_off
-    unlock_at = pair[2] + effective_cool
+        # Per Mark/Architect 2d2608de: no arbitrary elapsed-time wait. Failed/revoked/conflicting/invalid/
+        # unreadable/stale evidence still refuses; confirmed absence clears immediately once two keys, CI,
+        # revocations, holds, and bindings pass.
+        return (False, ev_reason) if ev_status == "refused" else (True, "")
+    unlock_at = pair[2] + cooling_off
     if now < unlock_at:
         remaining = int((unlock_at - now).total_seconds())
-        return False, f"cooling_off_active:{remaining}s{fallback_reason}"
+        return False, f"cooling_off_active:{remaining}s"
     return True, ""
 
 
