@@ -12,6 +12,7 @@ from typing import Any
 from sov_qa.adjudication import (
     _adjudication_ref_id,
     _finding_fingerprint,
+    _make_agent_call_verifier,
     adjudicate_pr_round_cap,
 )
 from tests._adjudication_fixtures import _FakeAgile, _FakeGH
@@ -172,12 +173,14 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
         self.assertEqual(seen_calls, ["call-oa-1", "call-xa-2"])
         self.assertEqual(len(gh.posted_checks), 1)
         self.assertIn("NOT a reviewer approval", gh.posted_checks[0]["output_summary"])
+        self.assertIn("Call records: verified by program", gh.posted_checks[0]["output_summary"])
         stored = json.loads(lp.read_text(encoding="utf-8"))["sovereignworks/sov-qa#141"]
         self.assertEqual(stored["status"], "approved")
         self.assertNotIn("in_progress_head_sha", stored)
         self.assertEqual(stored["seat_recovery"]["seats"]["1"]["status"], "exhausted")
         self.assertEqual(stored["archived_architect_decisions"][0]["interrupted_head_sha"], self.shas["expected_prior_round_sha"])
         self.assertEqual(len(stored["adjudication_history"][0]["paired_dissents"]), 2)
+        self.assertEqual(stored["adjudication_history"][0]["call_verification"], "verified_by_program")
 
     def test_refuses_all_missing_and_invalid_conditions(self) -> None:
         unrel = self.shas["unrelated_sha"]
@@ -199,10 +202,15 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
             {"id": 101, "name": "gate-guard", "app_id": 15368, "status": "completed", "conclusion": "success"},
             {"id": 102, "name": "test", "app_id": 15368, "status": "completed", "conclusion": "failure"},
         ]
+        empty_dissent_findings = [
+            {"call_id": "call-oa-1", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": self.shas["parent_sha"], "findings": []},
+            {"call_id": "call-xa-2", "family": "xai", "verdict": "CHANGES_REQUESTED", "head_sha": self.shas["parent_sha"], "findings": []},
+        ]
         cases = [
             ("one_dissent", self._base_ledger("l1.json"), self._disp_and_agile(paired=one_dissent), _FakeGH(self.shas), "paired_dissents_insufficient"),
             ("same_family", self._base_ledger("l2.json"), self._disp_and_agile(paired=same_family), _FakeGH(self.shas), "paired_dissents_same_family"),
             ("builder_family", self._base_ledger("l3.json"), self._disp_and_agile(paired=builder_family), _FakeGH(self.shas), "paired_dissents_builder_family"),
+            ("empty_dissent_findings", self._base_ledger("l3b.json"), self._disp_and_agile(paired=empty_dissent_findings, fps=[_finding_fingerprint(self.old_finding)]), _FakeGH(self.shas), "paired_dissent_findings_required"),
             ("dissent_wrong_head", self._base_ledger("l4.json"), self._disp_and_agile(paired=wrong_parent_dissent), _FakeGH(self.shas), "paired_dissent_head_mismatch"),
             ("missing_second_fp", self._base_ledger("l5.json"), self._disp_and_agile(fps=missing_xai_fp), _FakeGH(self.shas), "handoff_receipt_findings_mismatch"),
             ("outside_allowed_path", self._base_ledger("l6.json"), self._disp_and_agile(allowed_paths=["other/file.py"]), _FakeGH(self.shas), "unrelated_repair_path:tools/runner.py"),
@@ -221,9 +229,27 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
                 res = adjudicate_pr_round_cap(
                     repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
                     enrolled=self.enrolled, gh=gh, agile=agile, ledger_path=lp, mirror_root=self.root,
+                    verify_call_fn=lambda _rec: (True, ""),
                 )
                 self.assertFalse(res["ok"], f"{label}: {res}")
                 self.assertEqual(res["reason"], expected, f"{label}: {res}")
+
+        # Missing verifier MUST fail closed.
+        lp_nv = self._base_ledger("l_nv.json")
+        disp_nv, agile_nv = self._disp_and_agile()
+        res_nv = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp_nv,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas), agile=agile_nv, ledger_path=lp_nv, mirror_root=self.root,
+        )
+        self.assertEqual((res_nv["ok"], res_nv["reason"]), (False, "paired_dissent_verifier_missing"))
+
+        # Verifier mismatch (e.g. omitted finding) MUST fail closed.
+        res_mm = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp_nv,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas), agile=agile_nv, ledger_path=lp_nv, mirror_root=self.root,
+            verify_call_fn=lambda _rec: (False, "findings_mismatch"),
+        )
+        self.assertEqual((res_mm["ok"], res_mm["reason"]), (False, "paired_dissent_call_unverified:findings_mismatch"))
 
         # Newer dissent on child inside ledger dissent_history also refused.
         lp_hist = self._base_ledger("l16.json", dissent_history=[{"head_sha": self.shas["head_sha"], "findings": ["late finding"]}])
@@ -231,5 +257,47 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
         res = adjudicate_pr_round_cap(
             repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
             enrolled=self.enrolled, gh=_FakeGH(self.shas), agile=agile, ledger_path=lp_hist, mirror_root=self.root,
+            verify_call_fn=lambda _rec: (True, ""),
         )
         self.assertEqual((res["ok"], res["reason"]), (False, "newer_dissent_on_head"))
+
+    def test_agent_call_verifier_compares_normalized_findings(self) -> None:
+        import http.server
+        import threading
+
+        parent = self.shas["parent_sha"]
+        records = {
+            "c1": {"id": "c1", "state": "done", "family": "openai", "answer": json.dumps({"head_sha": parent, "verdict": "CHANGES_REQUESTED", "regressions_or_blockers": ["Circular   wait.", "Sleep race."]})},
+            "c2": {"id": "c2", "state": "done", "family": "xai", "answer": json.dumps({"head_sha": parent, "verdict": "CHANGES_REQUESTED", "findings": ["Cross-queue deadlock."]})},
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                cid = self.path.rsplit("/", 1)[-1]
+                if cid not in records:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(records[cid]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            verify = _make_agent_call_verifier(f"http://127.0.0.1:{srv.server_address[1]}", "tok")
+            self.assertEqual(verify({"call_id": "c1", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": parent, "findings": ["circular wait.", "sleep race."]}), (True, ""))
+            self.assertEqual(verify({"call_id": "c2", "family": "xai", "verdict": "CHANGES_REQUESTED", "head_sha": parent, "findings": ["Cross-queue deadlock."]}), (True, ""))
+            self.assertEqual(verify({"call_id": "c1", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": parent, "findings": ["circular wait."]}), (False, "findings_mismatch"))
+            ok_404, err_404 = verify({"call_id": "missing", "family": "openai", "verdict": "CHANGES_REQUESTED", "head_sha": parent, "findings": ["x"]})
+            self.assertFalse(ok_404)
+            self.assertTrue(err_404.startswith("lookup_failed:"))
+        finally:
+            srv.shutdown()
+            srv.server_close()

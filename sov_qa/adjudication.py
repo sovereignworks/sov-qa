@@ -519,14 +519,17 @@ def _verify_paired_dissents(
             return [], "paired_dissent_invalid"
         if fam == author_fam:
             return [], "paired_dissents_builder_family"
+        if verdict == "CHANGES_REQUESTED" and not r_findings:
+            return [], "paired_dissent_findings_required"
         if r_sha == parsed["head_sha"]:
             return [], "newer_dissent_on_head"
         if r_sha != parsed["parent_sha"]:
             return [], "paired_dissent_head_mismatch"
-        if verify_call_fn is not None:
-            ok_call, call_err = verify_call_fn(rec)
-            if not ok_call:
-                return [], f"paired_dissent_call_unverified:{call_err}"
+        if verify_call_fn is None:
+            return [], "paired_dissent_verifier_missing"
+        ok_call, call_err = verify_call_fn(rec)
+        if not ok_call:
+            return [], f"paired_dissent_call_unverified:{call_err}"
         seen_ids.add(cid)
         families.add(fam)
         for f in r_findings:
@@ -728,6 +731,7 @@ def _publish_check_idempotent(
             f"(NOT a reviewer approval of `{parsed['head_sha']}`).\n\n"
             f"- Paired dissent calls on parent `{parsed['parent_sha']}`: "
             f"`{', '.join(r['call_id'] + ':' + r['family'] for r in parsed.get('paired_dissents', []))}`\n"
+            f"- Call records: verified by program\n"
             f"- Allowed repair paths: `{', '.join(parsed.get('allowed_repair_paths', []))}`\n"
         )
     else:
@@ -813,6 +817,8 @@ def _persist_adjudication(
     for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
         if opt in parsed:
             record[opt] = parsed[opt]
+    if "paired_dissents" in parsed:
+        record["call_verification"] = "verified_by_program"
     archived = list(prev.get("archived_architect_decisions") or [])
     prior_dec = prev.get("architect_decision")
     if isinstance(prior_dec, dict):
@@ -978,6 +984,13 @@ def _make_agent_call_verifier(agent_url: str, agent_token: str):
             return False, "verdict_head_mismatch"
         if str(obj.get("verdict") or "").strip().upper() != str(rec["verdict"]).strip().upper():
             return False, "verdict_mismatch"
+        raw_findings = obj.get("findings") if isinstance(obj.get("findings"), list) else obj.get("regressions_or_blockers")
+        if not isinstance(raw_findings, list):
+            return False, "verdict_findings_missing"
+        actual_norm = {_norm_finding(f) for f in raw_findings if isinstance(f, str) and f.strip()}
+        submitted_norm = {_norm_finding(f) for f in (rec.get("findings") or []) if isinstance(f, str) and f.strip()}
+        if actual_norm != submitted_norm:
+            return False, "findings_mismatch"
         return True, ""
 
     return _verify
