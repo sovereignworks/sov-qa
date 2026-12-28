@@ -64,7 +64,7 @@ def _author_rec(sender: str = "sovworks-author", head_sha: str = HEAD_1) -> dict
         "ref_id": f"author-record:{REPO}#{PR}",
         "body": json.dumps({
             "schema": "sov-qa.author-record/1", "repo": REPO, "pr_number": PR,
-            "head_sha": head_sha, "call_id": "call-t", "lane": "google",
+            "head_sha": head_sha, "call_id": "call-t", "lane": "google", "patch_sha256": "c" * 64,
         }, separators=(",", ":")),
     }
 
@@ -76,11 +76,11 @@ def _make_author_db(caller: str = "neon") -> str:
 
     td = Path(tempfile.mkdtemp(prefix="sov-tk-db-"))
     db = td / "agent.sqlite"
-    con = sqlite3.connect(db)
-    con.execute("CREATE TABLE runs (id TEXT, caller TEXT, family TEXT, lane_key TEXT, state TEXT, target_repo TEXT)")
-    con.execute("INSERT INTO runs VALUES ('call-t', ?, 'google', 'google_main', 'done', ?)", (caller, REPO))
-    con.commit()
-    con.close()
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE runs (id TEXT, caller TEXT, family TEXT, lane_key TEXT, state TEXT, target_repo TEXT)")
+        con.execute("CREATE TABLE run_workspace_artifacts (run_id TEXT, patch_sha256 TEXT, patch TEXT)")
+        con.execute("INSERT INTO runs VALUES ('call-t', ?, 'google', 'google_main', 'done', ?)", (caller, REPO))
+        con.execute("INSERT INTO run_workspace_artifacts VALUES ('call-t', ?, 'diff')", ("c" * 64,))
     return str(db)
 
 

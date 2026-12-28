@@ -144,8 +144,10 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         cid = f"call-{caller}-{repo.split('/')[-1]}-{pr_number}"
         with sqlite3.connect(self.td / "agent_runs.sqlite") as con:
             con.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, caller TEXT, family TEXT, lane_key TEXT, state TEXT, target_repo TEXT)")
+            con.execute("CREATE TABLE IF NOT EXISTS run_workspace_artifacts (run_id TEXT PRIMARY KEY, patch_sha256 TEXT, patch TEXT)")
             con.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, 'google', 'google_main', 'done', ?)", (cid, caller, repo))
-        body = json.dumps({"schema": "sov-qa.author-record/1", "repo": repo, "pr_number": pr_number, "head_sha": head_sha or self.shas["head_sha"], "call_id": cid, "lane": "google"}, separators=(",", ":"))
+            con.execute("INSERT OR REPLACE INTO run_workspace_artifacts VALUES (?, ?, 'diff')", (cid, "c" * 64))
+        body = json.dumps({"schema": "sov-qa.author-record/1", "repo": repo, "pr_number": pr_number, "head_sha": head_sha or self.shas["head_sha"], "call_id": cid, "lane": "google", "patch_sha256": "c" * 64}, separators=(",", ":"))
         return {"id": f"ar-{cid}", "sender_id": "sovworks-author", "recipient": "sovworks-review", "ref_id": f"author-record:{repo}#{pr_number}", "body": body}
 
     def test_pr117_style_adjudication_appends_history_and_is_protected(self) -> None:
