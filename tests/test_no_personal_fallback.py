@@ -61,7 +61,7 @@ class TestNoPersonalApprovalFallback(unittest.TestCase):
                 routine_pr.RoutinePRTarget(repo=repo, pr_number=16, required_ci_checks=("test",)),
                 enrolled=fx.ENROLLED, gh_read=sched_gh, gh_merge=sched_gh,
                 review_runner=_independent, state_dir=Path(state_dir),
-            )
+            mirror_root=None)
         return git_res, denial, sched_res, len(review_calls), len(sched_gh.merge_calls)
 
     def test_ordinary_pr_passes_all_three_gates_and_merges(self) -> None:
@@ -119,6 +119,6 @@ class TestNoPersonalApprovalFallback(unittest.TestCase):
             with mock.patch.object(rp, "evaluate_v3_policy_gate", return_value=fx._policy_verdict()):
                 rp.reconcile_routine_pr(
                     target, enrolled=fx.ENROLLED, gh_read=gh, gh_merge=gh, agile=mock.Mock(), state_dir=None
-                )
+                , mirror_root=None)
             self.assertEqual(gh.merge_calls, [])
             self.assertEqual(gh.reruns, expect_reruns)

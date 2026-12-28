@@ -88,7 +88,7 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
                 self.assertEqual(resolve_pr_human_gate_approver(gh_py, "sovereignworks", "demo", gh_py.get_pr("sovereignworks", "demo", 7), HEAD_A), exp)
             # 2. Routine PR reconciler holds without Agile policy client even with personal approval + green checks
             gh_m = StubGitHub(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs_ok, checks_by_sha=checks_ok, compare_map=cmp_ok)
-            res_m = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_m, gh_merge=gh_m, state_dir=None)  # type: ignore[arg-type]
+            res_m = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_m, gh_merge=gh_m, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
             self.assertEqual((res_m["reason"], res_m["merged"], gh_m.merge_calls), ("policy_v3_client_required", False, []))
             # 3. Changed protected content, revoked approval, stale base, diverged history, and 300-file truncation ALL fail closed (0 calls / 0 merges)
             bad_cases = (
@@ -102,6 +102,6 @@ class TestUnchangedProtectedContentApproval(unittest.TestCase):
                 gh_bad = StubGitHub(head_sha=HEAD_A, base_sha=BASE_A, patches=PROT_PATCH, reviews=revs, checks_by_sha=checks_ok, compare_map=cmap)
                 ag_bad = StaticAgent({"verdict": "APPROVE", "summary": "ok", "findings": []})
                 r_bad = review_direct_pr(repo_slug="sovereignworks/demo", pr_number=7, enrolled=ENROLLED, gh=gh_bad, agent=ag_bad, author_family="google", ledger_path=Path(td) / f"{label}.json", mirror_root=None)  # type: ignore[arg-type]
-                m_bad = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_bad, gh_merge=gh_bad, state_dir=None)  # type: ignore[arg-type]
+                m_bad = routine_pr.reconcile_routine_pr(target, enrolled=ENROLLED, gh_read=gh_bad, gh_merge=gh_bad, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
                 self.assertEqual((r_bad["approved"], len(ag_bad.prompts), m_bad["merged"], m_bad["action"]), (False, 0, False, "held"), label)
                 self.assertEqual(resolve_pr_human_gate_approver(gh_bad, "sovereignworks", "demo", gh_bad.get_pr("sovereignworks", "demo", 7), HEAD_A), "", label)

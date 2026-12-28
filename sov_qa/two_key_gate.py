@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable
+
+_LOG = logging.getLogger(__name__)
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -13,6 +16,10 @@ TWO_KEY_RECEIPT_KEYS = frozenset({
 })
 DEFAULT_PRIMARY_DECIDERS = frozenset({"sovworks_architect"})
 DEFAULT_SECONDARY_DECIDERS = frozenset({"hq", "helm"})
+EVIDENCE_SCHEMA = "sov-qa.test-evidence/1"
+DEFAULT_EVIDENCE_EMITTERS = frozenset({"sovworks-review"})
+DEFAULT_REQUIRED_EVIDENCE_CHECKS = frozenset({"refusal_proof", "story_run", "planted_faults"})
+DEFAULT_EVIDENCE_MAX_AGE = timedelta(hours=168)
 COOLING_OFF_WINDOW = timedelta(hours=24)
 MAX_CLOCK_SKEW = timedelta(seconds=60)
 MIN_PLAUSIBLE_UTC = datetime(2020, 1, 1, tzinfo=UTC)
@@ -249,6 +256,305 @@ def _extract_valid_approvals(
     return primaries, secondaries, rejections
 
 
+def _is_hex40(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _check_evidence_body(
+    body: dict[str, Any],
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    expected_merge_tree: str,
+    required_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
+) -> tuple[str, datetime | None]:
+    """Validate an evidence body; return (status_or_err, completed_at_utc).
+
+    Status is 'pass' on full validity, or an error string ('evidence_failed', 'evidence_missing_required_checks:...',
+    'evidence_binding_mismatch:...', etc.). When expected_merge_tree is empty (mirror missing), binding checks
+    repo/pr/head/base and still flags failed/missing-required-check/invalid bodies.
+    """
+    if body.get("schema") != EVIDENCE_SCHEMA:
+        return "evidence_invalid_schema", None
+    run_id = body.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip() or any(ch.isspace() for ch in run_id):
+        return "evidence_missing_run_id", None
+    fields: list[tuple[str, Any]] = [
+        ("repo", repo_slug), ("pr_number", int(pr_number)),
+        ("head_sha", head_sha), ("base_sha", base_sha),
+    ]
+    if _is_hex40(expected_merge_tree):
+        fields.append(("tested_merge_tree", expected_merge_tree))
+    for field, want in fields:
+        if body.get(field) != want:
+            return f"evidence_binding_mismatch:{field}", None
+    if not isinstance(body.get("executed_by"), str) or not body["executed_by"].strip():
+        return "evidence_missing_executor", None
+    completed_at = _parse_utc(body.get("completed_at"))
+    if completed_at is None:
+        return "evidence_invalid_completed_at", None
+    if body.get("result") != "pass":
+        return "evidence_failed", completed_at
+    checks = body.get("checks")
+    if not isinstance(checks, dict) or not checks:
+        return "evidence_failed", completed_at
+    missing_req = sorted(name for name in required_checks if name not in checks)
+    if missing_req:
+        return f"evidence_missing_required_checks:{','.join(missing_req)}", completed_at
+    if any(v != "pass" for v in checks.values()):
+        return "evidence_failed", completed_at
+    return "pass", completed_at
+
+
+def _parse_evidence_row(
+    row: Any,
+    *,
+    ref_want: str,
+    pr_author: str,
+    now_utc: datetime,
+    trusted_emitters: frozenset[str],
+) -> tuple[str, dict[str, Any] | None, datetime | None]:
+    """Validate envelope, emitter trust, server timestamp, and JSON payload for one evidence row."""
+    if not isinstance(row, dict) or row.get("recipient") != "sovworks-review" or row.get("ref_id") != ref_want:
+        return "skip", None, None
+    sender = str(row.get("sender_id") or "").strip()
+    if not sender or sender == pr_author or sender not in trusted_emitters:
+        _LOG.warning("skipping test-evidence row from untrusted sender %r on %s", sender, ref_want)
+        return "skip", None, None
+    ts = _parse_server_created_at(row, now_utc)
+    if ts is None:
+        return "evidence_invalid_server_ts", None, None
+    try:
+        body = json.loads(str(row.get("body") or ""), object_pairs_hook=_no_dup_keys)
+    except ValueError:
+        return "evidence_invalid_json", None, None
+    if not isinstance(body, dict):
+        return "evidence_invalid_json", None, None
+    return "ok", body, ts
+
+
+def _run_id_binding_entry(
+    row: Any, *, trusted_emitters: frozenset[str],
+) -> tuple[str, tuple[str, str, str]] | None:
+    if not isinstance(row, dict) or row.get("recipient") != "sovworks-review":
+        return None
+    if not str(row.get("ref_id") or "").startswith("test-evidence:"):
+        return None
+    sender = str(row.get("sender_id") or "").strip()
+    if sender not in trusted_emitters:
+        return None
+    try:
+        body = json.loads(str(row.get("body") or ""), object_pairs_hook=_no_dup_keys)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("schema") != EVIDENCE_SCHEMA or body.get("decision") == "REVOKE":
+        return None
+    rid = body.get("run_id")
+    return (
+        (rid.strip(), (str(body.get("head_sha") or ""), str(body.get("base_sha") or ""), str(body.get("tested_merge_tree") or "")))
+        if isinstance(rid, str) and rid.strip()
+        else None
+    )
+
+
+def _collect_run_id_bindings(
+    rows: Iterable[dict[str, Any]],
+    *,
+    trusted_emitters: frozenset[str],
+) -> dict[str, set[tuple[str, str, str]]]:
+    """Map every run_id emitted by a trusted sender within this PR to its claimed (head, base, merge_tree) tuples."""
+    bindings: dict[str, set[tuple[str, str, str]]] = {}
+    for row in rows:
+        item = _run_id_binding_entry(row, trusted_emitters=trusted_emitters)
+        if item is not None:
+            bindings.setdefault(item[0], set()).add(item[1])
+    return bindings
+
+
+def _classify_evidence_row(
+    row: Any,
+    *,
+    ref_want: str,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    expected_merge_tree: str,
+    pr_author: str,
+    now_utc: datetime,
+    trusted_emitters: frozenset[str],
+    required_checks: frozenset[str],
+    run_bindings: dict[str, set[tuple[str, str, str]]],
+) -> tuple[str, str, datetime | None, datetime | None]:
+    """Return (bucket, reason, server_ts, completed_at) for one evidence row.
+
+    Buckets: 'skip', 'mismatch' (valid row for older head/base/tree), 'invalid' (always refuse),
+    'auth' (authoritative pass/fail/revoke for current PR/head/base/tree).
+    """
+    status, body, ts = _parse_evidence_row(
+        row, ref_want=ref_want, pr_author=pr_author,
+        now_utc=now_utc, trusted_emitters=trusted_emitters,
+    )
+    if status == "skip":
+        return "skip", "", None, None
+    if status != "ok" or body is None or ts is None:
+        return "invalid", status, None, None
+    if body.get("decision") == "REVOKE":
+        same = body.get("schema") == EVIDENCE_SCHEMA and body.get("repo") == repo_slug and body.get("pr_number") == int(pr_number)
+        return ("auth", "evidence_revoked", ts, None) if same else ("mismatch", "revoke_other_target", ts, None)
+    rid_raw = body.get("run_id")
+    if isinstance(rid_raw, str) and len(run_bindings.get(rid_raw.strip(), set())) > 1:
+        return "invalid", f"evidence_reused_run_id:{rid_raw.strip()}", ts, None
+    res, completed_at = _check_evidence_body(
+        body, repo_slug=repo_slug, pr_number=pr_number,
+        head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
+        required_checks=required_checks,
+    )
+    if res.startswith("evidence_binding_mismatch:"):
+        return "mismatch", res, ts, completed_at
+    if res in ("evidence_invalid_schema", "evidence_missing_run_id", "evidence_missing_executor", "evidence_invalid_completed_at"):
+        return "invalid", res, ts, completed_at
+    return "auth", ("evidence_verified" if res == "pass" else res), ts, completed_at
+
+
+def _decide_latest_auth(
+    auth_rows: list[tuple[str, datetime, datetime | None]],
+    *,
+    now_utc: datetime,
+    expected_merge_tree: str,
+    merge_tree_unavailable_reason: str,
+    max_age: timedelta,
+) -> tuple[str, str]:
+    latest_ts = max(ts for _, ts, _ in auth_rows)
+    latest = [(reason, cat) for reason, ts, cat in auth_rows if ts == latest_ts]
+    if len({r for r, _ in latest}) > 1:
+        return "refused", "evidence_conflicting"
+    top_reason, completed_at = latest[0]
+    if top_reason != "evidence_verified":
+        return "refused", top_reason
+    if completed_at is None or completed_at > now_utc + MAX_CLOCK_SKEW:
+        return "refused", "evidence_future_completed_at"
+    if not _is_hex40(expected_merge_tree):
+        return "absent", f"merge_tree_unavailable:{merge_tree_unavailable_reason or 'missing'}"
+    if now_utc - completed_at > max_age:
+        return "refused", "evidence_stale"
+    return "verified", "evidence_verified"
+
+
+def _evaluate_evidence_status(
+    rows: Iterable[dict[str, Any]] | None,
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    expected_merge_tree: str,
+    merge_tree_unavailable_reason: str = "",
+    pr_author: str,
+    now_utc: datetime,
+    trusted_emitters: frozenset[str] = DEFAULT_EVIDENCE_EMITTERS,
+    required_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
+    max_age: timedelta = DEFAULT_EVIDENCE_MAX_AGE,
+) -> tuple[str, str]:
+    """Return ('verified' | 'fallback_24h' | 'refused', reason).
+
+    - Valid latest authoritative pass within max_age of completed_at -> 'verified' (fast path).
+    - Confirmed absence or expired latest pass -> 'fallback_24h' (never deadlocks).
+    - Failed, revoked, conflicting, invalid, unreadable, or reused run_id -> 'refused' (even without a mirror).
+    """
+    if rows is None:
+        return "refused", "evidence_unreadable"
+    row_list = list(rows)
+    run_bindings = _collect_run_id_bindings(row_list, trusted_emitters=trusted_emitters)
+    ref_want = f"test-evidence:{repo_slug}#{pr_number}"
+    classified = [
+        _classify_evidence_row(
+            row, ref_want=ref_want, repo_slug=repo_slug, pr_number=pr_number,
+            head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
+            pr_author=pr_author, now_utc=now_utc, trusted_emitters=trusted_emitters,
+            required_checks=required_checks, run_bindings=run_bindings,
+        )
+        for row in row_list
+    ]
+    invalids = sorted({reason for bucket, reason, _, _ in classified if bucket == "invalid"})
+    if invalids:
+        return "refused", f"evidence_invalid:{','.join(invalids)}"
+    auth_rows = [(reason, ts, cat) for bucket, reason, ts, cat in classified if bucket == "auth" and ts is not None]
+    if auth_rows:
+        return _decide_latest_auth(
+            auth_rows, now_utc=now_utc, expected_merge_tree=expected_merge_tree,
+            merge_tree_unavailable_reason=merge_tree_unavailable_reason, max_age=max_age,
+        )
+    if not _is_hex40(expected_merge_tree):
+        return "absent", f"merge_tree_unavailable:{merge_tree_unavailable_reason or 'missing'}"
+    return "absent", "evidence_absent"
+
+
+def verify_test_evidence(
+    rows: Iterable[dict[str, Any]] | None,
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    expected_merge_tree: str,
+    pr_author: str,
+    now_utc: datetime,
+    trusted_emitters: frozenset[str] = DEFAULT_EVIDENCE_EMITTERS,
+    required_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
+    max_age: timedelta = DEFAULT_EVIDENCE_MAX_AGE,
+) -> tuple[bool, str]:
+    """Verify trusted, fresh (by completed_at), latest authoritative evidence bound to repo/head/base/merge_tree."""
+    status, reason = _evaluate_evidence_status(
+        rows, repo_slug=repo_slug, pr_number=pr_number,
+        head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
+        pr_author=pr_author, now_utc=now_utc,
+        trusted_emitters=trusted_emitters, required_checks=required_checks, max_age=max_age,
+    )
+    return status == "verified", reason
+
+
+def _check_trust_root_gate(
+    *,
+    pair: tuple[str, str, datetime],
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    author: str,
+    now: datetime,
+    cooling_off: timedelta,
+    evidence_rows: Iterable[dict[str, Any]] | None,
+    expected_merge_tree: str,
+    merge_tree_unavailable_reason: str,
+    trusted_evidence_emitters: frozenset[str],
+    required_evidence_checks: frozenset[str],
+    evidence_max_age: timedelta,
+) -> tuple[bool, str]:
+    if cooling_off == timedelta(0):
+        # A signer may never prove his own case by emitting evidence for this PR.
+        non_signer_emitters = trusted_evidence_emitters - {pair[0], pair[1]}
+        ev_status, ev_reason = _evaluate_evidence_status(
+            evidence_rows, repo_slug=repo_slug, pr_number=pr_number,
+            head_sha=head_sha, base_sha=base_sha, expected_merge_tree=expected_merge_tree,
+            merge_tree_unavailable_reason=merge_tree_unavailable_reason,
+            pr_author=author, now_utc=now,
+            trusted_emitters=non_signer_emitters, required_checks=required_evidence_checks,
+            max_age=evidence_max_age,
+        )
+        # Per Mark/Architect 2d2608de: no arbitrary elapsed-time wait. Failed/revoked/conflicting/invalid/
+        # unreadable/stale evidence still refuses; confirmed absence clears immediately once two keys, CI,
+        # revocations, holds, and bindings pass.
+        return (False, ev_reason) if ev_status == "refused" else (True, "")
+    unlock_at = pair[2] + cooling_off
+    if now < unlock_at:
+        remaining = int((unlock_at - now).total_seconds())
+        return False, f"cooling_off_active:{remaining}s"
+    return True, ""
+
+
 def verify_two_key_approval(
     rows: Iterable[dict[str, Any]],
     *,
@@ -264,8 +570,14 @@ def verify_two_key_approval(
     allowed_primary: frozenset[str] = DEFAULT_PRIMARY_DECIDERS,
     allowed_secondary: frozenset[str] = DEFAULT_SECONDARY_DECIDERS,
     cooling_off: timedelta = COOLING_OFF_WINDOW,
+    evidence_rows: Iterable[dict[str, Any]] | None = None,
+    expected_merge_tree: str = "",
+    merge_tree_unavailable_reason: str = "",
+    trusted_evidence_emitters: frozenset[str] = DEFAULT_EVIDENCE_EMITTERS,
+    required_evidence_checks: frozenset[str] = DEFAULT_REQUIRED_EVIDENCE_CHECKS,
+    evidence_max_age: timedelta = DEFAULT_EVIDENCE_MAX_AGE,
 ) -> tuple[bool, str]:
-    """Verify paired distinct non-author receipts using server created_at, server-ordered revocations, and 24h cooling-off."""
+    """Verify paired distinct non-author receipts using server created_at, revocations, and cooling or evidence."""
     author = resolve_actual_author_principal(pr_author_id, trusted_origin_author=trusted_origin_author)
     if not author:
         return False, "missing_or_bot_pr_author_id"
@@ -291,12 +603,19 @@ def verify_two_key_approval(
     if pair is None:
         all_reasons = sorted(set(rev_p + rev_s + rejections))
         return False, f"missing_distinct_pair:{','.join(all_reasons) or 'insufficient_receipts'}"
-    later_ts = pair[2]
     if is_trust_root:
-        unlock_at = later_ts + cooling_off
-        if now < unlock_at:
-            remaining = int((unlock_at - now).total_seconds())
-            return False, f"cooling_off_active:{remaining}s"
+        tr_ok, tr_msg = _check_trust_root_gate(
+            pair=pair, repo_slug=repo_slug, pr_number=pr_number,
+            head_sha=head_sha, base_sha=base_sha, author=author, now=now,
+            cooling_off=cooling_off, evidence_rows=evidence_rows,
+            expected_merge_tree=expected_merge_tree,
+            merge_tree_unavailable_reason=merge_tree_unavailable_reason,
+            trusted_evidence_emitters=trusted_evidence_emitters,
+            required_evidence_checks=required_evidence_checks,
+            evidence_max_age=evidence_max_age,
+        )
+        if not tr_ok:
+            return False, tr_msg
     return True, f"ok:{pair[0]}+{pair[1]}"
 
 

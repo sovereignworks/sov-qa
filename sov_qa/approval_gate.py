@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from .two_key_gate import (
+    DEFAULT_EVIDENCE_EMITTERS,
+    DEFAULT_EVIDENCE_MAX_AGE,
     DEFAULT_PRIMARY_DECIDERS,
+    DEFAULT_REQUIRED_EVIDENCE_CHECKS,
     DEFAULT_SECONDARY_DECIDERS,
     is_trust_root_change,
     resolve_actual_author_principal,
@@ -448,8 +451,74 @@ def _bounded_two_key_cfg(pol: dict[str, Any]) -> tuple[frozenset[str], frozenset
     tk_cfg: dict[str, Any] = raw_tk if isinstance(raw_tk, dict) else {}
     prim = frozenset(str(x) for x in (tk_cfg.get("primary_deciders") or ())) & DEFAULT_PRIMARY_DECIDERS or DEFAULT_PRIMARY_DECIDERS
     sec = frozenset(str(x) for x in (tk_cfg.get("secondary_deciders") or ())) & DEFAULT_SECONDARY_DECIDERS or DEFAULT_SECONDARY_DECIDERS
-    cool = timedelta(hours=max(24, int(tk_cfg.get("cooling_off_hours") or 24)))
+    raw_hours = tk_cfg.get("cooling_off_hours")
+    if isinstance(raw_hours, bool) or not isinstance(raw_hours, int) or raw_hours < 0:
+        cool = timedelta(hours=24)  # Missing, invalid, or negative never silently becomes 0.
+    else:
+        cool = timedelta(hours=raw_hours)
     return prim, sec, cool
+
+
+def compute_service_merge_tree(mirror_dir: Path | None, base_sha: str, head_sha: str) -> tuple[str, str]:
+    """Compute exact merge tree from base and head in the service mirror; never trust PR or evidence."""
+    if mirror_dir is None or not mirror_dir.is_dir():
+        return "", "mirror_missing"
+    if not (len(base_sha) == 40 and len(head_sha) == 40):
+        return "", "invalid_sha"
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "-C", str(mirror_dir), "merge-tree", "--write-tree", "--no-messages", base_sha, head_sha],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0:
+        return "", f"git_merge_tree_failed:{proc.returncode}"
+    tree = (proc.stdout or "").strip().splitlines()[0].strip().lower() if (proc.stdout or "").strip() else ""
+    if len(tree) != 40 or any(ch not in "0123456789abcdef" for ch in tree):
+        return "", "git_merge_tree_invalid_output"
+    return tree, ""
+
+
+def _bounded_evidence_cfg(pol: dict[str, Any]) -> tuple[frozenset[str], frozenset[str], timedelta]:
+    raw_ev = pol.get("evidence_gate")
+    ev_cfg: dict[str, Any] = raw_ev if isinstance(raw_ev, dict) else {}
+    raw_em = ev_cfg.get("trusted_emitters")
+    emitters = frozenset(str(x).strip() for x in raw_em if str(x).strip()) if isinstance(raw_em, list) and raw_em else DEFAULT_EVIDENCE_EMITTERS
+    raw_req = ev_cfg.get("required_checks")
+    req_checks = frozenset(str(x).strip() for x in raw_req if str(x).strip()) if isinstance(raw_req, list) and raw_req else DEFAULT_REQUIRED_EVIDENCE_CHECKS
+    raw_age = ev_cfg.get("max_age_hours")
+    if isinstance(raw_age, bool) or not isinstance(raw_age, int) or raw_age < 1:
+        max_age = DEFAULT_EVIDENCE_MAX_AGE
+    else:
+        max_age = timedelta(hours=raw_age)
+    return emitters, req_checks, max_age
+
+
+def _resolve_evidence_inputs(
+    *,
+    is_trust_root: bool,
+    cooling_off: timedelta,
+    mirror_dir: Path | None,
+    base_sha: str,
+    head_sha: str,
+    expected_merge_tree: str,
+    merge_tree_unavailable_reason: str,
+    repo_slug: str,
+    pr_number: int,
+    fetch_handoffs: Callable[[str], list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]] | None, str, str, str | None]:
+    if not (is_trust_root and cooling_off == timedelta(0)):
+        return None, expected_merge_tree, merge_tree_unavailable_reason, None
+    eff_tree, eff_unavail = (
+        compute_service_merge_tree(mirror_dir, base_sha, head_sha)
+        if not expected_merge_tree and mirror_dir is not None
+        else (expected_merge_tree, merge_tree_unavailable_reason)
+    )
+    # Always read evidence rows even when the mirror is missing so failed/revoked/invalid rows still hold.
+    ev_rows = fetch_handoffs(f"test-evidence:{repo_slug}#{pr_number}")
+    if len(ev_rows) >= AGILE_HANDOFF_FETCH_LIMIT:
+        return None, eff_tree, eff_unavail, "evidence_handoff_list_truncated"
+    return ev_rows, eff_tree, eff_unavail, None
 
 
 def evaluate_v3_policy_gate(
@@ -464,6 +533,9 @@ def evaluate_v3_policy_gate(
     fetch_head_file: Callable[[str], str | None],
     fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
     trusted_origin_author: str = "",
+    expected_merge_tree: str = "",
+    mirror_dir: Path | None = None,
+    merge_tree_unavailable_reason: str = "",
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -496,12 +568,25 @@ def evaluate_v3_policy_gate(
         )
         return {**base_out, "ok": ok, "reason": reason, "approved_by": who}
     prim, sec, cool = _bounded_two_key_cfg(pol)
+    ev_emitters, ev_req_checks, ev_max_age = _bounded_evidence_cfg(pol)
+    ev_rows, eff_tree, eff_unavail, ev_err = _resolve_evidence_inputs(
+        is_trust_root=bool(base_out["trust_root"]), cooling_off=cool,
+        mirror_dir=mirror_dir, base_sha=base_sha, head_sha=head_sha,
+        expected_merge_tree=expected_merge_tree, merge_tree_unavailable_reason=merge_tree_unavailable_reason,
+        repo_slug=repo_slug, pr_number=pr_number, fetch_handoffs=fetch_handoffs,
+    )
+    if ev_err is not None:
+        return {**base_out, "ok": False, "reason": ev_err, "approved_by": ""}
     ok, msg = verify_two_key_approval(
         rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=pr_author_id,
         head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
         is_trust_root=bool(base_out["trust_root"]), now_utc=now_utc or datetime.now(UTC),
         trusted_origin_author=trusted_origin_author,
         allowed_primary=prim, allowed_secondary=sec, cooling_off=cool,
+        evidence_rows=ev_rows, expected_merge_tree=eff_tree,
+        merge_tree_unavailable_reason=eff_unavail,
+        trusted_evidence_emitters=ev_emitters, required_evidence_checks=ev_req_checks,
+        evidence_max_age=ev_max_age,
     )
     return {**base_out, "ok": ok, "reason": msg, "approved_by": msg.split(":", 1)[1] if ok and ":" in msg else ""}
 

@@ -819,6 +819,7 @@ def _check_direct_tamper_gate(
         base_sha = str((pr.get("base") or {}).get("sha") or "").strip()
         cmp_base = _resolve_pr_merge_base(gh, owner, short, mirror_root, base_sha, head_sha) or base_sha
         author_login = str(((pr.get("user") or {}).get("login")) or "").strip()
+        mirror_dir = (mirror_root / f"{short}.git") if mirror_root is not None else None
         v3 = evaluate_v3_policy_gate(
             repo_slug=f"{owner}/{short}", pr_number=int(pr["number"]), pr_author_id=author_login,
             head_sha=head_sha, base_sha=base_sha, protected_files=tampered,
@@ -826,6 +827,8 @@ def _check_direct_tamper_gate(
             fetch_head_file=lambda rel: _read_pr_regular_file(gh, owner, short, mirror_root, head_sha, rel),
             fetch_handoffs=_agile_handoff_fetcher(agile),
             trusted_origin_author=trusted_origin_author,
+            mirror_dir=mirror_dir,
+            merge_tree_unavailable_reason="" if (mirror_dir is not None and mirror_dir.is_dir()) else "mirror_missing",
         )
         pclass = str(v3["policy_class"])
         summary = format_policy_gate_summary(

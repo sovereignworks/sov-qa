@@ -415,6 +415,8 @@ def _try_v3_protected_gate(
         fetch_head_file=lambda rel: _read_mirror_file(mirror_dir, head_sha, rel),
         fetch_handoffs=_agile_handoff_fetcher(agile),
         trusted_origin_author=trusted_origin_author,
+        mirror_dir=mirror_dir,
+        merge_tree_unavailable_reason="" if mirror_dir.is_dir() else "mirror_missing",
     )
     if v3.get("ok"):
         pending = {
