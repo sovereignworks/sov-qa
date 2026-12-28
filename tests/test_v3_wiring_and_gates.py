@@ -198,6 +198,11 @@ class TestV3WiringAndGates(unittest.TestCase):
         blobs = {(BASE_SHA, rel): base_blob, (HEAD_SHA, rel): head_blob}
         digest = _blob_digest_for_paths([rel], lambda p: blobs[(HEAD_SHA, p)])
         target = RoutinePRTarget(repo=REPO, pr_number=119, required_ci_checks=("test",), origin_author="neon")
+        from unittest.mock import patch as _patch
+
+        from sov_qa.approval_gate import load_approval_policy as _load_pol
+        base_pol = _load_pol()
+        cool_pol = {**base_pol, "two_key": {**base_pol["two_key"], "cooling_off_hours": 24}}
 
         cases = (
             ("valid", _two_key_rows(digest=digest, hours_ago=25.0), True, "success"),
@@ -206,7 +211,7 @@ class TestV3WiringAndGates(unittest.TestCase):
             ("cooling", _two_key_rows(digest=digest, hours_ago=1.0), False, "failure"),
         )
         for name, rows, want_ok, want_conclusion in cases:
-            with self.subTest(case=name):
+            with self.subTest(case=name), _patch("sov_qa.approval_gate.load_approval_policy", return_value=cool_pol):
                 gh = _FakeGH(patches=patches, blobs=blobs)
                 agile: Any = _FakeAgile(rows)
                 pr = gh.get_pr("sovereignworks", "sov-qa", 119)
@@ -296,7 +301,12 @@ class TestV3WiringAndGates(unittest.TestCase):
             return fake_runner
 
         # A1 -> A2: missing receipts first, then late valid receipts arrive with unchanged GitHub state.
-        with tempfile.TemporaryDirectory() as td:
+        from unittest.mock import patch as _patch
+
+        from sov_qa.approval_gate import load_approval_policy as _load_pol
+        base_pol = _load_pol()
+        cool_pol = {**base_pol, "two_key": {**base_pol["two_key"], "cooling_off_hours": 24}}
+        with tempfile.TemporaryDirectory() as td, _patch("sov_qa.approval_gate.load_approval_policy", return_value=cool_pol):
             gh, agile, calls = make_gh(), _FakeAgile([]), []
             runner = make_runner(gh, calls)
             r1 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
@@ -308,7 +318,7 @@ class TestV3WiringAndGates(unittest.TestCase):
             self.assertEqual((r3["reconciler_invoked"], r3["action"], calls), (False, "duplicate_event_ignored", ["neon"]))
 
         # Early cooling recheck (0s left) must NOT latch; once elapsed, reviewer runs exactly once.
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _patch("sov_qa.approval_gate.load_approval_policy", return_value=cool_pol):
             gh, calls = make_gh(), []
             runner = make_runner(gh, calls)
             agile = _FakeAgile(_two_key_rows(digest=digest, hours_ago=24.0 - (0.5 / 3600.0)))
@@ -325,7 +335,7 @@ class TestV3WiringAndGates(unittest.TestCase):
             self.assertEqual((re4["reconciler_invoked"], re4["action"], calls), (False, "duplicate_event_ignored", ["neon"]))
 
         # Revoked pair stays held across repeated ticks with zero reviewer calls.
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _patch("sov_qa.approval_gate.load_approval_policy", return_value=cool_pol):
             gh, calls = make_gh(), []
             runner = make_runner(gh, calls)
             agile = _FakeAgile(_two_key_rows(digest=digest, hours_ago=25.0, revoked=True))

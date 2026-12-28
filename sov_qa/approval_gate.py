@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from .two_key_gate import (
+    DEFAULT_EVIDENCE_EMITTERS,
+    DEFAULT_EVIDENCE_MAX_AGE,
     DEFAULT_PRIMARY_DECIDERS,
     DEFAULT_SECONDARY_DECIDERS,
     is_trust_root_change,
@@ -448,8 +450,24 @@ def _bounded_two_key_cfg(pol: dict[str, Any]) -> tuple[frozenset[str], frozenset
     tk_cfg: dict[str, Any] = raw_tk if isinstance(raw_tk, dict) else {}
     prim = frozenset(str(x) for x in (tk_cfg.get("primary_deciders") or ())) & DEFAULT_PRIMARY_DECIDERS or DEFAULT_PRIMARY_DECIDERS
     sec = frozenset(str(x) for x in (tk_cfg.get("secondary_deciders") or ())) & DEFAULT_SECONDARY_DECIDERS or DEFAULT_SECONDARY_DECIDERS
-    cool = timedelta(hours=max(24, int(tk_cfg.get("cooling_off_hours") or 24)))
+    raw_hours = tk_cfg.get("cooling_off_hours")
+    if isinstance(raw_hours, bool) or not isinstance(raw_hours, int) or raw_hours < 0:
+        cool = timedelta(hours=24)  # Missing, invalid, or negative never silently becomes 0.
+    else:
+        cool = timedelta(hours=raw_hours)
     return prim, sec, cool
+
+
+def _bounded_evidence_cfg(pol: dict[str, Any]) -> tuple[frozenset[str], timedelta]:
+    raw_ev = pol.get("evidence_gate")
+    ev_cfg: dict[str, Any] = raw_ev if isinstance(raw_ev, dict) else {}
+    emitters = frozenset(str(x) for x in (ev_cfg.get("trusted_emitters") or ())) & DEFAULT_EVIDENCE_EMITTERS or DEFAULT_EVIDENCE_EMITTERS
+    raw_age = ev_cfg.get("max_age_hours")
+    if isinstance(raw_age, bool) or not isinstance(raw_age, int) or not 1 <= raw_age <= 720:
+        max_age = DEFAULT_EVIDENCE_MAX_AGE
+    else:
+        max_age = timedelta(hours=raw_age)
+    return emitters, max_age
 
 
 def evaluate_v3_policy_gate(
@@ -464,6 +482,7 @@ def evaluate_v3_policy_gate(
     fetch_head_file: Callable[[str], str | None],
     fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
     trusted_origin_author: str = "",
+    expected_merge_tree: str = "",
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -496,12 +515,20 @@ def evaluate_v3_policy_gate(
         )
         return {**base_out, "ok": ok, "reason": reason, "approved_by": who}
     prim, sec, cool = _bounded_two_key_cfg(pol)
+    ev_rows: list[dict[str, Any]] | None = None
+    ev_emitters, ev_max_age = _bounded_evidence_cfg(pol)
+    if bool(base_out["trust_root"]) and cool == timedelta(0):
+        ev_rows = fetch_handoffs(f"test-evidence:{repo_slug}#{pr_number}")
+        if len(ev_rows) >= AGILE_HANDOFF_FETCH_LIMIT:
+            return {**base_out, "ok": False, "reason": "evidence_handoff_list_truncated", "approved_by": ""}
     ok, msg = verify_two_key_approval(
         rows, repo_slug=repo_slug, pr_number=pr_number, pr_author_id=pr_author_id,
         head_sha=head_sha, base_sha=base_sha, protected_blob_digest=digest,
         is_trust_root=bool(base_out["trust_root"]), now_utc=now_utc or datetime.now(UTC),
         trusted_origin_author=trusted_origin_author,
         allowed_primary=prim, allowed_secondary=sec, cooling_off=cool,
+        evidence_rows=ev_rows, expected_merge_tree=expected_merge_tree,
+        trusted_evidence_emitters=ev_emitters, evidence_max_age=ev_max_age,
     )
     return {**base_out, "ok": ok, "reason": msg, "approved_by": msg.split(":", 1)[1] if ok and ":" in msg else ""}
 
