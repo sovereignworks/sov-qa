@@ -32,7 +32,7 @@ _BLOCKING_SEAT_STATUSES = frozenset({"in_flight", "completed", "done", "approved
 _REQUIRED_RECEIPT_KEYS = frozenset({
     "schema", "action", "repo", "pr_number", "head_sha", "base_sha", "reason", "round_number",
 })
-_OPTIONAL_RECEIPT_KEYS = frozenset({"cleared_run_ids"})
+_OPTIONAL_RECEIPT_KEYS = frozenset({"cleared_run_ids", "round_started_at"})
 
 
 def _no_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -75,8 +75,11 @@ def _parse_iso_ts(raw: Any) -> float | None:
     return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).timestamp()
 
 
-def _extract_round_window(prev: dict[str, Any]) -> tuple[float | None, float | None]:
-    start_ts = _parse_iso_ts(prev.get("round_started_at") or prev.get("in_progress_started_at"))
+def _extract_round_window(
+    prev: dict[str, Any], *, fallback_start_raw: Any = None,
+) -> tuple[float | None, float | None]:
+    ledger_start = prev.get("round_started_at") or prev.get("in_progress_started_at")
+    start_ts = _parse_iso_ts(ledger_start if ledger_start is not None else fallback_start_raw)
     raw_dec = prev.get("architect_decision")
     dec = raw_dec if isinstance(raw_dec, dict) else {}
     end_ts = _parse_iso_ts(prev.get("updated_at") or dec.get("recorded_at"))
@@ -130,6 +133,8 @@ def _validate_receipt_payload(
         if cleared is None:
             return None, err
         obj["cleared_run_ids"] = cleared
+    if "round_started_at" in obj and _parse_iso_ts(obj["round_started_at"]) is None:
+        return None, "seat_release_round_started_at_invalid"
     return obj, ""
 
 
@@ -216,16 +221,18 @@ def _check_agent_metadata_no_runs(
     round_number: int,
     window_start_ts: float,
     window_end_ts: float,
+    query_end_ts: float | None = None,
     cleared_run_ids: Iterable[str] = (),
 ) -> str:
     if agent is None or not hasattr(agent, "list_runs_metadata"):
         return "agent_metadata_unavailable"
+    effective_query_end = max(window_end_ts, datetime.now(UTC).timestamp() if query_end_ts is None else query_end_ts)
     try:
         resp = agent.list_runs_metadata(
             caller=REVIEWER_CALLER,
             repo=repo_slug,
             window_start_ts=window_start_ts,
-            window_end_ts=window_end_ts,
+            window_end_ts=effective_query_end,
         )
     except Exception:  # noqa: BLE001 - fail closed when metadata endpoint cannot be read
         return "agent_metadata_unavailable"
@@ -346,7 +353,9 @@ def release_seat_recovery_hold(
         )
         if entry_err:
             return _fail(entry_err)
-        win_start, win_end = _extract_round_window(prev)
+        fallback_start = receipt.get("round_started_at")
+        has_ledger_start = (prev.get("round_started_at") or prev.get("in_progress_started_at")) is not None
+        win_start, win_end = _extract_round_window(prev, fallback_start_raw=fallback_start)
         if win_start is None or win_end is None:
             return _fail("round_window_missing")
         meta_err = _check_agent_metadata_no_runs(
@@ -364,6 +373,7 @@ def release_seat_recovery_hold(
             "head_sha": clean_head, "base_sha": clean_base, "reason": ALLOWED_RELEASE_REASON,
             "round_number": int(receipt["round_number"]), "released_at": now,
             "window_start_ts": win_start, "window_end_ts": win_end,
+            "window_start_source": "ledger" if has_ledger_start else "receipt",
             "cleared_run_ids": list(cleared_ids),
             "archived_seats": dict(prior_sr.get("seats") or {}),
         }

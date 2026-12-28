@@ -454,6 +454,27 @@ def _exhausted_seat_dict(seat_idx: int, seat_st: dict, persist_fn: Callable[...,
     return {"call_id": seat_st.get("call_id"), "family": seat_st.get("family", ""), "verdict": "INFRA_ERROR", "summary": reason, "findings": [f"Seat {seat_idx + 1} infra/routing fault: {reason}"]}
 
 
+def _replay_inflight_no_call_id(
+    *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict,
+    primary_alias: str | None, used_families: set[str], unavailable_families: set[str],
+    persist_fn: Callable[..., None], idempotency_prefix: str,
+) -> tuple[str | None, dict | None, str]:
+    fam = str(seat_st.get("family") or seat_st.get("primary_family") or "").strip().lower()
+    sel: dict = {"family": fam, "review_tier": "top"} if fam else ({"alias": primary_alias} if primary_alias else {})
+    req_payload = {
+        **base_payload,
+        "select": sel,
+        "idempotency_key": f"{idempotency_prefix}:s{seat_idx}:a{int(seat_st.get('attempts') or 1)}",
+    }
+
+    def _on_created(cid: str) -> None:
+        seat_st["call_id"] = cid
+        persist_fn("pending_seat_recovery")
+
+    run = _invoke_agent_safe(agent, req_payload, on_call_created=_on_created)
+    return _record_seat_call_result(seat_st, run, fam, used_families, unavailable_families, persist_fn)
+
+
 def _recover_or_run_seat(
     *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict, primary_alias: str | None,
     used_families: set[str], unavailable_families: set[str], candidate_families: tuple[str, ...],
@@ -462,7 +483,15 @@ def _recover_or_run_seat(
 ) -> tuple[str, dict | None]:
     last_outcome = str(seat_st.get("last_outcome") or "")
     if seat_st.get("status") == "in_flight":
-        done_st, done_out, last_outcome = _reconcile_inflight_seat(agent, seat_st, used_families, unavailable_families, persist_fn)
+        if seat_st.get("call_id") is None and idempotency_prefix and int(seat_st.get("attempts") or 0) >= 1:
+            done_st, done_out, last_outcome = _replay_inflight_no_call_id(
+                agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st,
+                primary_alias=primary_alias, used_families=used_families,
+                unavailable_families=unavailable_families, persist_fn=persist_fn,
+                idempotency_prefix=idempotency_prefix,
+            )
+        else:
+            done_st, done_out, last_outcome = _reconcile_inflight_seat(agent, seat_st, used_families, unavailable_families, persist_fn)
         if done_st is not None:
             return done_st, done_out
     for _ in range(3):

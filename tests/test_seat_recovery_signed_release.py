@@ -59,6 +59,7 @@ def _receipt(
     pr_number: int = PR,
     round_number: int = 1,
     cleared_run_ids: list[str] | None = None,
+    round_started_at: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "schema": sr.SEAT_RELEASE_SCHEMA, "action": sr.SEAT_RELEASE_ACTION,
@@ -67,6 +68,8 @@ def _receipt(
     }
     if cleared_run_ids is not None:
         payload["cleared_run_ids"] = cleared_run_ids
+    if round_started_at is not None:
+        payload["round_started_at"] = round_started_at
     return {
         "id": hid,
         "sender_id": sender,
@@ -141,13 +144,34 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
             self.assertTrue(res["released"], res)
             self.assertEqual(agent_hist.queries[0]["caller"], "sovworks-review")
             self.assertEqual(agent_hist.queries[0]["start"], sr._parse_iso_ts(WIN_START))
-            self.assertEqual(agent_hist.queries[0]["end"], sr._parse_iso_ts(WIN_END))
+            self.assertGreaterEqual(agent_hist.queries[0]["end"], sr._parse_iso_ts(WIN_END))
 
-            # Missing round_started_at -> REFUSED!
+            # Missing round_started_at -> REFUSED without receipt fallback; succeeds WITH receipt round_started_at!
             p_nowin = td / "nowin.json"
             _seed_54_shape(p_nowin, extra={"round_started_at": None})
             r_nw = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=_FakeAgent(), ledger_path=p_nowin)
             self.assertEqual((r_nw["released"], r_nw["reason"]), (False, "round_window_missing"))
+            agile_fb = _FakeAgile([_receipt("rel-fb", round_started_at=WIN_START)])
+            r_fb = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-fb", agile=agile_fb, agent=_FakeAgent(), ledger_path=p_nowin)
+            self.assertTrue(r_fb["released"], r_fb)
+            saved_fb = json.loads(p_nowin.read_text(encoding="utf-8"))[TASK_KEY]
+            self.assertEqual(saved_fb["seat_release_history"][0]["window_start_source"], "receipt")
+
+            # Late arrival after WIN_END: exact keyed run at WIN_END+5 MUST block; untagged run at WIN_END+5 ignored!
+            ts_end = sr._parse_iso_ts(WIN_END)
+            assert ts_end is not None
+            agent_late_key = _FakeAgent([
+                {"id": "late-key", "caller": "sovworks-review", "target_repo": REPO, "state": "running", "idempotency_key": f"review:{REPO}#54:{HEAD}:r1:s0:a1", "created_at": ts_end + 5.0},
+            ])
+            p_late = td / "late.json"
+            _seed_54_shape(p_late)
+            r_late = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=agent_late_key, ledger_path=p_late)
+            self.assertEqual((r_late["released"], r_late["reason"]), (False, "agent_run_present:late-key:running"))
+            agent_late_untag = _FakeAgent([
+                {"id": "late-other", "caller": "sovworks-review", "target_repo": REPO, "state": "done", "idempotency_key": None, "created_at": ts_end + 5.0},
+            ])
+            r_late_u = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=agent_late_untag, ledger_path=p_late)
+            self.assertTrue(r_late_u["released"], r_late_u)
 
             # Truncated metadata response -> REFUSED!
             p_trunc = td / "trunc.json"
@@ -213,6 +237,40 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
             _seed_54_shape(p_down)
             r_down = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-54", agile=agile, agent=_FakeAgent(fail=True), ledger_path=p_down)
             self.assertEqual((r_down["released"], r_down["reason"]), (False, "agent_metadata_unavailable"))
+
+    def test_crash_after_inflight_persist_before_call_id_replays_same_key(self) -> None:
+        runs_by_key: dict[str, dict[str, Any]] = {}
+
+        class _IdemAgent:
+            def call_and_wait(self, payload: dict[str, Any], on_call_created: Any = None) -> dict[str, Any]:
+                key = str(payload["idempotency_key"])
+                if key not in runs_by_key:
+                    runs_by_key[key] = {
+                        "id": "call-crash-1", "state": "done", "family": "xai",
+                        "answer": json.dumps({"verdict": "APPROVE", "summary": "ok", "findings": []}),
+                    }
+                if on_call_created is not None:
+                    on_call_created(runs_by_key[key]["id"])
+                return dict(runs_by_key[key])
+
+        seat_st: dict[str, Any] = {
+            "seat_idx": 0, "status": "in_flight", "call_id": None,
+            "attempts": 1, "same_family_retries": 0, "fallback_attempts": 0,
+            "primary_family": "xai", "family": "xai", "tried_families": ["xai"],
+        }
+        state, out = rd._recover_or_run_seat(
+            agent=_IdemAgent(), base_payload={"prompt": "p"}, seat_idx=0, seat_st=seat_st,  # type: ignore[arg-type]
+            primary_alias=None, used_families={"openai"}, unavailable_families=set(),
+            candidate_families=("xai", "google"), persist_fn=lambda *_a: None,
+            retry_backoff_s=0.0, sleep_fn=lambda _s: None,
+            idempotency_prefix=f"review:{TASK_KEY}:{HEAD}:r1",
+        )
+        self.assertEqual(state, "completed")
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertEqual(out["call_id"], "call-crash-1")
+        self.assertEqual(len(runs_by_key), 1)
+        self.assertEqual(list(runs_by_key.keys()), [f"review:{TASK_KEY}:{HEAD}:r1:s0:a1"])
 
 
 if __name__ == "__main__":
