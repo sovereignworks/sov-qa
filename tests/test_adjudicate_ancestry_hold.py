@@ -257,3 +257,68 @@ class AncestryHoldAdjudicationTests(unittest.TestCase):
         )
         self.assertTrue(res_ok["ok"] and res_ok["approved"], res_ok)
         self.assertEqual(res_ok["resolved_findings_count"], 3)
+
+    def test_ancestry_hold_includes_earlier_dissent_round_and_rejects_outside_rename(self) -> None:
+        r1_f = "Round 1 earlier finding."
+        lp = self._ledger(
+            "earlier_r1.json",
+            findings=[],
+            dissent_history=[
+                {"head_sha": self.shas["expected_prior_round_sha"], "findings": [r1_f]},
+                {"head_sha": self.shas["expected_prior_round_sha"], "findings": []},
+            ],
+        )
+        disp, agile = self._make_clean_pair([], [])
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-agent", pr_number=109, disposition=disp,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas, checks=self.green_ci), agile=agile, ledger_path=lp, mirror_root=self.root,
+        )
+        self.assertEqual((res["ok"], res["reason"]), (False, "handoff_receipt_resolved_fingerprints_invalid"))
+
+        # Rename b.py -> c.py while allowing only a.py and c.py MUST be refused.
+        w = self.root / "work_ren"
+        m = self.root / "ren_mirror" / "sov-agent.git"
+        w.mkdir(); m.parent.mkdir()
+        _git(w, "init", "-b", "main")
+        (w / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (w / "b.py").write_text("b = 1\n", encoding="utf-8")
+        _git(w, "add", "-A"); _git(w, "commit", "-m", "base0")
+        _git(w, "checkout", "-b", "feat/r")
+        (w / "a.py").write_text("a = 2\n", encoding="utf-8")
+        _git(w, "add", "-A"); _git(w, "commit", "-m", "approved")
+        app_sha = _git(w, "rev-parse", "HEAD")
+        _git(w, "checkout", "main")
+        (w / "b.py").write_text("b = 2\n", encoding="utf-8")
+        _git(w, "add", "-A"); _git(w, "commit", "-m", "main1")
+        base_sha = _git(w, "rev-parse", "HEAD")
+        _git(w, "checkout", "feat/r")
+        _git(w, "merge", "--no-edit", "main")
+        par_sha = _git(w, "rev-parse", "HEAD")
+        _git(w, "mv", "b.py", "c.py")
+        _git(w, "commit", "-m", "rename-outside")
+        head_sha = _git(w, "rev-parse", "HEAD")
+        tree_sha = _git(w, "rev-parse", "HEAD^{tree}")
+        subprocess.run(["git", "clone", "--bare", str(w), str(m)], check=True, capture_output=True)
+        shas = {"base_sha": base_sha, "expected_prior_round_sha": app_sha, "parent_sha": par_sha, "head_sha": head_sha, "tree_sha": tree_sha}
+        lp_ren = self._ledger(
+            "ren.json", approved_sha=app_sha, last_reviewed_sha=app_sha,
+            dissent_history=[{"head_sha": app_sha, "findings": []}], findings=[],
+            architect_decision={"next_owner": "architect", "reason": "approved_head_not_ancestor_of_new_head", "head_sha": self.shas["failed_rebase_head_sha"], "prior_sha": app_sha, "findings": [], "stop_automatic_calls": True},
+        )
+        disp_ren = {
+            "schema_version": 1, "verdict": "APPROVE", "adjudicator": "sovworks_architect",
+            "handoff_id": "handoff-ren-1", "no_new_findings": True,
+            "repo": "sovereignworks/sov-agent", "pr_number": 109, "task_key": "sovereignworks/sov-agent#109",
+            "head_sha": head_sha, "tree_sha": tree_sha, "base_sha": base_sha, "parent_sha": par_sha,
+            "expected_prior_round_sha": app_sha, "failed_rebase_head_sha": self.shas["failed_rebase_head_sha"],
+            "allowed_repair_paths": ["a.py", "c.py"], "resolved_findings": [],
+            "test_evidence": {"passed": 1, "failed": 0, "command": "unittest", "head_sha": head_sha},
+        }
+        rec_ren = {k: disp_ren[k] for k in ("repo", "pr_number", "task_key", "head_sha", "tree_sha", "base_sha", "parent_sha", "expected_prior_round_sha", "failed_rebase_head_sha", "allowed_repair_paths", "no_new_findings", "verdict")}
+        rec_ren.update({"schema": "sov-qa.adjudication/1", "resolved_fingerprints": []})
+        agile_ren = _FakeAgile([{"id": "handoff-ren-1", "sender_id": "sovworks_architect", "recipient": "sovworks-review", "ref_id": _adjudication_ref_id("sovereignworks/sov-agent", 109), "body": json.dumps(rec_ren)}])
+        res_ren = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-agent", pr_number=109, disposition=disp_ren,
+            enrolled=self.enrolled, gh=_FakeGH(shas, checks=self.green_ci), agile=agile_ren, ledger_path=lp_ren, mirror_root=m.parent,
+        )
+        self.assertEqual((res_ren["ok"], res_ren["reason"]), (False, "unrelated_repair_path:b.py"))

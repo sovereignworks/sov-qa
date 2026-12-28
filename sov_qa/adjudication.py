@@ -559,7 +559,7 @@ def _verify_paired_dissents(
 
 
 def _verify_changed_paths(mirror_dir: Path, from_sha: str, to_sha: str, allowed: set[str]) -> str | None:
-    diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{from_sha}..{to_sha}")
+    diff_p = _git_mirror(mirror_dir, "diff", "--no-renames", "--name-only", f"{from_sha}..{to_sha}")
     if diff_p.returncode != 0:
         return "repair_diff_unavailable"
     changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
@@ -636,9 +636,10 @@ def _extract_covered_fps(resolved_items: list[Any]) -> tuple[set[str], str | Non
     return covered, None
 
 
-def _ancestry_hold_findings(prev: dict[str, Any], last_entry: dict[str, Any], extra_findings: list[str] | None) -> list[str]:
+def _ancestry_hold_findings(prev: dict[str, Any], _last_entry: dict[str, Any], extra_findings: list[str] | None) -> list[str]:
+    hist = [f for row in (prev.get("dissent_history") or []) if isinstance(row, dict) for f in (row.get("findings") or [])]
     dec = prev.get("architect_decision") or {}
-    combined = [*list(last_entry.get("findings") or []), *list(prev.get("findings") or []), *list(dec.get("findings") or [])]
+    combined = [*hist, *list(prev.get("findings") or []), *list(dec.get("findings") or [])]
     return [*list(dict.fromkeys(combined)), *(extra_findings or [])]
 
 
