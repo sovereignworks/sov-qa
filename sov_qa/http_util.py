@@ -414,6 +414,27 @@ class AgentClient:
         _, data, _ = http_json("GET", f"{self.base_url}/v1/calls/{call_id}/attestation", token=self.token, timeout_s=15.0)
         return dict(data or {})
 
+    def list_runs_metadata(
+        self,
+        *,
+        caller: str,
+        repo: str,
+        window_start_ts: float,
+        window_end_ts: float,
+        limit: int | None = None,
+    ) -> dict:
+        params: dict[str, Any] = {
+            "caller": caller,
+            "repo": repo,
+            "window_start_ts": repr(float(window_start_ts)),
+            "window_end_ts": repr(float(window_end_ts)),
+        }
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        qs = urllib.parse.urlencode(params)
+        _, data, _ = http_json("GET", f"{self.base_url}/v1/runs/metadata?{qs}", token=self.token, timeout_s=15.0)
+        return dict(data or {}) if isinstance(data, dict) else {}
+
 
 class AgileClient:
     def __init__(self, token: str, base_url: str = "http://127.0.0.1:18780"):

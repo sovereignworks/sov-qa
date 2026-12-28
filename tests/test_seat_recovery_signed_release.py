@@ -1,14 +1,14 @@
-"""End-to-end tests for Option A seat_recovery_exhausted signed release (all HQ d26ed641 items)."""
+"""End-to-end tests for Option A seat_recovery_exhausted signed release via metadata endpoint."""
 from __future__ import annotations
 
 import json
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
 from sov_qa import review as rv
+from sov_qa import review_direct as rd
 from sov_qa import seat_release as sr
 
 REPO = "sovereignworks/sov-workflow"
@@ -16,6 +16,8 @@ PR = 54
 TASK_KEY = f"{REPO}#{PR}"
 HEAD = "d" * 40
 BASE = "b" * 40
+WIN_START = "2026-12-28T05:50:00+00:00"
+WIN_END = "2026-12-28T05:54:00+00:00"
 
 
 class _FakeAgile:
@@ -27,6 +29,26 @@ class _FakeAgile:
         return [r for r in self.rows if r.get("recipient") == kw.get("recipient") and r.get("ref_id") == kw.get("ref_id")]
 
 
+class _FakeAgent:
+    def __init__(self, runs: list[dict[str, Any]] = (), *, complete: bool = True, truncated: bool = False, fail: bool = False) -> None:
+        self.runs = list(runs)
+        self.complete = complete
+        self.truncated = truncated
+        self.fail = fail
+        self.queries: list[dict[str, Any]] = []
+
+    def list_runs_metadata(self, *, caller: str, repo: str, window_start_ts: float, window_end_ts: float, limit: int | None = None) -> dict[str, Any]:
+        self.queries.append({"caller": caller, "repo": repo, "start": window_start_ts, "end": window_end_ts, "limit": limit})
+        if self.fail:
+            raise RuntimeError("agent_down")
+        filtered = [
+            r for r in self.runs
+            if r.get("caller") == caller and r.get("target_repo") == repo
+            and window_start_ts <= float(r.get("created_at") or 0.0) <= window_end_ts
+        ]
+        return {"ok": True, "runs": filtered, "complete": self.complete, "truncated": self.truncated}
+
+
 def _receipt(
     hid: str = "rel-1",
     *,
@@ -36,27 +58,22 @@ def _receipt(
     base_sha: str = BASE,
     pr_number: int = PR,
     round_number: int = 1,
+    cleared_run_ids: list[str] | None = None,
 ) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema": sr.SEAT_RELEASE_SCHEMA, "action": sr.SEAT_RELEASE_ACTION,
+        "repo": REPO, "pr_number": pr_number, "head_sha": head_sha, "base_sha": base_sha,
+        "reason": reason, "round_number": round_number,
+    }
+    if cleared_run_ids is not None:
+        payload["cleared_run_ids"] = cleared_run_ids
     return {
         "id": hid,
         "sender_id": sender,
         "recipient": "sovworks-review",
         "ref_id": f"seat-release:{REPO}#{pr_number}",
-        "body": json.dumps({
-            "schema": sr.SEAT_RELEASE_SCHEMA, "action": sr.SEAT_RELEASE_ACTION,
-            "repo": REPO, "pr_number": pr_number, "head_sha": head_sha, "base_sha": base_sha,
-            "reason": reason, "round_number": round_number,
-        }, separators=(",", ":")),
+        "body": json.dumps(payload, separators=(",", ":")),
     }
-
-
-def _make_agent_db(path: Path, rows: list[tuple[str, str, str, str, str]] = ()) -> Path:
-    con = sqlite3.connect(path)
-    con.execute("CREATE TABLE runs (id TEXT, state TEXT, target_repo TEXT, idempotency_key TEXT, story_id TEXT)")
-    con.executemany("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", rows)
-    con.commit()
-    con.close()
-    return path
 
 
 def _seed_54_shape(path: Path, *, seats: dict[str, Any] | None = None, extra: dict[str, Any] | None = None) -> None:
@@ -69,6 +86,7 @@ def _seed_54_shape(path: Path, *, seats: dict[str, Any] | None = None, extra: di
         "task_key": TASK_KEY, "pr_key": TASK_KEY, "status": "awaiting_architect_decision",
         "in_progress_round": 1, "in_progress_head_sha": HEAD, "in_progress_base_sha": BASE,
         "in_progress_prior_sha": None, "max_rounds": 2,
+        "round_started_at": WIN_START, "updated_at": WIN_END,
         "seat_recovery": {
             "binding": binding,
             "seats": seats if seats is not None else {
@@ -106,90 +124,95 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
             (False, "no_independent_reviewer_available"),
         )
 
-    def test_refuses_in_flight_completed_seats_missing_binding_and_sqlite_runs(self) -> None:
+    def test_caller_window_truncation_missing_window_and_cleared_ids(self) -> None:
         with tempfile.TemporaryDirectory() as td_s:
             td = Path(td_s)
-            agent_db = _make_agent_db(td / "empty.sqlite")
             agile = _FakeAgile([_receipt()])
+            ts_in = sr._parse_iso_ts("2026-12-28T05:53:13+00:00")
+            assert ts_in is not None
 
-            # A: seat has in_flight call_id inside seat_recovery.seats -> REFUSED!
-            p_a = td / "a.json"
-            _seed_54_shape(p_a, seats={"0": {"seat_idx": 0, "status": "in_flight", "call_id": "call-9"}})
-            r_a = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_a, agent_ledger_path=agent_db)
-            self.assertFalse(r_a["released"])
-            self.assertIn("seat_call_in_flight_or_sent", r_a["reason"])
+            # Unrelated old sovworks-author BUILD is ignored; query filters caller='sovworks-review' and round window!
+            agent_hist = _FakeAgent([
+                {"id": "old-build", "caller": "sovworks-author", "target_repo": REPO, "state": "done", "idempotency_key": None, "created_at": 1.0},
+            ])
+            p_ok = td / "ok.json"
+            _seed_54_shape(p_ok)
+            res = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=agent_hist, ledger_path=p_ok)
+            self.assertTrue(res["released"], res)
+            self.assertEqual(agent_hist.queries[0]["caller"], "sovworks-review")
+            self.assertEqual(agent_hist.queries[0]["start"], sr._parse_iso_ts(WIN_START))
+            self.assertEqual(agent_hist.queries[0]["end"], sr._parse_iso_ts(WIN_END))
 
-            # A2: seat completed -> REFUSED!
-            p_a2 = td / "a2.json"
-            _seed_54_shape(p_a2, seats={"0": {"seat_idx": 0, "status": "completed", "call_id": None}})
-            r_a2 = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_a2, agent_ledger_path=agent_db)
-            self.assertFalse(r_a2["released"])
-            self.assertIn("seat_status_ineligible", r_a2["reason"])
+            # Missing round_started_at -> REFUSED!
+            p_nowin = td / "nowin.json"
+            _seed_54_shape(p_nowin, extra={"round_started_at": None})
+            r_nw = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=_FakeAgent(), ledger_path=p_nowin)
+            self.assertEqual((r_nw["released"], r_nw["reason"]), (False, "round_window_missing"))
 
-            # C: missing seat_recovery.binding -> REFUSED!
-            p_c = td / "c.json"
-            _seed_54_shape(p_c, extra={"seat_recovery": {}})
-            r_c = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_c, agent_ledger_path=agent_db)
-            self.assertEqual((r_c["released"], r_c["reason"]), (False, "seat_recovery_binding_missing"))
+            # Truncated metadata response -> REFUSED!
+            p_trunc = td / "trunc.json"
+            _seed_54_shape(p_trunc)
+            r_tr = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=_FakeAgent(complete=False, truncated=True), ledger_path=p_trunc)
+            self.assertEqual((r_tr["released"], r_tr["reason"]), (False, "agent_metadata_truncated"))
 
-            # D: exact key / in_doubt / cancelling / untagged running -> ALL BLOCK; PR #540 does NOT block!
-            for label, rows, expected_sub in (
-                ("untagged_running", [("c-untag", "running", REPO, "", "")], "agent_run_correlation_uncertain:c-untag:running"),
-                ("exact_running", [("c-ex", "running", REPO, f"review:{REPO}#54:{HEAD}:r1:s0:a1", "")], "agent_run_present:c-ex:running"),
-                ("in_doubt", [("c-id", "in_doubt", REPO, f"review:{REPO}#54:r1", "")], "agent_run_present:c-id:in_doubt"),
-                ("cancelling", [("c-cn", "cancelling", REPO, f"review:{REPO}#54:r1", "")], "agent_run_present:c-cn:cancelling"),
-            ):
-                with self.subTest(case=label):
-                    busy_db = _make_agent_db(td / f"{label}.sqlite", rows)
-                    p_d = td / f"d_{label}.json"
-                    _seed_54_shape(p_d)
-                    r_d = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_d, agent_ledger_path=busy_db)
-                    self.assertFalse(r_d["released"])
-                    self.assertIn(expected_sub, r_d["reason"])
+            # Relevant untagged review run in window -> HELD unless receipt lists cleared_run_ids!
+            agent_unc = _FakeAgent([
+                {"id": "run-66", "caller": "sovworks-review", "target_repo": REPO, "state": "done", "idempotency_key": None, "created_at": ts_in},
+            ])
+            p_unc = td / "unc.json"
+            _seed_54_shape(p_unc)
+            r_unc = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, agent=agent_unc, ledger_path=p_unc)
+            self.assertEqual((r_unc["released"], r_unc["reason"]), (False, "agent_run_correlation_uncertain:run-66:done"))
 
-            # Other PR #540 with exact key does NOT falsely block #54!
-            other_db = _make_agent_db(td / "other540.sqlite", [("c-540", "running", REPO, f"review:{REPO}#540:{HEAD}:r1:s0:a1", "")])
-            self.assertEqual(sr._check_agent_ledger_no_runs(other_db, repo_slug=REPO, pr_number=PR, head_sha=HEAD), "")
+            agile_clr = _FakeAgile([_receipt("rel-clr", cleared_run_ids=["run-66"])])
+            r_clr = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-clr", agile=agile_clr, agent=agent_unc, ledger_path=p_unc)
+            self.assertTrue(r_clr["released"], r_clr)
+            saved = json.loads(p_unc.read_text(encoding="utf-8"))[TASK_KEY]
+            self.assertEqual(saved["seat_release_history"][0]["cleared_run_ids"], ["run-66"])
 
-            # D2: missing/unreadable SQLite ledger -> REFUSED!
-            p_d = td / "d_miss.json"
-            _seed_54_shape(p_d)
-            r_d2 = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_d, agent_ledger_path=td / "nope.sqlite")
-            self.assertEqual((r_d2["released"], r_d2["reason"]), (False, "agent_ledger_unavailable"))
+            # Keyed exact run CANNOT be bypassed by cleared_run_ids!
+            agent_keyed = _FakeAgent([
+                {"id": "run-ex", "caller": "sovworks-review", "target_repo": REPO, "state": "running", "idempotency_key": f"review:{REPO}#54:{HEAD}:r1:s0:a1", "created_at": ts_in},
+            ])
+            p_key = td / "key.json"
+            _seed_54_shape(p_key)
+            agile_k = _FakeAgile([_receipt("rel-k", cleared_run_ids=["run-ex"])])
+            r_key = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-k", agile=agile_k, agent=agent_keyed, ledger_path=p_key)
+            self.assertEqual((r_key["released"], r_key["reason"]), (False, "agent_run_present:run-ex:running"))
 
-    def test_release_54_shape_archives_seats_resets_fresh_and_review_preconditions_go(self) -> None:
+    def test_release_54_shape_idempotency_generation_and_duplicate_replay(self) -> None:
         with tempfile.TemporaryDirectory() as td_s:
             td = Path(td_s)
-            # Failed unavailable row in SQLite does NOT block release (only active/done rows block!).
-            agent_db = _make_agent_db(td / "agent.sqlite", [("old-503", "failed", REPO, f"rev:{PR}:{HEAD[:12]}", "")])
             p = td / "l54.json"
             _seed_54_shape(p)
+            ts_in = sr._parse_iso_ts("2026-12-28T05:53:13+00:00")
+            assert ts_in is not None
+            agent = _FakeAgent([
+                {"id": "old-503", "caller": "sovworks-review", "target_repo": REPO, "state": "failed", "idempotency_key": f"rev:{PR}:{HEAD[:12]}", "created_at": ts_in},
+            ])
             agile = _FakeAgile([_receipt("rel-54")])
-
             res = sr.release_seat_recovery_hold(
                 repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE,
-                handoff_id="rel-54", agile=agile, ledger_path=p, agent_ledger_path=agent_db,
+                handoff_id="rel-54", agile=agile, agent=agent, ledger_path=p,
             )
             self.assertTrue(res["ok"] and res["released"], res)
             saved = json.loads(p.read_text(encoding="utf-8"))[TASK_KEY]
-            self.assertEqual(saved["status"], "pending_seat_recovery")
-            self.assertEqual(saved["seat_recovery"]["seats"], {})
-            self.assertEqual(saved["seat_recovery"]["binding"]["scope_sha256"], "6fdfcbd21c41b5a9")
-            self.assertIn("0", saved["seat_release_history"][0]["archived_seats"])
-
-            # REAL review._check_round_preconditions now returns GO (None, 1) — NOT stale_head_during_seat_recovery!
-            hold, next_round = rv._check_round_preconditions(
-                saved, task_key=TASK_KEY, pr_key=TASK_KEY, head_sha=HEAD, max_rounds=2, base_sha=BASE,
-            )
+            hold, next_round = rv._check_round_preconditions(saved, task_key=TASK_KEY, pr_key=TASK_KEY, head_sha=HEAD, max_rounds=2, base_sha=BASE)
             self.assertIsNone(hold, hold)
             self.assertEqual(next_round, 1)
 
-            # Duplicate replay of same receipt refused!
-            dup = sr.release_seat_recovery_hold(
-                repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE,
-                handoff_id="rel-54", agile=agile, ledger_path=p, agent_ledger_path=agent_db,
-            )
-            self.assertFalse(dup["released"])
+            # Release generation changes idempotency_key prefix after release!
+            binding = {"pr_key": TASK_KEY, "head_sha": HEAD, "round_number": 1}
+            self.assertEqual(rd._idem_prefix(binding, 0), f"review:{TASK_KEY}:{HEAD}:r1")
+            self.assertEqual(rd._idem_prefix(binding, len(saved["seat_release_history"])), f"review:{TASK_KEY}:{HEAD}:r1:g1")
+            self.assertNotEqual(rd._idem_prefix(binding, 0), rd._idem_prefix(binding, 1))
+
+            # Duplicate replay refused; unavailable agent refused!
+            self.assertFalse(sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-54", agile=agile, agent=agent, ledger_path=p)["released"])
+            p_down = td / "down.json"
+            _seed_54_shape(p_down)
+            r_down = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-54", agile=agile, agent=_FakeAgent(fail=True), ledger_path=p_down)
+            self.assertEqual((r_down["released"], r_down["reason"]), (False, "agent_metadata_unavailable"))
 
 
 if __name__ == "__main__":

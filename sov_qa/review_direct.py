@@ -490,11 +490,18 @@ def _init_recovery_map(existing_recovery: dict | None, binding: dict, author_fam
     return rec, seat_map, used
 
 
+def _idem_prefix(binding: dict, release_generation: int) -> str:
+    if not binding.get("pr_key"):
+        return ""
+    gen_suffix = f":g{release_generation}" if release_generation > 0 else ""
+    return f"review:{binding['pr_key']}:{binding['head_sha']}:r{binding['round_number']}{gen_suffix}"
+
+
 def _run_review_seats_durable(
     *, agent: AgentClient, full_repo: str, short: str, head_sha: str, prompt: str, author_family: str,
     needed: int, has_workspace: bool, primary_alias: str | None, candidate_families: tuple[str, ...],
     binding: dict, existing_recovery: dict | None, persist_recovery: Callable[[dict, str], None],
-    retry_backoff_s: float, sleep_fn: Callable[[float], None],
+    retry_backoff_s: float, sleep_fn: Callable[[float], None], release_generation: int = 0,
 ) -> tuple[list[dict], str, list[str]]:
     if existing_recovery is not None and existing_recovery.get("binding") != binding:
         return [], "binding_mismatch", []
@@ -505,13 +512,13 @@ def _run_review_seats_durable(
         "exclude_family": author_family, "target_repo": full_repo, "timeout_s": 300, "wait_s": 60,
         **({"workspace_repo": short, "workspace_ref": head_sha} if has_workspace else {}),
     }
+    idem_prefix = _idem_prefix(binding, release_generation)
     seats: list[dict] = []
     for seat_idx in range(needed):
         seat_st = seat_map.setdefault(str(seat_idx), {"seat_idx": seat_idx, "status": "new", "attempts": 0, "same_family_retries": 0, "fallback_attempts": 0, "tried_families": []})
         if seat_st.get("status") == "completed" and isinstance(seat_st.get("verdict_seat"), dict):
             seats.append(dict(seat_st["verdict_seat"]))
             continue
-        idem_prefix = f"review:{binding['pr_key']}:{binding['head_sha']}:r{binding['round_number']}" if binding.get("pr_key") else ""
         state, seat_out = _recover_or_run_seat(
             agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st, primary_alias=primary_alias,
             used_families=used_families, unavailable_families=unavailable_families, candidate_families=candidate_families,
@@ -1126,6 +1133,7 @@ def _run_direct_pr_round(
             prior_sha=prior_sha, round_number=round_number, max_rounds=max_rounds, seat_recovery=rec, status=st,
         ),
         retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+        release_generation=len(prev.get("seat_release_history") or []),
     )
     if (rec_early := _handle_seat_recovery_outcome(
         seat_status, ledger_file=ledger_file, task_key=resolved_task_key, pr_key=pr_key, prev=prev,
