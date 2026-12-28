@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Syncs all repos listed in /etc/sovworks/enrolled-repos.json into /var/lib/sovworks/mirrors/<repo>.git.
+# mirror_only_repos is included here for local read-only mirroring only; sov_qa.review_direct and
+# sov_qa.adjudication intentionally ignore mirror_only_repos so mirror-only repos cannot receive PR checks.
+set -euo pipefail
+CFG="${1:-/etc/sovworks/enrolled-repos.json}"
+MODE="${2:-sync}"
+if [ "$MODE" != "sync" ] && [ "$MODE" != "--list-only" ]; then
+  echo "ERR: unknown mode: $MODE (expected --list-only or omit)" >&2
+  exit 2
+fi
+
+MIRROR_ROOT="/var/lib/sovworks/mirrors"
+APP_TOK_FILE="/etc/sovworks/github_token_mirror"
+
+REPO_OUT="$(python3 - "$CFG" <<'PY'
+import json
+import re
+import sys
+
+SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", re.ASCII)
+KEYS = ("external_product_repos", "council_readonly_repos", "mirror_only_repos")
+
+
+def parse_slug(raw: str, default_owner: str) -> tuple[str, str]:
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 128:
+        raise ValueError(f"invalid_repo_name:{raw!r}")
+    parts = raw.strip().split("/")
+    if len(parts) == 1:
+        owner, name = default_owner, parts[0]
+    elif len(parts) == 2:
+        owner, name = parts
+    else:
+        raise ValueError(f"invalid_repo_name:{raw!r}")
+    if not SEG_RE.fullmatch(owner) or not SEG_RE.fullmatch(name) or name in (".", ".."):
+        raise ValueError(f"invalid_repo_name:{raw!r}")
+    return owner, name
+
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict) or not data:
+    raise ValueError("invalid_enrolled_repos_config")
+owner_raw = str(data.get("owner") or "sovereignworks").strip()
+if not SEG_RE.fullmatch(owner_raw):
+    raise ValueError(f"invalid_owner:{owner_raw!r}")
+
+seen: set[str] = set()
+for key in KEYS:
+    entries = data.get(key)
+    if entries is None:
+        continue
+    if not isinstance(entries, list) or not all(isinstance(r, str) for r in entries):
+        raise ValueError(f"invalid_{key}")
+    for entry in entries:
+        entry_owner, short = parse_slug(entry, owner_raw)
+        if entry_owner.lower() != owner_raw.lower():
+            raise PermissionError(f"enrolled_entry_owner_mismatch:{entry}")
+        if short.lower() not in seen:
+            seen.add(short.lower())
+            print(f"{owner_raw} {short}")
+PY
+)"
+REPO_LINES=()
+if [ -n "$REPO_OUT" ]; then
+  mapfile -t REPO_LINES <<< "$REPO_OUT"
+fi
+
+if [ "$MODE" = "--list-only" ]; then
+  if [ "${#REPO_LINES[@]}" -gt 0 ]; then
+    printf '%s\n' "${REPO_LINES[@]}"
+  fi
+  exit 0
+fi
+
+if [ ! -r "$APP_TOK_FILE" ]; then
+  echo "ERR: missing App mirror token: $APP_TOK_FILE" >&2
+  exit 1
+fi
+TOK="$(tr -d '\r\n' < "$APP_TOK_FILE")"
+
+mkdir -p "$MIRROR_ROOT"
+ASKPASS="$(mktemp /tmp/sov-askpass-XXXXXX)"
+trap 'rm -f "$ASKPASS"' EXIT
+chmod 0700 "$ASKPASS"
+cat > "$ASKPASS" <<'AP'
+#!/bin/sh
+case "$1" in
+  *Username*) printf 'x-access-token\n' ;;
+  *) printf '%s\n' "${SOV_MIRROR_TOK:-}" ;;
+esac
+AP
+
+for line in "${REPO_LINES[@]}"; do
+  read -r OWNER REPO <<< "$line"
+  DEST="${MIRROR_ROOT}/${REPO}.git"
+  URL="https://github.com/${OWNER}/${REPO}.git"
+  if [ ! -d "$DEST" ]; then
+    SOV_MIRROR_TOK="$TOK" GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 \
+      git clone --bare "$URL" "$DEST"
+  else
+    git -c safe.directory='*' -C "$DEST" remote set-url origin "$URL"
+    SOV_MIRROR_TOK="$TOK" GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 \
+      git -c safe.directory='*' -C "$DEST" fetch --prune origin '+refs/heads/*:refs/heads/*'
+  fi
+  chown -R root:sov-mirror "$DEST"
+  chmod -R g+rX "$DEST"
+  echo "Synced ${OWNER}/${REPO} -> ${DEST}"
+done
