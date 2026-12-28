@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .author_record import record_author_provenance
 from .http_util import (
     AgentClient,
     AgileClient,
@@ -496,6 +497,14 @@ def author_story(
             )
             pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
             pr_number, pr_url = int(pr["number"]), str(pr.get("html_url") or "")
+
+        if agile is not None and pr_number is not None and call_id:
+            lane = str(run.get("lane") or run.get("family") or run.get("model") or (select or {}).get("family") or (select or {}).get("model") or "").strip()
+            if lane:
+                record_author_provenance(
+                    agile, repo_slug=full_repo, pr_number=pr_number,
+                    head_sha=commit_sha, call_id=call_id, lane=lane, story_id=story_id,
+                )
 
         review_req = _record_agile_post_author(
             agile, story, commit_sha=commit_sha, patch_sha=patch_sha, brief_out=brief_out, advisory_warnings=advisory_warnings,

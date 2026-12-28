@@ -14,6 +14,7 @@ from .approval_gate import (
     evaluate_v3_policy_gate,
     format_policy_gate_summary,
 )
+from .author_record import author_record_ref_id, resolve_verified_author_principal
 from .base_revalidation import SOVWORKS_REVIEWER_APP_ID
 from .http_util import (
     AgileClient,
@@ -39,7 +40,6 @@ from .review import (
     _save_ledger,
     _store_aliased_entry,
 )
-from .two_key_gate import resolve_actual_author_principal
 
 ADJUDICATOR_ALIASES: frozenset[str] = frozenset({"sovworks_architect", "architect"})
 
@@ -555,14 +555,34 @@ def _find_replay_record(prev: dict[str, Any], parsed: dict[str, Any]) -> tuple[d
     return None, None
 
 
-def _resolve_origin_author(prev: dict[str, Any], pr: dict[str, Any] | None, trusted_origin_author: str) -> str:
+def _resolve_origin_author(
+    prev: dict[str, Any],
+    pr: dict[str, Any] | None,
+    trusted_origin_author: str,
+    *,
+    repo_slug: str = "",
+    head_sha: str = "",
+    author_rows: list[dict[str, Any]] | None = None,
+) -> str:
     pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
-    trusted = str(trusted_origin_author or prev.get("trusted_origin_author") or prev.get("author_login") or "").strip()
-    return resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
+    pr_num = int((pr or {}).get("number") or 0) if isinstance(pr, dict) else 0
+    caller = str(trusted_origin_author or "").strip()
+    principal, _err = resolve_verified_author_principal(
+        github_login=pr_login, repo_slug=repo_slug, pr_number=pr_num,
+        head_sha=head_sha, author_rows=author_rows if author_rows is not None else [],
+        caller_origin=caller,
+    )
+    return principal
 
 
 def _check_replay_or_hold(
-    prev: dict[str, Any], parsed: dict[str, Any], *, pr: dict[str, Any] | None = None, trusted_origin_author: str = "",
+    prev: dict[str, Any],
+    parsed: dict[str, Any],
+    *,
+    pr: dict[str, Any] | None = None,
+    trusted_origin_author: str = "",
+    repo_slug: str = "",
+    author_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     replay, rep_err = _find_replay_record(prev, parsed)
     if replay is not None or rep_err is not None:
@@ -581,7 +601,10 @@ def _check_replay_or_hold(
         return None, "prior_round_sha_mismatch"
     if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
         return None, "parent_prior_sha_mismatch"
-    origin = _resolve_origin_author(prev, pr, trusted_origin_author)
+    origin = _resolve_origin_author(
+        prev, pr, trusted_origin_author,
+        repo_slug=repo_slug, head_sha=parsed["head_sha"], author_rows=author_rows,
+    )
     if not origin:
         return None, "author_identity_missing"
     adj = parsed["adjudicator"].lower()
@@ -762,11 +785,18 @@ def adjudicate_pr_round_cap(
     )
     if ext_err is not None:
         return _fail(ext_err, retryable=retryable)
+    author_rows: list[dict[str, Any]] | None = None
+    if agile is not None:
+        raw_ar = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=author_record_ref_id(f"{owner}/{short}", pr_number), limit=100)
+        author_rows = [r for r in (raw_ar if isinstance(raw_ar, list) else []) if isinstance(r, dict)]
     ledger_file = Path(ledger_path)
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
         prev = _load_task_entry(ledger, resolved_tk, pr_key)
-        replay, hold_err = _check_replay_or_hold(prev, parsed, pr=pr, trusted_origin_author=trusted_origin_author)
+        replay, hold_err = _check_replay_or_hold(
+            prev, parsed, pr=pr, trusted_origin_author=trusted_origin_author,
+            repo_slug=f"{owner}/{short}", author_rows=author_rows,
+        )
         if hold_err is not None:
             return _fail(hold_err)
         if replay is not None:

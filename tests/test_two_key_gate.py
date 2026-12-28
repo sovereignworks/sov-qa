@@ -57,6 +57,18 @@ def _row(
     }
 
 
+def _author_rec(sender: str = "neon", head_sha: str = HEAD_1) -> dict[str, object]:
+    return {
+        "sender_id": sender,
+        "recipient": "sovworks-review",
+        "ref_id": f"author-record:{REPO}#{PR}",
+        "body": json.dumps({
+            "schema": "sov-qa.author-record/1", "repo": REPO, "pr_number": PR,
+            "head_sha": head_sha, "call_id": "call-t", "lane": "google",
+        }, separators=(",", ":")),
+    }
+
+
 class TestTwoKeyGate(unittest.TestCase):
     def test_paired_distinct_non_author_identities(self) -> None:
         rows = [
@@ -262,7 +274,7 @@ class TestTwoKeyGate(unittest.TestCase):
         res_b_miss = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
-            fetch_handoffs=lambda _: [], now_utc=T0,
+            fetch_handoffs=lambda ref: [_author_rec("neon")] if ref.startswith("author-record:") else [], now_utc=T0,
         )
         self.assertFalse(res_b_miss["ok"])
         self.assertEqual(res_b_miss["policy_class"], "B")
@@ -279,14 +291,14 @@ class TestTwoKeyGate(unittest.TestCase):
         res_b_ok = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
-            fetch_handoffs=lambda _: [b_row], now_utc=T0,
+            fetch_handoffs=lambda ref: [_author_rec("neon")] if ref.startswith("author-record:") else [b_row], now_utc=T0,
         )
         self.assertTrue(res_b_ok["ok"])
         b_rev = {**b_row, "body": b_row["body"].replace('"APPROVE"', '"REVOKE"')}
         res_b_rev = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=doc_base.get, fetch_head_file=doc_head.get,
-            fetch_handoffs=lambda _: [b_row, b_rev], now_utc=T0,
+            fetch_handoffs=lambda ref: [_author_rec("neon")] if ref.startswith("author-record:") else [b_row, b_rev], now_utc=T0,
         )
         self.assertFalse(res_b_rev["ok"])
         self.assertIn("revoked", res_b_rev["reason"])
@@ -439,7 +451,7 @@ class TestTwoKeyGate(unittest.TestCase):
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="builder", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["sov_qa/two_key_gate.py"],
             fetch_base_file=lambda _: "", fetch_head_file=lambda _: "x",
-            fetch_handoffs=lambda _: [_row("sovworks_architect", "primary", digest=x_digest, server_created_at=T0), _row("hq", "secondary", digest=x_digest, server_created_at=T0)],
+            fetch_handoffs=lambda ref: [_author_rec("builder")] if ref.startswith("author-record:") else [_row("sovworks_architect", "primary", digest=x_digest, server_created_at=T0), _row("hq", "secondary", digest=x_digest, server_created_at=T0)],
             now_utc=T0 + timedelta(hours=1), policy=weak_pol,
         )
         self.assertFalse(res_weak["ok"])
@@ -470,9 +482,9 @@ class TestTwoKeyGate(unittest.TestCase):
         res_b_empty = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="markcromwell", head_sha=HEAD_1, base_sha=BASE_1,
             protected_files=["docs/a.md"], fetch_base_file=lambda _: "v1", fetch_head_file=lambda _: "v2",
-            fetch_handoffs=lambda _: [b_row], now_utc=T0, policy=pol,
+            fetch_handoffs=lambda ref: [] if ref.startswith("author-record:") else [b_row], now_utc=T0, policy=pol,
         )
-        self.assertEqual((res_b_empty["ok"], res_b_empty["reason"]), (False, "missing_or_unmapped_pr_author_id"))
+        self.assertEqual((res_b_empty["ok"], res_b_empty["reason"]), (False, "author_record_missing"))
 
 
 if __name__ == "__main__":
