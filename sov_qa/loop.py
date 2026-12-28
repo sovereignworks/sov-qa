@@ -18,9 +18,9 @@ from .park_continue import (
     compute_blocked_stories,
     is_breaker_reason,
     load_park_state,
-    park_state_lock,
     park_story_once,
     reconcile_pending_alerts,
+    sprint_run_lease,
 )
 from .policy import (
     DEFAULT_ENROLLED_REPOS_PATH,
@@ -268,6 +268,35 @@ def _precheck_park_skip(
     return False
 
 
+def _refresh_park_blocked(
+    park_and_continue: bool, stories: list[dict], sprint_id: str, park_state_file: str | Path | None,
+    *, reconcile_agile: AgileClient | None = None,
+) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    if not park_and_continue:
+        return {}, {}
+    st = load_park_state(park_state_file)
+    if reconcile_agile is not None:
+        reconcile_pending_alerts(reconcile_agile, st, park_state_file)
+    return st, compute_blocked_stories(stories, sprint_id, st)
+
+
+def _advance_breaker(
+    agile: AgileClient, sprint_id: str, sid: str, reason: str,
+    last_reason: str, streak: int, threshold: int,
+    processed: list[dict], tel: dict, parked: list[dict], blocked: list[dict],
+) -> tuple[str, int, dict | None]:
+    if not is_breaker_reason(reason):
+        return "", 0, None
+    new_streak = streak + 1 if last_reason == reason else 1
+    if new_streak >= max(1, threshold):
+        _post_breaker_once(agile, sprint_id, reason, new_streak)
+        return reason, new_streak, _pause(
+            agile, sprint_id, sid, f"breaker_tripped:{reason}", processed,
+            telemetry=tel, parked=parked, blocked=blocked,
+        )
+    return reason, new_streak, None
+
+
 def _post_breaker_once(agile: AgileClient, sprint_id: str, reason: str, count: int) -> None:
     try:
         agile.rpc(
@@ -383,32 +412,33 @@ def run_active_sprint(
     uat_auth = load_uat_auth(uat_auth_file) if uat_auth_file else None
     if oracle_contract_path:
         load_validated_contract(Path(oracle_contract_path))
-    sprints = agile.rpc("list_sprints", program_code=program_code)
-    sprint, sprint_reason = select_active_sprint(sprints, bound_sprint_id=bound_sprint_id)
-    if sprint is None:
-        return {"ok": sprint_reason == "no_active_approved_sprint", "idle": sprint_reason == "no_active_approved_sprint", "reason": sprint_reason}
-    sprint_id = sprint["id"]
-    stories = agile.rpc("list_sprint_stories", sprint_id=sprint_id)
-    sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}
-    verified_codes = {_story_code(s.get("title")) for s in stories if s.get("status") in ("verified", "done")} - {""}
-    processed: list[dict] = []
-    parked_this_run: list[dict] = []
-    blocked_this_run: list[dict] = []
-    last_breaker_reason = ""
-    breaker_streak = 0
-    with park_state_lock(park_state_file if park_and_continue else None):
-        parked_state = load_park_state(park_state_file) if park_and_continue else {}
-        if park_and_continue:
-            reconcile_pending_alerts(agile, parked_state, park_state_file)
-        blocked_map = compute_blocked_stories(stories, sprint_id, parked_state) if park_and_continue else {}
+    with sprint_run_lease(park_state_file if park_and_continue else None) as leased:
+        if not leased:
+            return {"ok": False, "busy": True, "reason": "sprint_worker_already_running"}
+        sprints = agile.rpc("list_sprints", program_code=program_code)
+        sprint, sprint_reason = select_active_sprint(sprints, bound_sprint_id=bound_sprint_id)
+        if sprint is None:
+            return {"ok": sprint_reason == "no_active_approved_sprint", "idle": sprint_reason == "no_active_approved_sprint", "reason": sprint_reason}
+        sprint_id = sprint["id"]
+        stories = [dict(s) for s in agile.rpc("list_sprint_stories", sprint_id=sprint_id)]
+        sprint_codes = {_story_code(s.get("title")) for s in stories} - {""}
+        verified_codes = {_story_code(s.get("title")) for s in stories if s.get("status") in ("verified", "done")} - {""}
+        processed: list[dict] = []
+        parked_this_run: list[dict] = []
+        blocked_this_run: list[dict] = []
+        last_breaker_reason = ""
+        breaker_streak = 0
+        parked_state, blocked_map = _refresh_park_blocked(park_and_continue, stories, sprint_id, park_state_file, reconcile_agile=agile)
         tel = _new_telemetry()
 
         for story in stories:
             if story.get("status") in ("verified", "done"):
                 continue
             sid = story["id"]
-            if park_and_continue and _precheck_park_skip(story, sprint_id, parked_state, blocked_map, parked_this_run, blocked_this_run):
-                continue
+            if park_and_continue:
+                parked_state, blocked_map = _refresh_park_blocked(True, stories, sprint_id, park_state_file)
+                if _precheck_park_skip(story, sprint_id, parked_state, blocked_map, parked_this_run, blocked_this_run):
+                    continue
             recovered_in_story = False
             attempt = 0
             merge_attempted = False
@@ -464,14 +494,12 @@ def run_active_sprint(
                         )
                         if paused is not None:
                             return paused
-                        if is_breaker_reason(last_fail_reason):
-                            breaker_streak = breaker_streak + 1 if last_breaker_reason == last_fail_reason else 1
-                            last_breaker_reason = last_fail_reason
-                            if breaker_streak >= max(1, breaker_threshold):
-                                _post_breaker_once(agile, sprint_id, last_fail_reason, breaker_streak)
-                                return _pause(agile, sprint_id, sid, f"breaker_tripped:{last_fail_reason}", processed, telemetry=tel, parked=parked_this_run, blocked=blocked_this_run)
-                        else:
-                            last_breaker_reason, breaker_streak = "", 0
+                        last_breaker_reason, breaker_streak, tripped = _advance_breaker(
+                            agile, sprint_id, sid, last_fail_reason, last_breaker_reason,
+                            breaker_streak, breaker_threshold, processed, tel, parked_this_run, blocked_this_run,
+                        )
+                        if tripped is not None:
+                            return tripped
                         blocked_map = compute_blocked_stories(stories, sprint_id, parked_state)
                         continue
                     merge_attempted = True
@@ -507,8 +535,10 @@ def run_active_sprint(
                     return _pause(agile, sprint_id, sid, "oracle_failed", processed, telemetry=tel, pr_number=pr_number, merge_sha=merge_sha, oracle=oracle_res)
 
                 agile.rpc("transition_story", story_id=sid, new_status="verified")
+                story["status"] = "verified"
                 if cur_code:
                     verified_codes.add(cur_code)
+                parked_state, blocked_map = _refresh_park_blocked(park_and_continue, stories, sprint_id, park_state_file)
                 last_breaker_reason, breaker_streak = "", 0
                 tel["autonomous_completions"] += 1
                 if recovered_in_story:
@@ -517,14 +547,21 @@ def run_active_sprint(
             except Exception as exc:  # noqa: BLE001
                 if merge_attempted:
                     return _pause(agile, sprint_id, sid, f"post_merge_exception:{type(exc).__name__}", processed, telemetry=tel, detail=str(exc))
+                exc_reason = f"exception:{type(exc).__name__}"
                 paused = _record_park_or_pause(
                     park_and_continue=park_and_continue, agile=agile, parked_state=parked_state,
                     parked_this_run=parked_this_run, park_state_file=park_state_file, sprint_id=sprint_id,
-                    sid=sid, reason=f"exception:{type(exc).__name__}", processed=processed, tel=tel,
+                    sid=sid, reason=exc_reason, processed=processed, tel=tel,
                     attempts=attempt, detail=str(exc),
                 )
                 if paused is not None:
                     return paused
+                last_breaker_reason, breaker_streak, tripped = _advance_breaker(
+                    agile, sprint_id, sid, exc_reason, last_breaker_reason,
+                    breaker_streak, breaker_threshold, processed, tel, parked_this_run, blocked_this_run,
+                )
+                if tripped is not None:
+                    return tripped
                 blocked_map = compute_blocked_stories(stories, sprint_id, parked_state)
                 continue
 

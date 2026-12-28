@@ -1,38 +1,39 @@
-"""Durable per-story park-and-continue with flock, transitive deps, breaker, unpark, and alert reconciliation."""
+"""Durable per-story park-and-continue: short locks, run lease, unique alert IDs, backoff retry, breaker, and owner CLI."""
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import os
 import re
+import sys
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+_SECRET_RE = re.compile(
+    r"(?i)(token|secret|password|authorization|api[_-]?key|bearer)([=:\s]+)[^\s,;\"']+"
+    r"|\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b"
+)
+
+
+def _scrub_secrets(text: str) -> str:
+    return _SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]" if m.group(1) else "[REDACTED]", str(text or ""))
+
 _ARCHITECT_REASONS = frozenset({
-    "round_2_needs_more_work",
-    "review_round_cap_reached",
-    "seat_recovery_exhausted",
-    "escalate_to_architect",
-    "stop_automatic_calls",
+    "round_2_needs_more_work", "review_round_cap_reached", "seat_recovery_exhausted",
+    "escalate_to_architect", "stop_automatic_calls",
 })
-_HQ_REASONS = frozenset({
-    "needs_human_approval",
-    "policy_approval_required",
-    "protected_approval_required",
-})
-_EXTERNAL_BREAKER_REASONS = frozenset({
-    "author_failed",
-    "reviewer_infra_failure",
-    "reviewer_infra_failed",
-    "ci_timeout",
-})
+_HQ_REASONS = frozenset({"needs_human_approval", "policy_approval_required", "protected_approval_required"})
+_EXTERNAL_BREAKER_REASONS = frozenset({"author_failed", "reviewer_infra_failure", "reviewer_infra_failed", "ci_timeout"})
 _LABEL_DEP_PREFIXES = ("depends-on:", "depends_on:", "blocked-by:", "blocked_by:")
 _STORY_CODE_RE = re.compile(r"^\s*([A-Z]{2,12}-\d+[A-Za-z0-9]*)\b")
 DEFAULT_MAX_DETAIL_CHARS = 500
-DEFAULT_MAX_NOTIFY_ATTEMPTS = 3
+DEFAULT_BACKOFF_BASE_S = 30.0
+DEFAULT_BACKOFF_CAP_S = 3600.0
 DEFAULT_BREAKER_THRESHOLD = 2
 
 
@@ -41,9 +42,14 @@ def _story_code(story: dict[str, Any]) -> str:
     return m.group(1) if m else ""
 
 
+def _backoff_seconds(failures: int, *, base_s: float = DEFAULT_BACKOFF_BASE_S, cap_s: float = DEFAULT_BACKOFF_CAP_S) -> float:
+    exp = min(max(0, failures - 1), 8)
+    return min(cap_s, base_s * (2 ** exp))
+
+
 @contextmanager
 def park_state_lock(state_file: str | Path | None) -> Iterator[None]:
-    """Exclusive flock guarding concurrent workers sharing one parked_stories.json."""
+    """Short exclusive flock guarding one read-modify-write cycle on parked_stories.json."""
     if state_file is None:
         yield
         return
@@ -58,12 +64,37 @@ def park_state_lock(state_file: str | Path | None) -> Iterator[None]:
             fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def sprint_run_lease(state_file: str | Path | None) -> Iterator[bool]:
+    """Non-blocking single-worker run lease separate from park_state_lock (allows concurrent owner release)."""
+    if state_file is None:
+        yield True
+        return
+    path = Path(state_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lease_path = path.with_suffix(path.suffix + ".run.lock")
+    with lease_path.open("a+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _empty_doc() -> dict[str, Any]:
+    return {"schema_version": 1, "parked": {}, "release_history": [], "park_counters": {}}
+
+
 def _load_park_doc(state_file: str | Path | None) -> dict[str, Any]:
     if state_file is None:
-        return {"schema_version": 1, "parked": {}, "release_history": []}
+        return _empty_doc()
     path = Path(state_file)
     if not path.exists():
-        return {"schema_version": 1, "parked": {}, "release_history": []}
+        return _empty_doc()
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise TypeError("park_state_must_be_dict")
@@ -76,12 +107,21 @@ def _load_park_doc(state_file: str | Path | None) -> dict[str, Any]:
     rel = raw.get("release_history", [])
     if not isinstance(rel, list):
         raise TypeError("park_state_release_history_must_be_list")
-    return {"schema_version": 1, "parked": {str(k): dict(v) for k, v in parked.items()}, "release_history": list(rel)}
+    ctrs = raw.get("park_counters", {})
+    if not isinstance(ctrs, dict):
+        raise TypeError("park_state_counters_must_be_dict")
+    return {
+        "schema_version": 1,
+        "parked": {str(k): dict(v) for k, v in parked.items()},
+        "release_history": list(rel),
+        "park_counters": {str(k): int(v) for k, v in ctrs.items()},
+    }
 
 
 def load_park_state(state_file: str | Path | None) -> dict[str, dict[str, Any]]:
-    """Load persisted parked-story map; fail closed on corrupt JSON or non-dict payloads."""
-    return _load_park_doc(state_file)["parked"]
+    """Load persisted parked-story map under short lock; fail closed on corrupt JSON or bad types."""
+    with park_state_lock(state_file):
+        return _load_park_doc(state_file)["parked"]
 
 
 def _save_park_doc(state_file: str | Path | None, doc: dict[str, Any]) -> None:
@@ -94,14 +134,21 @@ def _save_park_doc(state_file: str | Path | None, doc: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def save_park_state(state_file: str | Path | None, parked: dict[str, dict[str, Any]], *, release_history: list[dict[str, Any]] | None = None) -> None:
-    """Persist parked-story map atomically under caller's lock."""
-    hist = list(release_history) if release_history is not None else (_load_park_doc(state_file)["release_history"] if state_file and Path(state_file).exists() else [])
-    _save_park_doc(state_file, {"schema_version": 1, "parked": parked, "release_history": hist})
+def save_park_state(
+    state_file: str | Path | None,
+    parked: dict[str, dict[str, Any]],
+    *,
+    release_history: list[dict[str, Any]] | None = None,
+) -> None:
+    """Persist parked-story map atomically under short lock, preserving release_history and counters."""
+    with park_state_lock(state_file):
+        cur = _load_park_doc(state_file)
+        hist = list(release_history) if release_history is not None else cur["release_history"]
+        _save_park_doc(state_file, {"schema_version": 1, "parked": parked, "release_history": hist, "park_counters": cur["park_counters"]})
 
 
 def owner_for_reason(reason: str, *, review: dict[str, Any] | None = None) -> str:
-    """Determine the single accountable owner (never 'mark'; non-public/spend approvals go to 'hq')."""
+    """Determine single accountable owner (never 'mark'; non-public/spend approvals go to 'hq')."""
     clean = str(reason or "").strip().lower()
     if clean in _HQ_REASONS:
         return "hq"
@@ -151,7 +198,7 @@ def _extract_label_deps(story: dict[str, Any]) -> tuple[list[str], str | None]:
 
 
 def parse_story_dependencies(story: dict[str, Any]) -> tuple[list[str], str | None]:
-    """Union BOTH depends_on and blocked_by (plus dep labels); fail closed on unreadable values."""
+    """Union depends_on, blocked_by, and dep labels; fail closed on unreadable values."""
     deps: list[str] = []
     for field in ("depends_on", "blocked_by"):
         part, err = _extract_list_field(story, field)
@@ -165,58 +212,46 @@ def parse_story_dependencies(story: dict[str, Any]) -> tuple[list[str], str | No
     return sorted(set(deps)), None
 
 
-def _resolve_dep_id(tok: str, by_id: dict[str, dict[str, Any]], by_code: dict[str, str]) -> str | None:
-    if tok in by_id:
-        return tok
-    return by_code.get(tok)
-
-
 def _code_index(by_id: dict[str, dict[str, Any]]) -> tuple[dict[str, str], set[str]]:
     seen: dict[str, list[str]] = {}
     for sid, s in by_id.items():
         code = _story_code(s)
         if code:
             seen.setdefault(code, []).append(sid)
-    unambiguous = {code: sids[0] for code, sids in seen.items() if len(sids) == 1}
-    ambiguous = {code for code, sids in seen.items() if len(sids) > 1}
-    return unambiguous, ambiguous
+    return (
+        {c: sids[0] for c, sids in seen.items() if len(sids) == 1},
+        {c for c, sids in seen.items() if len(sids) > 1},
+    )
 
 
 def _is_marked_independent(story: dict[str, Any]) -> bool:
     if story.get("independent") is True:
         return True
     labels = story.get("labels")
-    if isinstance(labels, list):
-        return any(isinstance(lbl, str) and lbl.strip().lower() == "independent" for lbl in labels)
-    return False
+    return isinstance(labels, list) and any(isinstance(lbl, str) and lbl.strip().lower() == "independent" for lbl in labels)
 
 
 def _resolve_deps_for_story(
-    story: dict[str, Any],
-    by_id: dict[str, dict[str, Any]],
-    by_code: dict[str, str],
-    ambiguous_codes: set[str],
+    story: dict[str, Any], by_id: dict[str, dict[str, Any]], by_code: dict[str, str], ambiguous: set[str],
 ) -> tuple[list[str], list[str], bool]:
     raw_deps, parse_err = parse_story_dependencies(story)
     if parse_err:
         return [], [parse_err], False
-    has_explicit = bool(raw_deps)
-    resolved: list[str] = []
-    errors: list[str] = []
+    resolved, errors = [], []
     for tok in raw_deps:
-        if tok in ambiguous_codes:
+        if tok in ambiguous:
             errors.append(f"ambiguous_dependency_code:{tok}")
-            continue
-        dep_id = _resolve_dep_id(tok, by_id, by_code)
-        if dep_id is None:
-            errors.append(f"unknown_dependency:{tok}")
         else:
-            resolved.append(dep_id)
-    return resolved, errors, has_explicit
+            dep_id = tok if tok in by_id else by_code.get(tok)
+            if dep_id is None:
+                errors.append(f"unknown_dependency:{tok}")
+            else:
+                resolved.append(dep_id)
+    return resolved, errors, bool(raw_deps)
 
 
 def _find_cycle_nodes(deps_map: dict[str, list[str]]) -> set[str]:
-    color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    color: dict[str, int] = {}
     cyclic: set[str] = set()
 
     def dfs(node: str, stack: list[str]) -> None:
@@ -225,8 +260,7 @@ def _find_cycle_nodes(deps_map: dict[str, list[str]]) -> set[str]:
         for nxt in deps_map.get(node, ()):
             st = color.get(nxt, 0)
             if st == 1:
-                idx = stack.index(nxt)
-                cyclic.update(stack[idx:])
+                cyclic.update(stack[stack.index(nxt):])
             elif st == 0 and nxt in deps_map:
                 dfs(nxt, stack)
         stack.pop()
@@ -265,31 +299,24 @@ def _propagate_blocked(
 
 
 def compute_blocked_stories(
-    stories: list[dict[str, Any]],
-    sprint_id: str,
-    parked: dict[str, dict[str, Any]],
-    *,
-    order_fallback: bool = True,
+    stories: list[dict[str, Any]], sprint_id: str, parked: dict[str, dict[str, Any]], *, order_fallback: bool = True,
 ) -> dict[str, list[str]]:
     """Compute transitive blocked reasons; without explicit deps, sprint order applies unless labeled 'independent'."""
     ordered = _ordered_stories(stories)
     by_id = {str(s["id"]): s for s in ordered}
-    by_code, ambiguous_codes = _code_index(by_id)
+    by_code, ambiguous = _code_index(by_id)
     blocked: dict[str, list[str]] = {}
     deps_map: dict[str, list[str]] = {}
     prior_ids: list[str] = []
     for story in ordered:
         sid = str(story["id"])
-        is_done = story.get("status") in ("verified", "done")
-        is_parked = f"{sprint_id}:{sid}" in parked
-        if not is_done and not is_parked:
-            resolved, errors, has_explicit = _resolve_deps_for_story(story, by_id, by_code, ambiguous_codes)
+        if story.get("status") not in ("verified", "done") and f"{sprint_id}:{sid}" not in parked:
+            resolved, errors, has_explicit = _resolve_deps_for_story(story, by_id, by_code, ambiguous)
             if errors:
                 blocked[sid] = errors
             elif has_explicit or not order_fallback or _is_marked_independent(story):
                 deps_map[sid] = resolved
             else:
-                # Until sov-agile stores authoritative depends_on, sprint order is the dependency.
                 deps_map[sid] = list(prior_ids)
         prior_ids.append(sid)
     for sid in _find_cycle_nodes(deps_map):
@@ -298,156 +325,208 @@ def compute_blocked_stories(
     return blocked
 
 
-def _save_full_detail(state_file: str | Path | None, sprint_id: str, story_id: str, detail: str, max_chars: int) -> tuple[str, str | None]:
-    clean = str(detail or "")
-    if len(clean) <= max_chars:
-        return clean, None
-    base = Path(state_file).parent / "park_details" if state_file is not None else Path("/tmp/sov_park_details")
+def _save_full_detail(
+    state_file: str | Path | None, sprint_id: str, story_id: str, occurrence_id: str, detail: str, max_chars: int,
+) -> tuple[str, str | None]:
+    redacted = _scrub_secrets(str(detail or ""))
+    if len(redacted) <= max_chars:
+        return redacted, None
+    if state_file is None:
+        return f"{redacted[:max_chars]}... (cut at {max_chars} chars; no state_file for full log)", None
+    base = Path(state_file).parent / "park_details"
     base.mkdir(parents=True, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", f"{sprint_id}_{story_id}")
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", f"{sprint_id}_{story_id}_{occurrence_id}")
     out = base / f"{safe}.log"
-    out.write_text(clean, encoding="utf-8")
-    return f"{clean[:max_chars]}... (cut at {max_chars} chars, full text at {out})", str(out)
+    out.write_text(redacted, encoding="utf-8")
+    return f"{redacted[:max_chars]}... (cut at {max_chars} chars, full text at {out})", str(out)
+
+
+def _alert_ref_id(entry: dict[str, Any]) -> str:
+    occ = str(entry.get("occurrence_id") or "")
+    return f"story-parked:{entry['sprint_id']}:{entry['story_id']}:{occ}" if occ else f"story-parked:{entry['sprint_id']}:{entry['story_id']}"
 
 
 def _already_posted_ref(agile: Any, recipient: str, ref_id: str) -> bool | None:
-    """Return True if ref_id already exists on server, False if proven absent, None if lookup failed."""
     try:
         rows = agile.rpc("list_handoffs", recipient=recipient, ref_id=ref_id, limit=5)
-    except Exception:  # noqa: BLE001 - ambiguous lookup must not blindly duplicate alert
+    except Exception:  # noqa: BLE001 - ambiguous lookup retries with backoff, never drops forever
         return None
     if not isinstance(rows, list):
         return None
     return any(isinstance(r, dict) and str(r.get("ref_id") or "") == ref_id for r in rows)
 
 
-def _attempt_notify_entry(agile: Any, entry: dict[str, Any], *, max_notify_attempts: int = DEFAULT_MAX_NOTIFY_ATTEMPTS) -> bool:
-    if entry.get("notified") or int(entry.get("notify_attempts") or 0) >= max_notify_attempts:
-        return bool(entry.get("notified"))
+def _attempt_notify_entry(agile: Any, entry: dict[str, Any], *, now_ts: float | None = None, ignore_backoff: bool = False) -> bool:
+    if entry.get("notified"):
+        return True
+    cur_ts = datetime.now(UTC).timestamp() if now_ts is None else now_ts
+    next_at = float(entry.get("next_notify_at") or 0.0)
+    if not ignore_backoff and cur_ts < next_at:
+        return False
     owner = str(entry["owner"])
     recipient = "sovworks_architect" if owner == "architect" else owner
-    ref_id = f"story-parked:{entry['sprint_id']}:{entry['story_id']}"
+    ref_id = _alert_ref_id(entry)
     exists = _already_posted_ref(agile, recipient, ref_id)
     if exists is True:
         entry["notified"] = True
+        entry["next_notify_at"] = 0.0
         return True
     if exists is None:
-        entry["notify_attempts"] = int(entry.get("notify_attempts") or 0) + 1
+        fails = int(entry.get("lookup_failures") or 0) + 1
+        entry["lookup_failures"] = fails
+        entry["next_notify_at"] = cur_ts + _backoff_seconds(fails)
         return False
-    topic = f"Story parked ({owner}): {entry['reason']} ({entry['story_id'][:12]})"[:120]
+    entry["notify_attempts"] = int(entry.get("notify_attempts") or 0) + 1
     body = (
-        f"Story `{entry['story_id']}` in sprint `{entry['sprint_id']}` parked after bounded tries "
-        f"(sprint continues with independent stories).\n"
-        f"- Owner: `{owner}`\n"
-        f"- Reason: `{entry['reason']}`\n"
-        f"- Attempts: `{entry.get('attempts', 0)}`\n"
-        f"- PR: `{entry.get('pr_number')}`\n"
+        f"Story `{entry['story_id']}` in sprint `{entry['sprint_id']}` parked (occurrence `{entry.get('occurrence_id') or 'legacy'}`).\n"
+        f"- Owner: `{owner}`\n- Reason: `{entry['reason']}`\n"
+        f"- Attempts: `{entry.get('attempts', 0)}`\n- PR: `{entry.get('pr_number')}`\n"
         f"- Detail: {entry.get('detail_preview') or ''}"
     )
-    entry["notify_attempts"] = int(entry.get("notify_attempts") or 0) + 1
     try:
-        agile.rpc("post_handoff", recipient=recipient, topic=topic, body=body, ref_id=ref_id)
+        agile.rpc("post_handoff", recipient=recipient, topic=f"Story parked ({owner}): {entry['reason']} ({entry['story_id'][:12]})"[:120], body=body, ref_id=ref_id)
         entry["notified"] = True
+        entry["next_notify_at"] = 0.0
         return True
-    except Exception:  # noqa: BLE001 - retry boundedly on next tick via reconcile_pending_alerts
+    except Exception:  # noqa: BLE001 - retry with exponential backoff until confirmed delivered
+        entry["next_notify_at"] = cur_ts + _backoff_seconds(int(entry["notify_attempts"]))
         return False
 
 
-def reconcile_pending_alerts(
-    agile: Any,
-    parked: dict[str, dict[str, Any]],
-    state_file: str | Path | None,
-    *,
-    max_notify_attempts: int = DEFAULT_MAX_NOTIFY_ATTEMPTS,
-) -> int:
-    """Reconcile any un-delivered parked alerts independently of story execution (at-least-once)."""
+def reconcile_pending_alerts(agile: Any, parked: dict[str, dict[str, Any]], state_file: str | Path | None, *, now_ts: float | None = None, ignore_backoff: bool = False) -> int:
+    """Reconcile un-delivered alerts independently with exponential backoff; never gives up on outages."""
     sent = 0
-    dirty = False
-    for entry in parked.values():
-        if entry.get("notified") or int(entry.get("notify_attempts") or 0) >= max_notify_attempts:
+    dirty: dict[str, dict[str, Any]] = {}
+    for key, entry in list(parked.items()):
+        if entry.get("notified"):
             continue
-        before = int(entry.get("notify_attempts") or 0)
-        if _attempt_notify_entry(agile, entry, max_notify_attempts=max_notify_attempts):
+        before = (entry.get("notified"), entry.get("notify_attempts"), entry.get("lookup_failures"), entry.get("next_notify_at"))
+        if _attempt_notify_entry(agile, entry, now_ts=now_ts, ignore_backoff=ignore_backoff):
             sent += 1
-            dirty = True
-        elif int(entry.get("notify_attempts") or 0) != before:
-            dirty = True
-    if dirty:
-        save_park_state(state_file, parked)
+        after = (entry.get("notified"), entry.get("notify_attempts"), entry.get("lookup_failures"), entry.get("next_notify_at"))
+        if after != before:
+            dirty[key] = dict(entry)
+    if dirty and state_file is not None:
+        with park_state_lock(state_file):
+            doc = _load_park_doc(state_file)
+            for key, upd in dirty.items():
+                cur = doc["parked"].get(key)
+                if cur is not None and cur.get("occurrence_id") == upd.get("occurrence_id"):
+                    doc["parked"][key] = upd
+            _save_park_doc(state_file, doc)
     return sent
 
 
 def park_story_once(
-    *,
-    agile: Any,
-    parked: dict[str, dict[str, Any]],
-    state_file: str | Path | None,
-    sprint_id: str,
-    story_id: str,
-    reason: str,
-    attempts: int = 0,
-    pr_number: int | None = None,
-    review: dict[str, Any] | None = None,
-    detail: str = "",
-    max_detail_chars: int = DEFAULT_MAX_DETAIL_CHARS,
-    max_notify_attempts: int = DEFAULT_MAX_NOTIFY_ATTEMPTS,
+    *, agile: Any, parked: dict[str, dict[str, Any]], state_file: str | Path | None,
+    sprint_id: str, story_id: str, reason: str, attempts: int = 0, pr_number: int | None = None,
+    review: dict[str, Any] | None = None, detail: str = "", max_detail_chars: int = DEFAULT_MAX_DETAIL_CHARS,
+    breaker_group: bool = False,
 ) -> dict[str, Any]:
-    """Record a parked story durably (no silent truncation) and attempt owner alert (at-least-once)."""
+    """Durably record a parked story with a fresh occurrence ID (short lock) and attempt owner alert (at-least-once)."""
     key = f"{sprint_id}:{story_id}"
-    existing = parked.get(key)
-    if existing is not None:
-        if not existing.get("notified"):
-            _attempt_notify_entry(agile, existing, max_notify_attempts=max_notify_attempts)
-            save_park_state(state_file, parked)
-        return existing
-    preview, detail_file = _save_full_detail(state_file, sprint_id, story_id, detail, max_detail_chars)
-    entry: dict[str, Any] = {
-        "sprint_id": sprint_id,
-        "story_id": story_id,
-        "owner": owner_for_reason(reason, review=review),
-        "reason": str(reason or "story_failed"),
-        "attempts": int(attempts),
-        "pr_number": pr_number,
-        "detail_preview": preview,
-        "detail_file": detail_file,
-        "parked_at": datetime.now(UTC).isoformat(),
-        "notified": False,
-        "notify_attempts": 0,
-    }
-    parked[key] = entry
-    save_park_state(state_file, parked)
-    _attempt_notify_entry(agile, entry, max_notify_attempts=max_notify_attempts)
-    save_park_state(state_file, parked)
+    with park_state_lock(state_file):
+        doc = _load_park_doc(state_file) if state_file is not None else {"schema_version": 1, "parked": parked, "release_history": [], "park_counters": {}}
+        existing = doc["parked"].get(key)
+        if existing is not None:
+            parked[key] = existing
+            entry = existing
+        else:
+            seq = int(doc["park_counters"].get(key) or 0) + 1
+            doc["park_counters"][key] = seq
+            occ_id = f"{seq}-{uuid.uuid4().hex[:10]}"
+            preview, detail_file = _save_full_detail(state_file, sprint_id, story_id, occ_id, detail, max_detail_chars)
+            entry = {
+                "sprint_id": sprint_id, "story_id": story_id, "occurrence_id": occ_id,
+                "owner": owner_for_reason(reason, review=review), "reason": str(reason or "story_failed"),
+                "attempts": int(attempts), "pr_number": pr_number, "breaker_group": bool(breaker_group),
+                "detail_preview": preview, "detail_file": detail_file,
+                "parked_at": datetime.now(UTC).isoformat(), "notified": False,
+                "notify_attempts": 0, "lookup_failures": 0, "next_notify_at": 0.0,
+            }
+            doc["parked"][key] = entry
+            parked[key] = entry
+            _save_park_doc(state_file, doc)
+    if not entry.get("notified"):
+        _attempt_notify_entry(agile, entry, ignore_backoff=True)
+        with park_state_lock(state_file):
+            doc = _load_park_doc(state_file) if state_file is not None else {"schema_version": 1, "parked": parked, "release_history": [], "park_counters": {}}
+            cur = doc["parked"].get(key)
+            if cur is not None and cur.get("occurrence_id") == entry.get("occurrence_id"):
+                doc["parked"][key] = dict(entry)
+                _save_park_doc(state_file, doc)
+            parked[key] = dict(entry)
     return entry
 
 
-def release_parked_story(
-    *,
-    state_file: str | Path,
-    sprint_id: str,
-    story_id: str,
-    released_by: str,
-    reason: str,
-) -> dict[str, Any]:
-    """Owner release removing a story from active parked map; appends immutable history, never resets review budget."""
-    clean_by = str(released_by or "").strip()
-    clean_reason = str(reason or "").strip()
+def release_parked_story(*, state_file: str | Path, sprint_id: str, story_id: str, released_by: str, reason: str) -> dict[str, Any]:
+    """Owner-bound release removing a story from active parked map; immutable history, never resets review budget."""
+    clean_by, clean_reason = str(released_by or "").strip(), str(reason or "").strip()
     if not clean_by or not clean_reason:
         return {"ok": False, "reason": "release_owner_and_reason_required"}
     key = f"{sprint_id}:{story_id}"
     with park_state_lock(state_file):
         doc = _load_park_doc(state_file)
-        entry = doc["parked"].pop(key, None)
+        entry = doc["parked"].get(key)
         if entry is None:
             return {"ok": False, "reason": "parked_story_not_found"}
-        rec = {
-            "sprint_id": sprint_id,
-            "story_id": story_id,
-            "released_by": clean_by,
-            "reason": clean_reason,
-            "released_at": datetime.now(UTC).isoformat(),
-            "prior_parked_entry": entry,
-        }
-        doc["release_history"].append(rec)
+        expected_owner = str(entry.get("owner") or "").strip()
+        if expected_owner and clean_by.casefold() != expected_owner.casefold():
+            return {"ok": False, "reason": f"release_wrong_owner:{clean_by}:expected:{expected_owner}"}
+        doc["parked"].pop(key)
+        doc["release_history"].append({
+            "sprint_id": sprint_id, "story_id": story_id, "released_by": clean_by, "reason": clean_reason,
+            "released_at": datetime.now(UTC).isoformat(), "prior_parked_entry": entry, "review_budget_reset": False,
+        })
         _save_park_doc(state_file, doc)
     return {"ok": True, "released": True, "story_id": story_id, "sprint_id": sprint_id, "review_budget_reset": False}
+
+
+def release_breaker_parked(*, state_file: str | Path, sprint_id: str, released_by: str, reason: str) -> dict[str, Any]:
+    """Release all external-failure breaker-parked stories for a sprint with prior attempts recorded in history."""
+    clean_by, clean_reason = str(released_by or "").strip(), str(reason or "").strip()
+    if not clean_by or not clean_reason:
+        return {"ok": False, "reason": "release_owner_and_reason_required"}
+    released: list[str] = []
+    with park_state_lock(state_file):
+        doc = _load_park_doc(state_file)
+        for key in list(doc["parked"]):
+            entry = doc["parked"][key]
+            if entry.get("sprint_id") == sprint_id and is_breaker_reason(str(entry.get("reason") or "")):
+                doc["parked"].pop(key)
+                doc["release_history"].append({
+                    "sprint_id": sprint_id, "story_id": entry["story_id"], "released_by": clean_by,
+                    "reason": clean_reason, "released_at": datetime.now(UTC).isoformat(),
+                    "breaker_resume": True, "prior_parked_entry": entry, "review_budget_reset": False,
+                })
+                released.append(str(entry["story_id"]))
+        _save_park_doc(state_file, doc)
+    return {"ok": True, "released_stories": released, "review_budget_reset": False}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sov-qa-park")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--state-file", type=Path, required=True)
+    for name in ("release", "release-breaker"):
+        p = sub.add_parser(name)
+        p.add_argument("--state-file", type=Path, required=True)
+        p.add_argument("--sprint-id", required=True)
+        if name == "release":
+            p.add_argument("--story-id", required=True)
+        p.add_argument("--released-by", required=True)
+        p.add_argument("--reason", required=True)
+    args = parser.parse_args(argv)
+    if args.cmd == "status":
+        res: dict[str, Any] = _load_park_doc(args.state_file)
+    elif args.cmd == "release":
+        res = release_parked_story(state_file=args.state_file, sprint_id=args.sprint_id, story_id=args.story_id, released_by=args.released_by, reason=args.reason)
+    else:
+        res = release_breaker_parked(state_file=args.state_file, sprint_id=args.sprint_id, released_by=args.released_by, reason=args.reason)
+    print(json.dumps(res, indent=2))
+    return 0 if (args.cmd == "status" or res.get("ok")) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
