@@ -617,9 +617,10 @@ def _reconcile_locked(
 
 def reconcile_routine_pr(
     target: RoutinePRTarget, *, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
+    mirror_root: Path | None,
     review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
     state_dir: Path | None = None, dry_run: bool = False, ci_rerun_client: GitHubClient | None = None,
-    agile: AgileClient | None = None, mirror_root: Path | None = None,
+    agile: AgileClient | None = None,
 ) -> dict[str, Any]:
     """Reconcile one explicitly authorized PR through protected-path, CI, review, and non-deploying merge gates."""
     ci_checks = _validate_target(target)
@@ -772,7 +773,8 @@ def _record_processed_event(st: dict[str, Any], event_id: str, target: RoutinePR
 
 def dispatch_routine_pr_event(
     event: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
-    gh_read: GitHubClient, gh_merge: GitHubClient | None, review_runner: Callable[..., dict[str, Any]] | None = None,
+    gh_read: GitHubClient, gh_merge: GitHubClient | None, mirror_root: Path | None,
+    review_runner: Callable[..., dict[str, Any]] | None = None,
     failure_router: Callable[[dict[str, Any]], None] | None = None,
     architect_notifier: Callable[[dict[str, Any]], None] | None = None,
     merge_ready_notifier: Callable[[dict[str, Any]], Any] | None = None,
@@ -793,7 +795,7 @@ def dispatch_routine_pr_event(
         target = assignments.get((repo.lower(), pr_number))
         if target is None:
             return {"ok": True, "action": "ignored", "reason": "unassigned_pr", "event_id": event_id, "repo": repo, "pr_number": pr_number, "reconciler_invoked": False}
-        res = reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile)
+        res = reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, review_runner=review_runner, failure_router=failure_router, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile)
         notified = _maybe_notify_architect_ci_403(res, st, event_id, architect_notifier, dry_run=dry_run)
         res = _maybe_notify_merge_ready(res, st, target, event_id, merge_ready_notifier, dry_run=dry_run)
         out = {**res, "event_id": event_id, "reconciler_invoked": True, "architect_ci_notified": notified}
@@ -830,6 +832,7 @@ def build_pr_event_id(
 
 def run_assigned_routine_tick(
     *, assignments_path: Path | str, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient | None,
+    mirror_root: Path | None,
     review_runner: Callable[..., dict[str, Any]] | None = None, failure_router: Callable[[dict[str, Any]], None] | None = None,
     architect_notifier: Callable[[dict[str, Any]], None] | None = None,
     merge_ready_notifier: Callable[[dict[str, Any]], Any] | None = None, state_dir: Path,
@@ -849,7 +852,7 @@ def run_assigned_routine_tick(
         checks = gh_read.list_check_runs(owner, short, head_sha) if len(head_sha) == 40 else []
         reviews = gh_read.list_pr_reviews(owner, short, target.pr_number)
         evt = {"event_id": build_pr_event_id(target, pr, checks, reviews), "repo": target.repo, "pr_number": target.pr_number}
-        results.append(dispatch_routine_pr_event(evt, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=review_runner, failure_router=failure_router, architect_notifier=architect_notifier, merge_ready_notifier=merge_ready_notifier, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile))
+        results.append(dispatch_routine_pr_event(evt, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, review_runner=review_runner, failure_router=failure_router, architect_notifier=architect_notifier, merge_ready_notifier=merge_ready_notifier, state_dir=state_dir, dry_run=dry_run, ci_rerun_client=ci_rerun_client, agile=agile))
     return {"ok": all(bool(r.get("ok")) or r.get("action") == "held" for r in results), "action": "tick_completed", "processed": len(results), "results": results}
 
 
@@ -923,7 +926,7 @@ def _no_review_runner(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
 
 def _verify_and_merge_wakeup(
     payload: dict[str, Any], target: RoutinePRTarget, *, enrolled: dict[str, Any],
-    gh_read: GitHubClient, gh_merge: GitHubClient, state_dir: Path, dry_run: bool,
+    gh_read: GitHubClient, gh_merge: GitHubClient, mirror_root: Path | None, state_dir: Path, dry_run: bool,
     agile: AgileClient | None = None,
 ) -> dict[str, Any]:
     owner, short = assert_direct_review_repo(target.repo, enrolled)
@@ -936,7 +939,7 @@ def _verify_and_merge_wakeup(
     live_head = validate_sha(str((live_pr.get("head") or {}).get("sha") or ""))
     if live_head != notice_head:
         return _res(ok=False, action="rejected", reason="stale_head_sha", repo=full_repo, pr_number=target.pr_number, head_sha=live_head, expected_head_sha=notice_head)
-    return reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=_no_review_runner, state_dir=state_dir, dry_run=dry_run, agile=agile)
+    return reconcile_routine_pr(target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, review_runner=_no_review_runner, state_dir=state_dir, dry_run=dry_run, agile=agile)
 
 
 def _duplicate_handoff_response(agile: AgileClient | None, hid: str, prev: Any, *, dry_run: bool) -> dict[str, Any]:
@@ -958,7 +961,7 @@ _TERMINAL_MERGE_CONSUMER_ACTIONS = frozenset(("merged", "already_merged", "rejec
 
 def reconcile_merge_ready_handoff(
     handoff: dict[str, Any], *, assignments: dict[tuple[str, int], RoutinePRTarget], enrolled: dict[str, Any],
-    gh_read: GitHubClient, gh_merge: GitHubClient, agile: AgileClient | None = None, state_dir: Path,
+    gh_read: GitHubClient, gh_merge: GitHubClient, mirror_root: Path | None, agile: AgileClient | None = None, state_dir: Path,
     allowed_senders: tuple[str, ...] = ("sovworks-review",), expected_recipient: str = "neon",
     expected_ref_id: str = MERGE_READY_REF_ID, dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -976,7 +979,7 @@ def reconcile_merge_ready_handoff(
         elif (target := assignments.get((payload["repo"].lower(), payload["pr_number"]))) is None:
             res = {**_res(ok=False, action="rejected", reason="unassigned_or_revoked_target", repo=payload["repo"], pr_number=payload["pr_number"], head_sha=payload["head_sha"]), "handoff_id": hid, "reconciler_invoked": False}
         else:
-            res = {**_verify_and_merge_wakeup(payload, target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, state_dir=state_dir, dry_run=dry_run, agile=agile), "handoff_id": hid, "reconciler_invoked": True}
+            res = {**_verify_and_merge_wakeup(payload, target, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, state_dir=state_dir, dry_run=dry_run, agile=agile), "handoff_id": hid, "reconciler_invoked": True}
         terminal = str(res.get("action") or "") in _TERMINAL_MERGE_CONSUMER_ACTIONS
         if not dry_run and terminal:
             _record_merge_consumer_outcome(state_dir, st, hid, res)
@@ -986,6 +989,7 @@ def reconcile_merge_ready_handoff(
 
 def consume_merge_ready_handoffs(
     *, assignments_path: Path | str, enrolled: dict[str, Any], gh_read: GitHubClient, gh_merge: GitHubClient,
+    mirror_root: Path | None,
     agile: AgileClient, state_dir: Path, handoff_id: str = "", allowed_senders: tuple[str, ...] = ("sovworks-review",),
     recipient: str = "neon", ref_id: str = MERGE_READY_REF_ID, max_handoffs: int = 5, dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -1003,7 +1007,7 @@ def consume_merge_ready_handoffs(
         return {"ok": True, "action": "noop", "reason": "no_open_merge_ready_handoffs", "processed": 0, "results": []}
     p = Path(assignments_path)
     assignments = load_routine_assignments(p) if p.is_file() else {}
-    results = [reconcile_merge_ready_handoff(h, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, agile=agile, state_dir=state_dir, allowed_senders=allowed_senders, expected_recipient=recipient, expected_ref_id=ref_id, dry_run=dry_run) for h in handoffs[: max(1, int(max_handoffs))]]
+    results = [reconcile_merge_ready_handoff(h, assignments=assignments, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, agile=agile, state_dir=state_dir, allowed_senders=allowed_senders, expected_recipient=recipient, expected_ref_id=ref_id, dry_run=dry_run) for h in handoffs[: max(1, int(max_handoffs))]]
     return {"ok": all(bool(r.get("ok")) or r.get("action") in ("held", "rejected") for r in results), "action": "consume_completed", "processed": len(results), "results": results}
 
 
@@ -1024,6 +1028,7 @@ def _parse_routine_cli(argv: list[str] | None) -> argparse.Namespace:
         ("--agile-url", {"default": "http://127.0.0.1:18780"}), ("--agile-token-file", {"default": ""}),
         ("--merge-ready-recipient", {"default": ""}), ("--consume-merge-ready", {"action": "store_true"}),
         ("--handoff-id", {"default": ""}), ("--allowed-merge-sender", {"action": "append", "default": []}),
+        ("--mirror-root", {"default": "/var/lib/sovworks/mirrors"}),
     ):
         ap.add_argument(flag, **kw)  # type: ignore[arg-type]
     return ap.parse_args(argv)
@@ -1034,20 +1039,21 @@ def _dispatch_cli_mode(
     ci_rerun: GitHubClient | None, runner: Callable[..., dict[str, Any]], agile: AgileClient | None,
     notifier: Callable[[dict[str, Any]], None] | None, merge_ready: Callable[[dict[str, Any]], Any] | None,
 ) -> dict[str, Any]:
+    mirror_root = Path(args.mirror_root)
     if args.consume_merge_ready:
         if not (args.assignments_file and gh_merge is not None and agile is not None):
             raise SystemExit("--consume-merge-ready requires --assignments-file, --merge-token-file, and --agile-token-file")
         senders = tuple(s.strip() for s in args.allowed_merge_sender if s.strip()) or ("sovworks-review",)
-        return consume_merge_ready_handoffs(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, agile=agile, state_dir=Path(args.state_dir), handoff_id=args.handoff_id, allowed_senders=senders, recipient=args.merge_ready_recipient or "neon", max_handoffs=args.max_targets, dry_run=bool(args.dry_run))
+        return consume_merge_ready_handoffs(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, agile=agile, state_dir=Path(args.state_dir), handoff_id=args.handoff_id, allowed_senders=senders, recipient=args.merge_ready_recipient or "neon", max_handoffs=args.max_targets, dry_run=bool(args.dry_run))
     if args.tick_assigned:
         if not args.assignments_file:
             raise SystemExit("--assignments-file is required with --tick-assigned")
-        return run_assigned_routine_tick(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier, merge_ready_notifier=merge_ready, state_dir=Path(args.state_dir), max_targets=args.max_targets, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun, agile=agile)
+        return run_assigned_routine_tick(assignments_path=args.assignments_file, enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, review_runner=runner, architect_notifier=notifier, merge_ready_notifier=merge_ready, state_dir=Path(args.state_dir), max_targets=args.max_targets, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun, agile=agile)
     if args.assignments_file or args.event_file:
         if not (args.assignments_file and args.event_file):
             raise SystemExit("both --assignments-file and --event-file are required for event dispatch")
-        return dispatch_routine_pr_event(json.loads(Path(args.event_file).read_text(encoding="utf-8")), assignments=load_routine_assignments(args.assignments_file), enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, architect_notifier=notifier, merge_ready_notifier=merge_ready, state_dir=Path(args.state_dir), dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun, agile=agile)
-    return reconcile_routine_pr(RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile), enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, review_runner=runner, state_dir=Path(args.state_dir) if args.state_dir else None, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun, agile=agile)
+        return dispatch_routine_pr_event(json.loads(Path(args.event_file).read_text(encoding="utf-8")), assignments=load_routine_assignments(args.assignments_file), enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, review_runner=runner, architect_notifier=notifier, merge_ready_notifier=merge_ready, state_dir=Path(args.state_dir), dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun, agile=agile)
+    return reconcile_routine_pr(RoutinePRTarget(repo=args.repo, pr_number=args.pr, required_ci_checks=tuple(args.required_ci), base_ref=args.base_ref, author_family=args.author_family, engineering_owner=args.engineering_owner, use_merge_queue=bool(args.use_merge_queue), task_key=args.task_key, review_profile=args.review_profile), enrolled=enrolled, gh_read=gh_read, gh_merge=gh_merge, mirror_root=mirror_root, review_runner=runner, state_dir=Path(args.state_dir) if args.state_dir else None, dry_run=bool(args.dry_run), ci_rerun_client=ci_rerun, agile=agile)
 
 
 def main(argv: list[str] | None = None) -> int:

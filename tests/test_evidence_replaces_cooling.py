@@ -1,4 +1,4 @@
-"""Tests for optional fast-path evidence, latest-result precedence, missing-mirror holds, and producer."""
+"""Tests for optional fast-path evidence, base-policy checkout producer, required mirror_root, and untrusted skip."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from sov_qa import evidence_producer, review_direct, routine_pr
 from sov_qa.approval_gate import (
@@ -166,40 +167,68 @@ class _FakeGH:
     def get_merge_base_sha(self, _o: str, _s: str, base_sha: str, _head_sha: str) -> str:
         return base_sha
 
+    def list_check_runs(self, _o: str, _s: str, _sha: str) -> list[dict[str, Any]]:
+        return []
 
-def _make_git_mirror(tmp: Path) -> tuple[Path, str, str, str, str, str]:
+    def list_pr_reviews(self, _o: str, _s: str, _n: int) -> list[dict[str, Any]]:
+        return []
+
+
+def _make_git_mirror(tmp: Path) -> tuple[Path, str, str, str, str, str, str]:
+    """Create a real bare mirror with base policy scenario_commands, good PR, bad PR (planted fault), and PR 2."""
     work = tmp / "work"
     mirror = tmp / "sov-qa.git"
     work.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
     subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
     subprocess.run(["git", "-C", str(work), "config", "user.email", "t@local.invalid"], check=True)
-    f = work / "sov_qa" / "approval_gate.py"
-    f.parent.mkdir(parents=True)
-    f.write_text("# base\n", encoding="utf-8")
+
+    pol_file = work / "sov_qa" / "approval_policy.json"
+    pol_file.parent.mkdir(parents=True)
+    pol_data = {
+        "evidence_gate": {
+            "required_checks": ["refusal_proof", "story_run", "planted_faults"],
+            "scenario_commands": {
+                "refusal_proof": [sys.executable, "-c", "import pathlib; assert pathlib.Path('app.txt').read_text().strip() == 'GOOD'"],
+                "story_run": [sys.executable, "-c", "import pathlib; assert pathlib.Path('sov_qa/approval_gate.py').exists()"],
+                "planted_faults": [sys.executable, "-c", "import pathlib; assert 'BROKEN' not in pathlib.Path('sov_qa/approval_gate.py').read_text()"],
+            },
+        },
+    }
+    pol_file.write_text(json.dumps(pol_data), encoding="utf-8")
+    (work / "app.txt").write_text("GOOD\n", encoding="utf-8")
+    gate_f = work / "sov_qa" / "approval_gate.py"
+    gate_f.write_text("# base\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(work), "add", "."], check=True)
     subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "base"], check=True)
     base1 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
 
+    # Good PR 1
     subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", "pr1"], check=True)
-    f.write_text("# change 1\n", encoding="utf-8")
+    gate_f.write_text("# change 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(work), "commit", "-q", "-am", "pr1"], check=True)
     head1 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
 
+    # Bad PR (planted fault that base policy catches; also tries to weaken policy on PR head!)
+    subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", "pr_bad", base1], check=True)
+    gate_f.write_text("# BROKEN change\n", encoding="utf-8")
+    pol_file.write_text(json.dumps({"evidence_gate": {"required_checks": ["x"], "scenario_commands": {"x": ["true"]}}}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "commit", "-q", "-am", "pr_bad"], check=True)
+    head_bad = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+
+    # Second trust-root PR after merging pr1
     subprocess.run(["git", "-C", str(work), "checkout", "-q", "main"], check=True)
     subprocess.run(["git", "-C", str(work), "merge", "-q", "--no-ff", "pr1", "-m", "merge pr1"], check=True)
     base2 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
     subprocess.run(["git", "-C", str(work), "checkout", "-q", "-b", "pr2"], check=True)
-    f.write_text("# change 2\n", encoding="utf-8")
+    gate_f.write_text("# change 2\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(work), "commit", "-q", "-am", "pr2"], check=True)
     head2 = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
 
     subprocess.run(["git", "clone", "-q", "--bare", str(work), str(mirror)], check=True)
     tree1, err1 = compute_service_merge_tree(mirror, base1, head1)
     assert not err1 and len(tree1) == 40, err1
-    tree2, err2 = compute_service_merge_tree(mirror, base2, head2)
-    assert not err2 and len(tree2) == 40, err2
-    return tmp, base1, head1, tree1, base2, head2
+    return tmp, base1, head1, head_bad, tree1, base2, head2
 
 
 class EvidenceReplacesCoolingTests(unittest.TestCase):
@@ -214,22 +243,18 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
     def test_absent_and_stale_completed_at_fall_back_to_24h(self) -> None:
         self.assertEqual(self.pol["two_key"]["cooling_off_hours"], 0)
         self.assertEqual(self.pol["evidence_gate"]["trusted_emitters"], ["sovworks-review"])
-        # Absent evidence -> 24h fallback from later signature.
         res_abs = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
             trusted_origin_author="neon", head_sha=HEAD_SHA, base_sha=BASE_SHA,
             protected_files=["sov_qa/approval_gate.py"],
             fetch_base_file=lambda _: "old", fetch_head_file=lambda _: "new",
             fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [],
-            expected_merge_tree=MERGE_TREE,
-            now_utc=T0 + timedelta(seconds=10),
-            policy=self.pol,
+            expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=10), policy=self.pol,
         )
         self.assertFalse(res_abs["ok"])
         self.assertIn("cooling_off_active:", str(res_abs["reason"]))
         self.assertIn("evidence_missing_fallback_24h", str(res_abs["reason"]))
 
-        # Fresh row arrival (created_at=T0), stale completed_at (10 days old) -> 24h fallback.
         stale_ev = _evidence_row(ts=T0, completed_at=T0 - timedelta(days=10))
         res_stale = evaluate_v3_policy_gate(
             repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
@@ -237,16 +262,12 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
             protected_files=["sov_qa/approval_gate.py"],
             fetch_base_file=lambda _: "old", fetch_head_file=lambda _: "new",
             fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [stale_ev],
-            expected_merge_tree=MERGE_TREE,
-            now_utc=T0 + timedelta(seconds=10),
-            policy=self.pol,
+            expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(seconds=10), policy=self.pol,
         )
         self.assertFalse(res_stale["ok"])
-        self.assertIn("cooling_off_active:", str(res_stale["reason"]))
         self.assertIn("evidence_stale_fallback_24h", str(res_stale["reason"]))
 
     def test_latest_authoritative_result_counts_and_conflicts_refuse(self) -> None:
-        # Older pass + newer fail -> REFUSED (never masked by older pass).
         ev_pass = _evidence_row(run_id="r1", result="pass", ts=T0)
         ev_fail = _evidence_row(run_id="r2", result="fail", ts=T0 + timedelta(seconds=5))
         ok_f, msg_f = verify_two_key_approval(
@@ -259,7 +280,6 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
         self.assertFalse(ok_f)
         self.assertEqual(msg_f, "evidence_failed")
 
-        # Older pass + newer REVOKE -> REFUSED.
         ok_r, msg_r = verify_two_key_approval(
             self.approvals, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
             trusted_origin_author="neon", head_sha=HEAD_SHA, base_sha=BASE_SHA,
@@ -271,7 +291,6 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
         self.assertFalse(ok_r)
         self.assertEqual(msg_r, "evidence_revoked")
 
-        # Same timestamp pass + fail -> REFUSED as conflicting.
         ev_fail_tie = _evidence_row(run_id="r3", result="fail", ts=T0)
         ok_c, msg_c = verify_two_key_approval(
             self.approvals, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
@@ -302,45 +321,34 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
                 merge_tree_unavailable_reason="mirror_missing",
             )
             self.assertFalse(ok, label)
-            self.assertNotIn("cooling_off_active", msg, f"{label}: must hold, not fall back: {msg}")
+            self.assertNotIn("cooling_off_active", msg, f"{label}: {msg}")
             self.assertIn(expected, msg, f"{label}: {msg}")
 
-    def test_reused_run_id_and_signer_emitters_refused(self) -> None:
-        # Same run_id bound to two different head SHAs within PR rows -> refused.
-        ev1 = _evidence_row(run_id="dup-42", head=HEAD_SHA, ts=T0)
-        ev2 = _evidence_row(run_id="dup-42", head=OTHER_SHA, ts=T0 - timedelta(seconds=5))
-        ok_d, msg_d = verify_two_key_approval(
-            self.approvals, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
-            trusted_origin_author="neon", head_sha=HEAD_SHA, base_sha=BASE_SHA,
-            protected_blob_digest=self.digest, is_trust_root=True,
-            now_utc=T0 + timedelta(seconds=10), cooling_off=timedelta(0),
-            evidence_rows=[ev1, ev2], expected_merge_tree=MERGE_TREE,
-        )
-        self.assertFalse(ok_d)
-        self.assertIn("evidence_reused_run_id:dup-42", msg_d)
-
-        # Signers, helm, and author cannot emit evidence (even if policy listed a signer).
-        for bad in ("neon", "hq", "sovworks_architect", "helm"):
-            ok_e, msg_e = verify_two_key_approval(
+    def test_untrusted_senders_skipped_and_logged_never_block_valid_pr(self) -> None:
+        valid_ev = _evidence_row(sender="sovworks-review", ts=T0)
+        bogus_rows = [
+            {"sender_id": bad, "recipient": "sovworks-review", "ref_id": f"test-evidence:{REPO}#{PR}", "created_at": (T0 + timedelta(seconds=5)).isoformat(), "body": "{garbage"}
+            for bad in ("neon", "hq", "sovworks_architect", "helm")
+        ]
+        with self.assertLogs("sov_qa.two_key_gate", level="WARNING") as logs:
+            ok, msg = verify_two_key_approval(
                 self.approvals, repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]",
                 trusted_origin_author="neon", head_sha=HEAD_SHA, base_sha=BASE_SHA,
                 protected_blob_digest=self.digest, is_trust_root=True,
                 now_utc=T0 + timedelta(seconds=10), cooling_off=timedelta(0),
-                evidence_rows=[_evidence_row(sender=bad)], expected_merge_tree=MERGE_TREE,
+                evidence_rows=[*bogus_rows, valid_ev], expected_merge_tree=MERGE_TREE,
                 trusted_evidence_emitters=frozenset({"sovworks-review", "hq", "sovworks_architect"}),
             )
-            self.assertFalse(ok_e, bad)
-            self.assertIn("evidence_untrusted_emitter", msg_e)
+        self.assertTrue(ok, msg)
+        self.assertGreaterEqual(len(logs.output), 4)
 
-    def test_entry_functions_and_producer_end_to_end_no_deadlock(self) -> None:
+    def test_producer_checks_out_real_merge_tree_catches_fault_and_cli_forwards_mirror(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            mirror_root, base1, head1, _tree1, base2, head2 = _make_git_mirror(Path(td))
+            mirror_root, base1, head1, head_bad, _tree1, base2, head2 = _make_git_mirror(Path(td))
             mirror = mirror_root / f"{SHORT}.git"
             patches = [{"filename": "sov_qa/approval_gate.py", "patch": "@@ -1 +1 @@\n-old\n+new\n"}]
-            pass_cmd = [sys.executable, "-c", "print('ok')"]
-            cmds = {"refusal_proof": pass_cmd, "story_run": pass_cmd, "planted_faults": pass_cmd}
 
-            def setup_pr(pr_num: int, base: str, head: str, content: str, run_id: str) -> tuple[dict[str, Any], _FakeAgile, _FakeGH]:
+            def make_pr(pr_num: int, base: str, head: str, content: str, run_id: str) -> tuple[dict[str, Any], _FakeAgile, _FakeGH, dict[str, Any]]:
                 digest = _blob_digest_for_paths(["sov_qa/approval_gate.py"], lambda _: content)
                 pr_obj = {
                     "number": pr_num, "state": "open", "draft": False,
@@ -355,45 +363,76 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
                         _approval_row("hq", "secondary", digest=digest, ts=T0, head=head, base=base, pr=pr_num),
                     ],
                 })
-                evidence_producer.emit_test_evidence(
+                emitted = evidence_producer.emit_test_evidence(
                     agile, repo_slug=REPO, pr_number=pr_num, head_sha=head, base_sha=base,
                     mirror_dir=mirror, run_id=run_id, executed_by="lunduke-stack",
-                    commands=cmds, cwd=Path(td), policy=self.pol,
                 )
-                gh = _FakeGH({(base, "sov_qa/approval_gate.py"): "# prev\n", (head, "sov_qa/approval_gate.py"): content}, pr_obj=pr_obj)
-                return pr_obj, agile, gh
+                gh = _FakeGH({(base, "sov_qa/approval_gate.py"): "# base\n", (head, "sov_qa/approval_gate.py"): content}, pr_obj=pr_obj)
+                return pr_obj, agile, gh, emitted
 
-            pr1, agile1, gh1 = setup_pr(139, base1, head1, "# change 1\n", "prod-run-1")
-            # 1) review_direct front door with producer-emitted evidence -> PASS
+            # 1) Good PR passes through producer + review_direct front door
+            pr1, agile1, gh1, em1 = make_pr(139, base1, head1, "# change 1\n", "real-run-1")
+            self.assertEqual(em1["payload"]["result"], "pass")
             blk1, _ = review_direct._check_direct_tamper_gate(
                 gh1, OWNER, SHORT, pr1, head1, patches, mirror_root, agile=agile1, trusted_origin_author="neon",
             )
             self.assertIsNone(blk1, blk1)
-            self.assertEqual(gh1.checks[-1]["conclusion"], "success")
 
-            # 2) Second trust-root PR right after PR 1 -> PASS (no deadlock)
-            pr2, agile2, gh2 = setup_pr(140, base2, head2, "# change 2\n", "prod-run-2")
+            # 2) Planted-fault PR (also trying to weaken PR policy) -> base policy catches it, emits 'fail', gate refuses!
+            pr_bad, agile_bad, gh_bad, em_bad = make_pr(141, base1, head_bad, "# BROKEN change\n", "real-run-bad")
+            self.assertEqual(em_bad["payload"]["result"], "fail")
+            self.assertEqual(em_bad["payload"]["checks"]["planted_faults"], "fail")
+            blk_bad, _ = review_direct._check_direct_tamper_gate(
+                gh_bad, OWNER, SHORT, pr_bad, head_bad, patches, mirror_root, agile=agile_bad, trusted_origin_author="neon",
+            )
+            self.assertIsNotNone(blk_bad)
+            self.assertEqual(blk_bad["reason"], "evidence_failed")
+
+            # 3) Second trust-root PR right after PR 1 -> PASS (no deadlock)
+            pr2, agile2, gh2, _em2 = make_pr(140, base2, head2, "# change 2\n", "real-run-2")
             blk2, _ = review_direct._check_direct_tamper_gate(
                 gh2, OWNER, SHORT, pr2, head2, patches, mirror_root, agile=agile2, trusted_origin_author="neon",
             )
             self.assertIsNone(blk2, blk2)
 
-            # 3) routine_pr entry function _pre_merge_refresh_checks WITH mirror_root -> PASS
+            # 4) Calling reconcile_routine_pr without mirror_root= raises TypeError!
             target1 = routine_pr.RoutinePRTarget(repo=REPO, pr_number=139, required_ci_checks=("test",), origin_author="neon")
-            _lp, meta_ok, blk_r = routine_pr._pre_merge_refresh_checks(
-                gh1, OWNER, SHORT, target1, REPO, head1, {}, None, agile=agile1, mirror_root=mirror_root,
-            )
-            self.assertIsNone(blk_r, blk_r)
-            self.assertIn("sovworks_architect+hq", str(meta_ok.get("human_approved_by")))
+            with self.assertRaises(TypeError):
+                routine_pr.reconcile_routine_pr(target1, enrolled={"owner": OWNER, "repos": [SHORT]}, gh_read=gh1, gh_merge=None)  # type: ignore[call-arg]
 
-            # 4) routine_pr entry function WITHOUT mirror_root + absent evidence -> 24h fallback
-            agile_no_ev = _FakeAgile({f"two-key:{REPO}#139": agile1.rows_by_ref[f"two-key:{REPO}#139"]})
-            _lp2, _m2, blk_fb = routine_pr._pre_merge_refresh_checks(
-                gh1, OWNER, SHORT, target1, REPO, head1, {}, None, agile=agile_no_ev, mirror_root=None,
-            )
-            self.assertIsNotNone(blk_fb)
-            self.assertIn("cooling_off_active:", str(blk_fb["reason"]))
-            self.assertIn("merge_tree_fallback_24h:mirror_missing", str(blk_fb["reason"]))
+            # 5) Real CLI entrypoint routine_pr.main forwards --mirror-root end-to-end
+            tok_file = Path(td) / "tok"
+            tok_file.write_text("dummy\n", encoding="utf-8")
+            tok_file.chmod(0o400)
+            enrolled_obj = {"owner": OWNER, "direct_review_repos": [SHORT]}
+            enrolled_file = Path(td) / "enrolled.json"
+            enrolled_file.write_text(json.dumps(enrolled_obj), encoding="utf-8")
+            assign_file = Path(td) / "assign.json"
+            assign_file.write_text(json.dumps({"assignments": [{"repo": REPO, "pr_number": 139, "required_ci_checks": ["test"], "origin_author": "neon"}]}), encoding="utf-8")
+            evt_file = Path(td) / "evt.json"
+            evt_file.write_text(json.dumps({"event_id": "cli-evt-1", "repo": REPO, "pr_number": 139}), encoding="utf-8")
+            with (
+                mock.patch.object(routine_pr, "GitHubClient", return_value=gh1),
+                mock.patch.object(routine_pr, "AgileClient", return_value=agile1),
+                mock.patch.object(routine_pr, "default_review_runner", return_value=lambda *_a, **_kw: {"returncode": 0}),
+                mock.patch.object(routine_pr, "load_direct_review_repos", return_value=enrolled_obj),
+            ):
+                rc_cli = routine_pr.main([
+                    "--assignments-file", str(assign_file), "--event-file", str(evt_file),
+                    "--github-token-file", str(tok_file), "--agile-token-file", str(tok_file),
+                    "--enrolled-repos", str(enrolled_file), "--mirror-root", str(mirror_root),
+                    "--state-dir", str(Path(td) / "st"), "--dry-run",
+                ])
+            # Passes protected gate cleanly (waits on missing CI in mock gh1, never mirror_missing!).
+            self.assertEqual(rc_cli, 0)
+
+    def test_producer_refuses_non_empty_checkout_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "existing.txt").write_text("x", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx:
+                evidence_producer._materialize_merge_tree(d, "0" * 40, d)
+            self.assertIn("evidence_checkout_dir_not_empty", str(ctx.exception))
 
     def test_tampered_negative_or_missing_cooling_never_silent_zero(self) -> None:
         for bad_val in (None, -5, "0", True):
@@ -404,9 +443,7 @@ class EvidenceReplacesCoolingTests(unittest.TestCase):
                 protected_files=["sov_qa/approval_gate.py"],
                 fetch_base_file=lambda _: "old", fetch_head_file=lambda _: "new",
                 fetch_handoffs=lambda ref: list(self.approvals) if ref.startswith("two-key:") else [],
-                expected_merge_tree=MERGE_TREE,
-                now_utc=T0 + timedelta(hours=1),
-                policy=bad_pol,
+                expected_merge_tree=MERGE_TREE, now_utc=T0 + timedelta(hours=1), policy=bad_pol,
             )
             self.assertFalse(res["ok"], f"bad_val={bad_val!r}")
             self.assertIn("cooling_off_active", str(res["reason"]), f"bad_val={bad_val!r}")

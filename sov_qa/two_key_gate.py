@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable
+
+_LOG = logging.getLogger(__name__)
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -318,7 +321,8 @@ def _parse_evidence_row(
         return "skip", None, None
     sender = str(row.get("sender_id") or "").strip()
     if not sender or sender == pr_author or sender not in trusted_emitters:
-        return "evidence_untrusted_emitter", None, None
+        _LOG.warning("skipping test-evidence row from untrusted sender %r on %s", sender, ref_want)
+        return "skip", None, None
     ts = _parse_server_created_at(row, now_utc)
     if ts is None:
         return "evidence_invalid_server_ts", None, None

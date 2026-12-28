@@ -106,25 +106,25 @@ class TestTimeoutRecoveryAndStaleCI(unittest.TestCase):
             gh_real = _ci_gh(103, [stale_jobs[0], {"name": "test", "conclusion": "failure", "completed_at": "2026-12-16T06:06:15Z", "steps": [{"name": "Run unittest", "conclusion": "failure"}]}])
             # Without a verified sov-qa/policy-gate check, stale CI MUST NOT rerun (fail closed).
             gh_nopg = _ci_gh(107, stale_jobs, checks=no_pg_checks)
-            r_nopg = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_nopg, gh_merge=gh_nopg, state_dir=None)  # type: ignore[arg-type]
+            r_nopg = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_nopg, gh_merge=gh_nopg, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
             self.assertEqual((r_nopg["action"], gh_nopg.reruns), ("ci_failed_routed", []))
-            r_act = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_act, gh_merge=gh_act, state_dir=sd)  # type: ignore[arg-type]
-            r_re1 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=sd)  # type: ignore[arg-type]
-            r_re2 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=sd)  # type: ignore[arg-type]
+            r_act = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_act, gh_merge=gh_act, state_dir=sd, mirror_root=None)  # type: ignore[arg-type]
+            r_re1 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=sd, mirror_root=None)  # type: ignore[arg-type]
+            r_re2 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_ok, gh_merge=gh_ok, state_dir=sd, mirror_root=None)  # type: ignore[arg-type]
             evaluate.return_value = dict(VERDICT, ok=False, reason="revoked", approved_by="")
-            r_rev = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_rev, gh_merge=gh_rev, state_dir=None)  # type: ignore[arg-type]
+            r_rev = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_rev, gh_merge=gh_rev, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
             evaluate.return_value = VERDICT
-            r_real = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_real, gh_merge=gh_real, state_dir=None)  # type: ignore[arg-type]
+            r_real = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_real, gh_merge=gh_real, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
             self.assertEqual((r_act["reason"], gh_act.reruns, r_re1["action"], gh_ok.reruns, r_re2["action"], r_rev["action"], gh_rev.reruns, r_real["action"], gh_real.reruns), ("ci_run_active", [], "ci_rerun_triggered", [101], "ci_failed_routed", "held", [], "ci_failed_routed", []))
             gh_403 = _ci_gh(104, stale_jobs, err=HttpClientError(403, "actions_write_required"))
-            r_403 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, state_dir=None)  # type: ignore[arg-type]
+            r_403 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_403, gh_merge=gh_403, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
             ok_checks = {SHA1: [{"id": 1, "name": "gate-guard", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"}, {"id": 2, "name": "test", "app_id": GITHUB_ACTIONS_APP_ID, "status": "completed", "conclusion": "success"}]}
             gh_pend = StubGitHub(head_sha=SHA1, patches=PROT_PATCH, checks_by_sha=ok_checks)
-            r_pend = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_pend, gh_merge=gh_pend, review_runner=lambda *_a, **_kw: {"returncode": 2, "result": {"reason": "seat_pending_reconciliation", "pending_call_ids": ["c-77"]}}, state_dir=None)  # type: ignore[arg-type]
+            r_pend = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_pend, gh_merge=gh_pend, review_runner=lambda *_a, **_kw: {"returncode": 2, "result": {"reason": "seat_pending_reconciliation", "pending_call_ids": ["c-77"]}}, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
             self.assertEqual((r_403["action"], r_403["reason"], r_pend["action"], r_pend["reason"], r_pend["pending_call_ids"]), ("held", "ci_rerun_refused:403", "waiting", "seat_pending_reconciliation", ["c-77"]))
             # Non-approval gate-guard step failure (e.g. checkout) must NOT rerun; distinct run_id on same SHA MUST rerun
             gh_chk = _ci_gh(105, [{"name": "gate-guard", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z", "steps": [{"name": "Run actions/checkout@v4", "conclusion": "failure"}]}, stale_jobs[1]])
             gh_run2 = _ci_gh(106, [{"name": "gate-guard", "conclusion": "failure", "completed_at": "2026-12-16T06:06:10Z", "steps": [{"name": "Trusted-baseline gate tamper & exact-head approval guard", "conclusion": "failure"}]}, stale_jobs[1]])
-            r_chk = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_chk, gh_merge=gh_chk, state_dir=None)  # type: ignore[arg-type]
-            r_run2 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_run2, gh_merge=gh_run2, state_dir=sd)  # type: ignore[arg-type]
+            r_chk = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_chk, gh_merge=gh_chk, state_dir=None, mirror_root=None)  # type: ignore[arg-type]
+            r_run2 = reconcile_routine_pr(target, agile=mock.Mock(), enrolled=ENROLLED, gh_read=gh_run2, gh_merge=gh_run2, state_dir=sd, mirror_root=None)  # type: ignore[arg-type]
             self.assertEqual((r_chk["action"], gh_chk.reruns, r_run2["action"], gh_run2.reruns), ("ci_failed_routed", [], "ci_rerun_triggered", [106]))

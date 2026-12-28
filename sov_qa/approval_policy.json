@@ -33,6 +33,26 @@
       "story_run",
       "planted_faults"
     ],
+    "scenario_commands": {
+      "refusal_proof": [
+        "python3",
+        "-m",
+        "unittest",
+        "tests/test_approval_gate.py"
+      ],
+      "story_run": [
+        "python3",
+        "-m",
+        "unittest",
+        "tests/test_v3_wiring_and_gates.py"
+      ],
+      "planted_faults": [
+        "python3",
+        "-m",
+        "unittest",
+        "tests/test_two_key_gate.py"
+      ]
+    },
     "max_age_hours": 168,
     "max_age_reason": "Matches weekly sprint cadence; any base-branch advance already invalidates evidence via base_sha binding."
   },
