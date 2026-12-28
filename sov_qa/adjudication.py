@@ -487,18 +487,61 @@ def _has_newer_dissent_on_head(prev: dict[str, Any], head_sha: str) -> bool:
     return False
 
 
+def _resolve_author_family(prev: dict[str, Any], parsed: dict[str, Any]) -> tuple[str, str | None]:
+    author_fam = str(parsed.get("author_family") or "").strip().lower()
+    binding_fam = str(((prev.get("seat_recovery") or {}).get("binding") or {}).get("author_family") or "").strip().lower()
+    if binding_fam and author_fam and author_fam != binding_fam:
+        return "", "author_family_mismatch"
+    resolved = author_fam or binding_fam
+    return (resolved, None) if resolved in CANONICAL_FAMILIES else ("", "author_family_missing")
+
+
+def _check_one_dissent_fields(
+    rec: Any, *, author_fam: str, parsed: dict[str, Any], seen_ids: set[str],
+) -> tuple[str, str, list[Any], str | None]:
+    if not isinstance(rec, dict):
+        return "", "", [], "paired_dissent_invalid"
+    cid = str(rec.get("call_id") or "").strip()
+    fam = str(rec.get("family") or "").strip().lower()
+    verdict = str(rec.get("verdict") or "").strip().upper()
+    r_sha = str(rec.get("head_sha") or "").strip().lower()
+    r_findings = rec.get("findings")
+    if not cid or cid in seen_ids:
+        return "", "", [], "paired_dissent_call_id_invalid"
+    if fam not in CANONICAL_FAMILIES or verdict not in VALID_VERDICTS or not isinstance(r_findings, list):
+        return "", "", [], "paired_dissent_invalid"
+    if fam == author_fam:
+        return "", "", [], "paired_dissents_builder_family"
+    if verdict == "CHANGES_REQUESTED" and not r_findings:
+        return "", "", [], "paired_dissent_findings_required"
+    if r_sha == parsed["head_sha"]:
+        return "", "", [], "newer_dissent_on_head"
+    return (cid, fam, r_findings, None) if r_sha == parsed["parent_sha"] else ("", "", [], "paired_dissent_head_mismatch")
+
+
+def _validate_one_paired_dissent(
+    rec: Any, *, author_fam: str, parsed: dict[str, Any], seen_ids: set[str], verify_call_fn,
+) -> tuple[str, str, list[str], str | None]:
+    cid, fam, r_findings, err = _check_one_dissent_fields(rec, author_fam=author_fam, parsed=parsed, seen_ids=seen_ids)
+    if err is not None:
+        return "", "", [], err
+    if verify_call_fn is None:
+        return "", "", [], "paired_dissent_verifier_missing"
+    ok_call, call_err = verify_call_fn(rec)
+    if not ok_call:
+        return "", "", [], f"paired_dissent_call_unverified:{call_err}"
+    clean = [f for f in r_findings if isinstance(f, str) and f.strip()]
+    return (cid, fam, clean, None) if len(clean) == len(r_findings) else ("", "", [], "paired_dissent_finding_invalid")
+
+
 def _verify_paired_dissents(
     prev: dict[str, Any], parsed: dict[str, Any], *, verify_call_fn=None,
 ) -> tuple[list[str], str | None]:
     if _has_newer_dissent_on_head(prev, parsed["head_sha"]):
         return [], "newer_dissent_on_head"
-    author_fam = str(parsed.get("author_family") or "").strip().lower()
-    binding_fam = str(((prev.get("seat_recovery") or {}).get("binding") or {}).get("author_family") or "").strip().lower()
-    if binding_fam and author_fam and author_fam != binding_fam:
-        return [], "author_family_mismatch"
-    author_fam = author_fam or binding_fam
-    if author_fam not in CANONICAL_FAMILIES:
-        return [], "author_family_missing"
+    author_fam, fam_err = _resolve_author_family(prev, parsed)
+    if fam_err is not None:
+        return [], fam_err
     dissents = parsed.get("paired_dissents")
     if not isinstance(dissents, list) or len(dissents) < 2:
         return [], "paired_dissents_insufficient"
@@ -506,76 +549,40 @@ def _verify_paired_dissents(
     families: set[str] = set()
     all_findings: list[str] = []
     for rec in dissents:
-        if not isinstance(rec, dict):
-            return [], "paired_dissent_invalid"
-        cid = str(rec.get("call_id") or "").strip()
-        fam = str(rec.get("family") or "").strip().lower()
-        verdict = str(rec.get("verdict") or "").strip().upper()
-        r_sha = str(rec.get("head_sha") or "").strip().lower()
-        r_findings = rec.get("findings")
-        if not cid or cid in seen_ids:
-            return [], "paired_dissent_call_id_invalid"
-        if fam not in CANONICAL_FAMILIES or verdict not in VALID_VERDICTS or not isinstance(r_findings, list):
-            return [], "paired_dissent_invalid"
-        if fam == author_fam:
-            return [], "paired_dissents_builder_family"
-        if verdict == "CHANGES_REQUESTED" and not r_findings:
-            return [], "paired_dissent_findings_required"
-        if r_sha == parsed["head_sha"]:
-            return [], "newer_dissent_on_head"
-        if r_sha != parsed["parent_sha"]:
-            return [], "paired_dissent_head_mismatch"
-        if verify_call_fn is None:
-            return [], "paired_dissent_verifier_missing"
-        ok_call, call_err = verify_call_fn(rec)
-        if not ok_call:
-            return [], f"paired_dissent_call_unverified:{call_err}"
+        cid, fam, clean, err = _validate_one_paired_dissent(rec, author_fam=author_fam, parsed=parsed, seen_ids=seen_ids, verify_call_fn=verify_call_fn)
+        if err is not None:
+            return [], err
         seen_ids.add(cid)
         families.add(fam)
-        for f in r_findings:
-            if not isinstance(f, str) or not f.strip():
-                return [], "paired_dissent_finding_invalid"
-            all_findings.append(f)
-    if len(families) < 2:
-        return [], "paired_dissents_same_family"
-    return all_findings, None
+        all_findings.extend(clean)
+    return (all_findings, None) if len(families) >= 2 else ([], "paired_dissents_same_family")
+
+
+def _verify_changed_paths(mirror_dir: Path, from_sha: str, to_sha: str, allowed: set[str]) -> str | None:
+    diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{from_sha}..{to_sha}")
+    if diff_p.returncode != 0:
+        return "repair_diff_unavailable"
+    changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
+    if not changed:
+        return "repair_diff_empty"
+    unrelated = [p for p in changed if p not in allowed]
+    return f"unrelated_repair_path:{unrelated[0]}" if unrelated else None
 
 
 def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
-    prior_sha = parsed["expected_prior_round_sha"]
-    head_sha = parsed["head_sha"]
+    prior_sha, head_sha = parsed["expected_prior_round_sha"], parsed["head_sha"]
     if _is_seat_recovery_hold(prev):
         raw_allowed = parsed.get("allowed_repair_paths")
         allowed = {str(p).strip() for p in raw_allowed if isinstance(p, str) and p.strip()} if isinstance(raw_allowed, list) else set()
         if not allowed:
             return "allowed_repair_paths_missing"
         anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, parsed["parent_sha"])
-        if anc.returncode != 0:
-            return "prior_round_not_ancestor"
-        diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{parsed['parent_sha']}..{head_sha}")
-        if diff_p.returncode != 0:
-            return "repair_diff_unavailable"
-        changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
-        if not changed:
-            return "repair_diff_empty"
-        unrelated = [p for p in changed if p not in allowed]
-        return f"unrelated_repair_path:{unrelated[0]}" if unrelated else None
+        return "prior_round_not_ancestor" if anc.returncode != 0 else _verify_changed_paths(mirror_dir, parsed["parent_sha"], head_sha, allowed)
     anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha)
     if anc.returncode != 0:
         return "prior_round_not_ancestor"
     policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
-    if not policy_paths:
-        return "prior_policy_paths_missing"
-    diff_p = _git_mirror(mirror_dir, "diff", "--name-only", f"{prior_sha}..{head_sha}")
-    if diff_p.returncode != 0:
-        return "repair_diff_unavailable"
-    changed = [line.strip() for line in diff_p.stdout.splitlines() if line.strip()]
-    if not changed:
-        return "repair_diff_empty"
-    unrelated = [p for p in changed if p not in policy_paths]
-    if unrelated:
-        return f"unrelated_repair_path:{unrelated[0]}"
-    return None
+    return "prior_policy_paths_missing" if not policy_paths else _verify_changed_paths(mirror_dir, prior_sha, head_sha, policy_paths)
 
 
 def _one_covered_fp(item: Any) -> tuple[str, str | None]:
@@ -602,21 +609,21 @@ def _extract_covered_fps(resolved_items: list[Any]) -> tuple[set[str], str | Non
     return covered, None
 
 
-def _verify_findings_resolved(
-    prev: dict[str, Any], resolved_items: list[Any], receipt_fps: list[str],
-    *, extra_findings: list[str] | None = None,
-) -> tuple[list[str], str | None]:
+def _collect_prior_findings(prev: dict[str, Any], extra_findings: list[str] | None) -> list[str]:
     dissent = prev.get("dissent_history") or []
     last_entry = dissent[-1] if dissent and isinstance(dissent[-1], dict) else {}
     last_findings = list(last_entry.get("findings") or prev.get("findings") or [])
     if not last_findings and _is_seat_recovery_hold(prev):
         dec = prev.get("architect_decision") or {}
-        last_findings = [
-            f for f in (dec.get("findings") or [])
-            if isinstance(f, str) and not (f.startswith("Seat ") and "infra/routing fault:" in f)
-        ]
-    if extra_findings:
-        last_findings = [*last_findings, *extra_findings]
+        last_findings = [f for f in (dec.get("findings") or []) if isinstance(f, str) and not (f.startswith("Seat ") and "infra/routing fault:" in f)]
+    return [*last_findings, *(extra_findings or [])]
+
+
+def _verify_findings_resolved(
+    prev: dict[str, Any], resolved_items: list[Any], receipt_fps: list[str],
+    *, extra_findings: list[str] | None = None,
+) -> tuple[list[str], str | None]:
+    last_findings = _collect_prior_findings(prev, extra_findings)
     if not last_findings:
         return [], "prior_findings_absent"
     expected = list(dict.fromkeys(_finding_fingerprint(f) for f in last_findings))
@@ -670,6 +677,22 @@ def _resolve_origin_author(prev: dict[str, Any], pr: dict[str, Any] | None, trus
     return resolve_actual_author_principal(pr_login, trusted_origin_author=trusted)
 
 
+def _check_hold_refs(prev: dict[str, Any], dec: dict[str, Any], reason: str, parsed: dict[str, Any]) -> str | None:
+    if "reserved_at" in prev:
+        return "review_in_progress"
+    if reason == "seat_recovery_exhausted":
+        dec_head = str(dec.get("head_sha") or "").strip().lower()
+        if not dec_head or dec_head != parsed["expected_prior_round_sha"]:
+            return "prior_round_sha_mismatch"
+        in_prog = str(prev.get("in_progress_head_sha") or "").strip().lower()
+        return "review_in_progress" if (in_prog and in_prog != parsed["expected_prior_round_sha"]) else None
+    if "in_progress_head_sha" in prev:
+        return "review_in_progress"
+    if str(prev.get("last_reviewed_sha") or "").strip().lower() != parsed["expected_prior_round_sha"]:
+        return "prior_round_sha_mismatch"
+    return "parent_prior_sha_mismatch" if parsed["parent_sha"] != parsed["expected_prior_round_sha"] else None
+
+
 def _check_replay_or_hold(
     prev: dict[str, Any], parsed: dict[str, Any], *, pr: dict[str, Any] | None = None, trusted_origin_author: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -682,24 +705,10 @@ def _check_replay_or_hold(
         return None, f"ledger_status_ineligible:{prev.get('status')}"
     dec = prev.get("architect_decision")
     reason = dec.get("reason") if isinstance(dec, dict) else None
-    if reason not in {"round_2_needs_more_work", "seat_recovery_exhausted"}:
+    if not isinstance(dec, dict) or reason not in {"round_2_needs_more_work", "seat_recovery_exhausted"}:
         return None, f"ledger_hold_ineligible:{reason}"
-    if "reserved_at" in prev:
-        return None, "review_in_progress"
-    if reason == "seat_recovery_exhausted":
-        dec_head = str((dec or {}).get("head_sha") or "").strip().lower()
-        if not dec_head or dec_head != parsed["expected_prior_round_sha"]:
-            return None, "prior_round_sha_mismatch"
-        in_prog = str(prev.get("in_progress_head_sha") or "").strip().lower()
-        if in_prog and in_prog != parsed["expected_prior_round_sha"]:
-            return None, "review_in_progress"
-    else:
-        if "in_progress_head_sha" in prev:
-            return None, "review_in_progress"
-        if str(prev.get("last_reviewed_sha") or "").strip().lower() != parsed["expected_prior_round_sha"]:
-            return None, "prior_round_sha_mismatch"
-        if parsed["parent_sha"] != parsed["expected_prior_round_sha"]:
-            return None, "parent_prior_sha_mismatch"
+    if (ref_err := _check_hold_refs(prev, dec, str(reason), parsed)) is not None:
+        return None, ref_err
     origin = _resolve_origin_author(prev, pr, trusted_origin_author)
     if not origin:
         return None, "author_identity_missing"
@@ -956,44 +965,45 @@ def _load_enrolled_repos(path: str | Path) -> dict[str, Any]:
     raise ValueError("invalid_enrolled_repos")
 
 
-def _make_agent_call_verifier(agent_url: str, agent_token: str):
-    """Return a read-only sov-agent /v1/calls/{id} verifier bound to call_id, family, verdict, and head_sha."""
+def _check_verdict_answer(answer: str, rec: dict[str, Any]) -> str | None:
+    try:
+        obj = json.loads(answer[answer.index("{") : answer.rindex("}") + 1])
+    except ValueError:
+        return "verdict_json_missing"
+    if str(obj.get("head_sha") or "").strip().lower() != str(rec["head_sha"]).strip().lower():
+        return "verdict_head_mismatch"
+    if str(obj.get("verdict") or "").strip().upper() != str(rec["verdict"]).strip().upper():
+        return "verdict_mismatch"
+    raw_findings = obj.get("findings") if isinstance(obj.get("findings"), list) else obj.get("regressions_or_blockers")
+    if not isinstance(raw_findings, list):
+        return "verdict_findings_missing"
+    actual_norm = {_norm_finding(f) for f in raw_findings if isinstance(f, str) and f.strip()}
+    submitted_norm = {_norm_finding(f) for f in (rec.get("findings") or []) if isinstance(f, str) and f.strip()}
+    return None if actual_norm == submitted_norm else "findings_mismatch"
+
+
+def _verify_one_agent_call(base: str, agent_token: str, rec: dict[str, Any]) -> tuple[bool, str]:
     import urllib.error
     import urllib.request
 
+    req = urllib.request.Request(f"{base}/v1/calls/{rec['call_id']}", headers={"Authorization": f"Bearer {agent_token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        return False, f"lookup_failed:{type(exc).__name__}"
+    if str(data.get("id") or "") != rec["call_id"] or data.get("state") != "done":
+        return False, "call_not_completed"
+    if str(data.get("family") or "").strip().lower() != str(rec["family"]).strip().lower():
+        return False, "family_mismatch"
+    ans_err = _check_verdict_answer(str(data.get("answer") or ""), rec)
+    return (ans_err is None, ans_err or "")
+
+
+def _make_agent_call_verifier(agent_url: str, agent_token: str):
+    """Return a read-only sov-agent /v1/calls/{id} verifier bound to call_id, family, verdict, head_sha, and findings."""
     base = agent_url.rstrip("/")
-
-    def _verify(rec: dict[str, Any]) -> tuple[bool, str]:
-        req = urllib.request.Request(f"{base}/v1/calls/{rec['call_id']}", headers={"Authorization": f"Bearer {agent_token}"})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
-            return False, f"lookup_failed:{type(exc).__name__}"
-        if str(data.get("id") or "") != rec["call_id"] or data.get("state") != "done":
-            return False, "call_not_completed"
-        if str(data.get("family") or "").strip().lower() != str(rec["family"]).strip().lower():
-            return False, "family_mismatch"
-        ans = str(data.get("answer") or "")
-        try:
-            start = ans.index("{")
-            obj = json.loads(ans[start : ans.rindex("}") + 1])
-        except ValueError:
-            return False, "verdict_json_missing"
-        if str(obj.get("head_sha") or "").strip().lower() != str(rec["head_sha"]).strip().lower():
-            return False, "verdict_head_mismatch"
-        if str(obj.get("verdict") or "").strip().upper() != str(rec["verdict"]).strip().upper():
-            return False, "verdict_mismatch"
-        raw_findings = obj.get("findings") if isinstance(obj.get("findings"), list) else obj.get("regressions_or_blockers")
-        if not isinstance(raw_findings, list):
-            return False, "verdict_findings_missing"
-        actual_norm = {_norm_finding(f) for f in raw_findings if isinstance(f, str) and f.strip()}
-        submitted_norm = {_norm_finding(f) for f in (rec.get("findings") or []) if isinstance(f, str) and f.strip()}
-        if actual_norm != submitted_norm:
-            return False, "findings_mismatch"
-        return True, ""
-
-    return _verify
+    return lambda rec: _verify_one_agent_call(base, agent_token, rec)
 
 
 def main(argv: list[str] | None = None) -> int:
