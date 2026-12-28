@@ -1,13 +1,10 @@
-"""Shared author provenance: builder SQLite+patch binding, plus Architect-accepted handmade-no-run record."""
+"""Shared author provenance: builder attestation+patch binding, plus Architect-accepted handmade-no-run record."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
-import sqlite3
 import sys
 from collections.abc import Iterable
-from pathlib import Path
 from typing import Any
 
 from .two_key_gate import BOT_SUBMITTER_LOGINS, GITHUB_LOGIN_TO_PRINCIPAL
@@ -19,7 +16,6 @@ AUTHOR_RECORD_RECIPIENT = "sovworks-review"
 ALLOWED_BUILDER_SENDERS = frozenset({"sovworks-author"})
 ALLOWED_HANDMADE_ACCEPTERS = frozenset({"sovworks_architect"})
 NON_BUILD_CALLERS = frozenset({"sovworks-review"})
-DEFAULT_AGENT_LEDGER_PATH = "/var/lib/sovworks/agent/ledger.sqlite"
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -60,55 +56,52 @@ def record_author_provenance(
     )
 
 
-def _check_artifact_patch(con: sqlite3.Connection, call_id: str, expected_patch_sha: str) -> str:
-    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    if "run_workspace_artifacts" not in tables:
-        return "author_run_artifact_missing"
-    row = con.execute("SELECT patch_sha256, patch FROM run_workspace_artifacts WHERE run_id = ?", (call_id,)).fetchone()
-    if row is None:
-        return "author_run_artifact_missing"
-    stored_sha = str(row[0] or "").strip().lower()
-    actual_sha = stored_sha if _HEX64_RE.fullmatch(stored_sha) else (
-        hashlib.sha256(str(row[1]).encode("utf-8")).hexdigest() if isinstance(row[1], str) and row[1] else ""
-    )
-    if not actual_sha:
-        return "author_run_artifact_missing"
-    return "" if actual_sha == expected_patch_sha else "author_run_patch_mismatch"
+def _strip_field(val: Any) -> str:
+    return str(val or "").strip()
 
 
-def _lookup_agent_run(
-    agent_ledger_path: str | Path, call_id: str, repo_slug: str, expected_patch_sha: str,
+def _validate_attestation_fields(
+    att: dict[str, Any], call_id: str, repo_slug: str, expected_patch_sha: str,
 ) -> tuple[dict[str, str] | None, str]:
-    path = Path(agent_ledger_path)
-    if not path.is_file():
-        return None, "author_run_ledger_unavailable"
-    try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
-        try:
-            row = con.execute("SELECT id, caller, family, lane_key, state, target_repo FROM runs WHERE id = ?", (call_id,)).fetchone()
-            art_err = _check_artifact_patch(con, call_id, expected_patch_sha) if row is not None else ""
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None, "author_run_ledger_unavailable"
-    if row is None:
-        return None, "author_run_not_found"
-    run_id, caller, family, lane_key, state, target_repo = (str(x or "").strip() for x in row)
+    run_id = _strip_field(att.get("id"))
+    caller = _strip_field(att.get("caller"))
+    family = _strip_field(att.get("family"))
+    lane_key = _strip_field(att.get("lane") or att.get("lane_key"))
+    state = _strip_field(att.get("state"))
+    target_repo = _strip_field(att.get("target_repo"))
+    patch_sha = _strip_field(att.get("patch_sha256") or att.get("workspace_patch_sha256")).lower()
     if state.lower() != "done":
         return None, f"author_run_not_done:{state}"
     if caller.casefold() in NON_BUILD_CALLERS:
         return None, "author_run_not_a_build"
     if target_repo and target_repo not in (repo_slug, repo_slug.split("/", 1)[-1]):
         return None, "author_run_repo_mismatch"
-    if art_err:
-        return None, art_err
+    if not _HEX64_RE.fullmatch(patch_sha):
+        return None, "author_run_artifact_missing"
+    if patch_sha != expected_patch_sha:
+        return None, "author_run_patch_mismatch"
     actual_lane = family or lane_key
     if not caller or not actual_lane:
         return None, "author_run_missing_provenance"
     return {
-        "call_id": run_id, "origin_principal": GITHUB_LOGIN_TO_PRINCIPAL.get(caller.casefold(), caller),
+        "call_id": run_id or call_id,
+        "origin_principal": GITHUB_LOGIN_TO_PRINCIPAL.get(caller.casefold(), caller),
         "lane": actual_lane, "family": family, "lane_key": lane_key,
     }, ""
+
+
+def _lookup_agent_run(
+    agent: Any, call_id: str, repo_slug: str, expected_patch_sha: str,
+) -> tuple[dict[str, str] | None, str]:
+    if agent is None or not hasattr(agent, "get_attestation"):
+        return None, "author_run_ledger_unavailable"
+    try:
+        att = agent.get_attestation(call_id)
+    except Exception:  # noqa: BLE001 - fail closed when attestation endpoint cannot be queried
+        return None, "author_run_ledger_unavailable"
+    if not isinstance(att, dict) or not att:
+        return None, "author_run_not_found"
+    return _validate_attestation_fields(att, call_id, repo_slug, expected_patch_sha)
 
 
 def _parse_builder_payload(raw_body: Any, repo_slug: str, pr_number: int, head_sha: str) -> tuple[dict[str, str] | None, str]:
@@ -170,29 +163,37 @@ def _has_architect_handmade_accept(rows: Iterable[dict[str, Any]], *, repo_slug:
     return False
 
 
+def _classify_author_row(
+    row: dict[str, Any], repo_slug: str, pr_number: int, clean_sha: str, ref_id: str,
+) -> tuple[str, dict[str, str] | None, str]:
+    sender = row.get("sender_id")
+    if not isinstance(sender, str) or sender not in ALLOWED_BUILDER_SENDERS:
+        hm = _parse_handmade_row(row, repo_slug, pr_number, clean_sha)
+        if hm is not None:
+            return "handmade", hm, ""
+        print(f"author_record_foreign_sender_ignored:{repo_slug}#{pr_number}:{sender!r}", file=sys.stderr)
+        return "skip", None, ""
+    if row.get("recipient") != AUTHOR_RECORD_RECIPIENT or row.get("ref_id") != ref_id:
+        return "err", None, "author_record_envelope_mismatch"
+    rec, err = _parse_builder_payload(row.get("body"), repo_slug, pr_number, clean_sha)
+    return ("builder", rec, "") if rec is not None else ("err", None, err)
+
+
 def _collect_builder_records(rows: Iterable[dict[str, Any]], repo_slug: str, pr_number: int, clean_sha: str) -> tuple[list[dict[str, str]], list[dict[str, str]], str]:
     ref_id = author_record_ref_id(repo_slug, pr_number)
-    matched, handmade, last_err = [], [], "author_record_missing"
+    matched: list[dict[str, str]] = []
+    handmade: list[dict[str, str]] = []
+    last_err = "author_record_missing"
     for row in rows:
         if not isinstance(row, dict):
             continue
-        sender = row.get("sender_id")
-        if not isinstance(sender, str) or sender not in ALLOWED_BUILDER_SENDERS:
-            hm = _parse_handmade_row(row, repo_slug, pr_number, clean_sha)
-            if hm is not None:
-                handmade.append(hm)
-            else:
-                print(f"author_record_foreign_sender_ignored:{repo_slug}#{pr_number}:{sender!r}", file=sys.stderr)
-            continue
-        if row.get("recipient") != AUTHOR_RECORD_RECIPIENT or row.get("ref_id") != ref_id:
-            last_err = "author_record_envelope_mismatch"
-            continue
-        rec, err = _parse_builder_payload(row.get("body"), repo_slug, pr_number, clean_sha)
-        if rec is None:
-            if err != "author_record_head_sha_mismatch" or last_err == "author_record_missing":
-                last_err = err
-            continue
-        matched.append(rec)
+        kind, payload, err = _classify_author_row(row, repo_slug, pr_number, clean_sha, ref_id)
+        if kind == "builder" and payload is not None:
+            matched.append(payload)
+        elif kind == "handmade" and payload is not None:
+            handmade.append(payload)
+        elif kind == "err" and (err != "author_record_head_sha_mismatch" or last_err == "author_record_missing"):
+            last_err = err
     return matched, handmade, last_err
 
 
@@ -202,26 +203,36 @@ def _unique_builder_record(matched: list[dict[str, str]]) -> dict[str, str] | No
     return None if any((o["call_id"], o["lane"], o["patch_sha256"]) != key for o in matched[1:]) else first
 
 
+def _verify_builder_match(
+    matched: list[dict[str, str]], *, repo_slug: str, agent: Any,
+) -> tuple[dict[str, str] | None, str]:
+    first = _unique_builder_record(matched)
+    if first is None:
+        return None, "author_record_conflict"
+    run_info, run_err = _lookup_agent_run(agent, first["call_id"], repo_slug, first["patch_sha256"])
+    if run_info is None:
+        return None, run_err
+    allowed_lanes = {run_info["family"].casefold(), run_info["lane_key"].casefold(), run_info["lane"].casefold()}
+    if first["lane"].casefold() not in allowed_lanes:
+        return None, "author_record_lane_mismatch"
+    return {
+        "principal": run_info["origin_principal"], "sender_id": "sovworks-author",
+        "call_id": run_info["call_id"], "lane": run_info["lane"],
+        "head_sha": first["head_sha"], "patch_sha256": first["patch_sha256"],
+    }, ""
+
+
 def extract_verified_author_record(
     rows: Iterable[dict[str, Any]], *, repo_slug: str, pr_number: int, head_sha: str,
-    agent_ledger_path: str | Path | None = None, accept_rows: Iterable[dict[str, Any]] | None = None,
+    agent: Any = None, accept_rows: Iterable[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, str] | None, str]:
-    """Verify builder record (call_id + lane + patch_sha256) OR Architect-accepted handmade-no-run record."""
+    """Verify builder record via sov-agent attestation endpoint OR Architect-accepted handmade-no-run record."""
     clean_sha = str(head_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(clean_sha):
         return None, "author_record_invalid_head_sha"
     matched, handmade, last_err = _collect_builder_records(rows, repo_slug, pr_number, clean_sha)
     if matched:
-        first = _unique_builder_record(matched)
-        if first is None:
-            return None, "author_record_conflict"
-        ledger_path = DEFAULT_AGENT_LEDGER_PATH if agent_ledger_path is None else agent_ledger_path
-        run_info, run_err = _lookup_agent_run(ledger_path, first["call_id"], repo_slug, first["patch_sha256"])
-        if run_info is None:
-            return None, run_err
-        if first["lane"].casefold() not in {run_info["family"].casefold(), run_info["lane_key"].casefold(), run_info["lane"].casefold()}:
-            return None, "author_record_lane_mismatch"
-        return {"principal": run_info["origin_principal"], "sender_id": "sovworks-author", "call_id": run_info["call_id"], "lane": run_info["lane"], "head_sha": first["head_sha"], "patch_sha256": first["patch_sha256"]}, ""
+        return _verify_builder_match(matched, repo_slug=repo_slug, agent=agent)
     if len(handmade) == 1:
         maker = handmade[0]["sender_id"]
         if accept_rows is not None and _has_architect_handmade_accept(accept_rows, repo_slug=repo_slug, pr_number=pr_number, head_sha=clean_sha, maker=maker):
@@ -248,7 +259,7 @@ def _check_caller_confirmation(principal: str, caller_origin: str) -> str:
 def resolve_verified_author_principal(
     *, github_login: str, repo_slug: str, pr_number: int, head_sha: str,
     author_rows: Iterable[dict[str, Any]] | None = None, caller_origin: str = "",
-    agent_ledger_path: str | Path | None = None, accept_rows: Iterable[dict[str, Any]] | None = None,
+    agent: Any = None, accept_rows: Iterable[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Resolve non-bot author principal from verified builder/handmade record or mapped GitHub login."""
     mapped_login = _map_non_bot_login(github_login)
@@ -258,7 +269,7 @@ def resolve_verified_author_principal(
     if author_rows is not None:
         rec, rec_err = extract_verified_author_record(
             author_rows, repo_slug=repo_slug, pr_number=pr_number, head_sha=head_sha,
-            agent_ledger_path=agent_ledger_path, accept_rows=accept_rows,
+            agent=agent, accept_rows=accept_rows,
         )
         if rec_err == "author_record_conflict":
             return "", "author_record_conflict"

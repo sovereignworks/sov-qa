@@ -370,6 +370,41 @@ def _checkout_author_worktree(
     return work, base_sha, main_base_sha, run_base_sha
 
 
+def _publish_author_record_step(
+    agile: AgileClient | None,
+    *,
+    full_repo: str,
+    story_id: str,
+    pr_number: int | None,
+    commit_sha: str,
+    call_id: str,
+    run: dict,
+    patch_sha: str,
+) -> dict | None:
+    if agile is None or pr_number is None:
+        return None
+    actual_lane = str(run.get("family") or run.get("lane_key") or "").strip()
+    if not call_id or not actual_lane:
+        return {
+            "ok": False, "repo": full_repo, "story_id": story_id, "pr_number": pr_number,
+            "commit_sha": commit_sha, "call_id": call_id, "reason": "author_record_missing_run_provenance",
+            "recoverable": True, "stop_automatic_calls": True,
+        }
+    try:
+        record_author_provenance(
+            agile, repo_slug=full_repo, pr_number=pr_number,
+            head_sha=commit_sha, call_id=call_id, lane=actual_lane,
+            story_id=story_id, patch_sha256=patch_sha,
+        )
+    except Exception as exc:  # noqa: BLE001 - leave PR intact in recoverable hold, never open another PR
+        return {
+            "ok": False, "repo": full_repo, "story_id": story_id, "pr_number": pr_number,
+            "commit_sha": commit_sha, "call_id": call_id, "reason": "author_record_publish_failed",
+            "error": f"{type(exc).__name__}:{exc}", "recoverable": True, "stop_automatic_calls": True,
+        }
+    return None
+
+
 def author_story(
     story: dict,
     *,
@@ -498,26 +533,11 @@ def author_story(
             pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
             pr_number, pr_url = int(pr["number"]), str(pr.get("html_url") or "")
 
-        if agile is not None and pr_number is not None:
-            actual_lane = str(run.get("family") or run.get("lane_key") or "").strip()
-            if not call_id or not actual_lane:
-                return {
-                    "ok": False, "repo": full_repo, "story_id": story_id, "pr_number": pr_number,
-                    "commit_sha": commit_sha, "call_id": call_id, "reason": "author_record_missing_run_provenance",
-                    "recoverable": True, "stop_automatic_calls": True,
-                }
-            try:
-                record_author_provenance(
-                    agile, repo_slug=full_repo, pr_number=pr_number,
-                    head_sha=commit_sha, call_id=call_id, lane=actual_lane,
-                    story_id=story_id, patch_sha256=patch_sha,
-                )
-            except Exception as exc:  # noqa: BLE001 - leave PR intact in recoverable hold, never open another PR
-                return {
-                    "ok": False, "repo": full_repo, "story_id": story_id, "pr_number": pr_number,
-                    "commit_sha": commit_sha, "call_id": call_id, "reason": "author_record_publish_failed",
-                    "error": f"{type(exc).__name__}:{exc}", "recoverable": True, "stop_automatic_calls": True,
-                }
+        if (pub_err := _publish_author_record_step(
+            agile, full_repo=full_repo, story_id=story_id, pr_number=pr_number,
+            commit_sha=commit_sha, call_id=call_id, run=run, patch_sha=patch_sha,
+        )) is not None:
+            return pub_err
 
         review_req = _record_agile_post_author(
             agile, story, commit_sha=commit_sha, patch_sha=patch_sha, brief_out=brief_out, advisory_warnings=advisory_warnings,

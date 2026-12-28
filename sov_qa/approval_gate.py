@@ -9,7 +9,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .author_record import author_record_ref_id, handmade_accept_ref_id, resolve_verified_author_principal
+from .author_record import (
+    author_record_ref_id,
+    handmade_accept_ref_id,
+    resolve_verified_author_principal,
+)
 from .two_key_gate import (
     DEFAULT_PRIMARY_DECIDERS,
     DEFAULT_SECONDARY_DECIDERS,
@@ -465,7 +469,7 @@ def evaluate_v3_policy_gate(
     fetch_head_file: Callable[[str], str | None],
     fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
     trusted_origin_author: str = "",
-    agent_ledger_path: str | Path | None = None,
+    agent: Any = None,
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -497,7 +501,7 @@ def evaluate_v3_policy_gate(
     verified_author, auth_err = resolve_verified_author_principal(
         github_login=pr_author_id, repo_slug=repo_slug, pr_number=pr_number,
         head_sha=head_sha, author_rows=author_rows, caller_origin=trusted_origin_author,
-        agent_ledger_path=agent_ledger_path, accept_rows=accept_rows,
+        agent=agent, accept_rows=accept_rows,
     )
     if not verified_author:
         return {**base_out, "ok": False, "reason": auth_err, "approved_by": ""}
