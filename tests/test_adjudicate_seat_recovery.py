@@ -301,3 +301,63 @@ class SeatRecoveryAdjudicationTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_dissent_history_does_not_suppress_architect_decision_finding(self) -> None:
+        earlier = "Earlier finding in dissent history."
+        lp = self._base_ledger(
+            "l_hist_union.json",
+            dissent_history=[{"head_sha": self.shas["expected_prior_round_sha"], "findings": [earlier]}],
+        )
+        # Receipt omits self.old_finding from architect_decision.findings
+        omitted_fps = [_finding_fingerprint(earlier), _finding_fingerprint(self.f_openai), _finding_fingerprint(self.f_xai)]
+        disp, agile = self._disp_and_agile(fps=omitted_fps)
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas), agile=agile, ledger_path=lp, mirror_root=self.root,
+            verify_call_fn=lambda _rec: (True, ""),
+        )
+        self.assertEqual((res["ok"], res["reason"]), (False, "handoff_receipt_findings_mismatch"))
+
+    def test_seat_recovery_enforces_existing_ledger_policy_paths(self) -> None:
+        lp = self._base_ledger("l_pol_paths.json", policy_paths=["other.py"])
+        disp, agile = self._disp_and_agile(allowed_paths=["tools/runner.py"])
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
+            enrolled=self.enrolled, gh=_FakeGH(self.shas), agile=agile, ledger_path=lp, mirror_root=self.root,
+            verify_call_fn=lambda _rec: (True, ""),
+        )
+        self.assertEqual((res["ok"], res["reason"]), (False, "unrelated_repair_path:tools/runner.py"))
+
+    def test_round_two_hold_does_not_claim_verified_calls_without_verifier(self) -> None:
+        r2_entry: dict[str, Any] = {
+            "task_key": "sovereignworks/sov-qa#141",
+            "pr_key": "sovereignworks/sov-qa#141",
+            "status": "awaiting_architect_decision",
+            "author_login": "neon",
+            "last_reviewed_sha": self.shas["expected_prior_round_sha"],
+            "policy_paths": ["tools/runner.py"],
+            "dissent_history": [{"head_sha": self.shas["expected_prior_round_sha"], "findings": [self.old_finding]}],
+            "architect_decision": {
+                "next_owner": "architect",
+                "reason": "round_2_needs_more_work",
+                "head_sha": self.shas["expected_prior_round_sha"],
+                "findings": [self.old_finding],
+                "stop_automatic_calls": True,
+            },
+        }
+        lp = self.root / "l_r2_noverify.json"
+        lp.write_text(json.dumps({"sovereignworks/sov-qa#141": r2_entry}), encoding="utf-8")
+        child_sha = self.shas["parent_sha"]
+        child_tree = _git(self.root / "sov-qa.git", "rev-parse", f"{child_sha}^{{tree}}")
+        disp, agile = self._disp_and_agile(
+            fps=[_finding_fingerprint(self.old_finding)], paired=[],
+            head_sha=child_sha, tree_sha=child_tree, parent_sha=self.shas["expected_prior_round_sha"],
+        )
+        res = adjudicate_pr_round_cap(
+            repo_slug="sovereignworks/sov-qa", pr_number=141, disposition=disp,
+            enrolled=self.enrolled, gh=_FakeGH({**self.shas, "head_sha": child_sha}), agile=agile, ledger_path=lp, mirror_root=self.root,
+            verify_call_fn=None,
+        )
+        self.assertTrue(res["ok"] and res["approved"], res)
+        stored = json.loads(lp.read_text(encoding="utf-8"))["sovereignworks/sov-qa#141"]
+        self.assertNotIn("call_verification", stored["adjudication_history"][0])

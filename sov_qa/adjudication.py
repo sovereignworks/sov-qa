@@ -571,17 +571,18 @@ def _verify_changed_paths(mirror_dir: Path, from_sha: str, to_sha: str, allowed:
 
 def _verify_narrow_repair_scope(mirror_dir: Path, prev: dict[str, Any], parsed: dict[str, Any]) -> str | None:
     prior_sha, head_sha = parsed["expected_prior_round_sha"], parsed["head_sha"]
+    policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
     if _is_seat_recovery_hold(prev):
         raw_allowed = parsed.get("allowed_repair_paths")
         allowed = {str(p).strip() for p in raw_allowed if isinstance(p, str) and p.strip()} if isinstance(raw_allowed, list) else set()
         if not allowed:
             return "allowed_repair_paths_missing"
+        effective = (allowed & policy_paths) if policy_paths else allowed
         anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, parsed["parent_sha"])
-        return "prior_round_not_ancestor" if anc.returncode != 0 else _verify_changed_paths(mirror_dir, parsed["parent_sha"], head_sha, allowed)
+        return "prior_round_not_ancestor" if anc.returncode != 0 else _verify_changed_paths(mirror_dir, parsed["parent_sha"], head_sha, effective)
     anc = _git_mirror(mirror_dir, "merge-base", "--is-ancestor", prior_sha, head_sha)
     if anc.returncode != 0:
         return "prior_round_not_ancestor"
-    policy_paths = {str(p).strip() for p in (prev.get("policy_paths") or []) if str(p).strip()}
     return "prior_policy_paths_missing" if not policy_paths else _verify_changed_paths(mirror_dir, prior_sha, head_sha, policy_paths)
 
 
@@ -613,9 +614,10 @@ def _collect_prior_findings(prev: dict[str, Any], extra_findings: list[str] | No
     dissent = prev.get("dissent_history") or []
     last_entry = dissent[-1] if dissent and isinstance(dissent[-1], dict) else {}
     last_findings = list(last_entry.get("findings") or prev.get("findings") or [])
-    if not last_findings and _is_seat_recovery_hold(prev):
+    if _is_seat_recovery_hold(prev):
         dec = prev.get("architect_decision") or {}
-        last_findings = [f for f in (dec.get("findings") or []) if isinstance(f, str) and not (f.startswith("Seat ") and "infra/routing fault:" in f)]
+        dec_findings = [f for f in (dec.get("findings") or []) if isinstance(f, str) and not (f.startswith("Seat ") and "infra/routing fault:" in f)]
+        last_findings = list(dict.fromkeys([*last_findings, *dec_findings]))
     return [*last_findings, *(extra_findings or [])]
 
 
@@ -813,6 +815,7 @@ def _persist_adjudication(
     ledger_file: Path, ledger: dict[str, Any], prev: dict[str, Any], *,
     resolved_tk: str, pr_key: str, parsed: dict[str, Any],
     resolved_fps: list[str], proof_sha: str, handoff_body_sha: str, check_id: int,
+    paired_calls_verified: bool = False,
 ) -> None:
     now = datetime.now(UTC).isoformat()
     record: dict[str, Any] = {
@@ -826,7 +829,7 @@ def _persist_adjudication(
     for opt in ("paired_dissents", "allowed_repair_paths", "author_family"):
         if opt in parsed:
             record[opt] = parsed[opt]
-    if "paired_dissents" in parsed:
+    if paired_calls_verified:
         record["call_verification"] = "verified_by_program"
     archived = list(prev.get("archived_architect_decisions") or [])
     prior_dec = prev.get("architect_decision")
@@ -947,7 +950,7 @@ def adjudicate_pr_round_cap(
             }
         _publish_pending_policy_check(gh, owner, short, pending_policy)
         check_id, idempotent = _publish_check_idempotent(gh, owner, short, checks, parsed, proof_sha, handoff_sha, len(resolved_fps), review_app_id, seat_recovery=seat_rec)
-        _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id)
+        _persist_adjudication(ledger_file, ledger, prev, resolved_tk=resolved_tk, pr_key=pr_key, parsed=parsed, resolved_fps=resolved_fps, proof_sha=proof_sha, handoff_body_sha=handoff_sha, check_id=check_id, paired_calls_verified=seat_rec)
     return {
         "ok": True, "approved": True, "idempotent_retry": idempotent, "repo": f"{owner}/{short}",
         "pr_number": pr_number, "task_key": resolved_tk, "head_sha": parsed["head_sha"],
