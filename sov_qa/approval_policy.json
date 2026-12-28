@@ -17,7 +17,7 @@
       "hq",
       "helm"
     ],
-    "cooling_off_hours": 24,
+    "cooling_off_hours": 0,
     "receipt_schema": "sov-qa.two-key-approval/1",
     "recipient": "sovworks-review",
     "ref_id_prefix": "two-key:"
@@ -79,7 +79,7 @@
     "v3 policy (Mark direct decision 2026-12-19T19:06Z): routine Class A auto-passes with real CI + independent review.",
     "Class B requires authenticated exact sovworks_architect receipt (sov-qa.policy-approval/1) bound to head/base/blob.",
     "Class C requires two distinct non-author authenticated approvals (sovworks_architect + hq or helm), verified by App 6105695.",
-    "Trust-root changes enforce 24h cooling-off from the later verified receipt, reset by any revision or base change.",
+    "Trust-root changes enforce configured cooling_off_hours (0 per owner decision 2026-12-28) from the later verified receipt; missing, invalid, or negative falls back to 24h.",
     "Revocations, base/head, distinct identity, CI, and policy are rechecked at merge time; no self-approval or bypasses.",
     "Strictest change across all protected files in a PR wins (C > B > A)."
   ]

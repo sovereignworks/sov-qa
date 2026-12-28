@@ -474,6 +474,46 @@ class TestTwoKeyGate(unittest.TestCase):
         )
         self.assertEqual((res_b_empty["ok"], res_b_empty["reason"]), (False, "missing_or_unmapped_pr_author_id"))
 
+    def test_clock_only_zero_cooling_and_all_refusals(self) -> None:
+        from sov_qa.approval_gate import (
+            _blob_digest_for_paths,
+            evaluate_v3_policy_gate,
+            load_approval_policy,
+        )
+
+        pol = load_approval_policy()
+        self.assertEqual(pol["two_key"]["cooling_off_hours"], 0)
+        digest = _blob_digest_for_paths(["sov_qa/two_key_gate.py"], lambda _: "x")
+
+        def eval_rows(rows: list[dict[str, object]], *, head: str = HEAD_1, use_pol: dict | None = None) -> dict[str, object]:
+            return evaluate_v3_policy_gate(
+                repo_slug=REPO, pr_number=PR, pr_author_id="sovworks-builder[bot]", trusted_origin_author="neon",
+                head_sha=head, base_sha=BASE_1, protected_files=["sov_qa/two_key_gate.py"],
+                fetch_base_file=lambda _: "", fetch_head_file=lambda _: "x",
+                fetch_handoffs=lambda _: rows, now_utc=T0, policy=use_pol or pol,
+            )
+
+        pair = [_row("sovworks_architect", "primary", digest=digest, server_created_at=T0), _row("hq", "secondary", digest=digest, server_created_at=T0)]
+        self.assertEqual((eval_rows(pair)["ok"], eval_rows(pair)["reason"]), (True, "ok:sovworks_architect+hq"))
+        self.assertFalse(eval_rows(pair[:1])["ok"])  # one receipt refused
+        dup = [_row("sovworks_architect", "primary", digest=digest, server_created_at=T0), _row("sovworks_architect", "secondary", digest=digest, server_created_at=T0)]
+        self.assertFalse(eval_rows(dup)["ok"])  # same person twice refused
+        self.assertFalse(eval_rows(pair, head=HEAD_2)["ok"])  # moved head refused
+        revoked = [*pair, _row("hq", "secondary", decision="REVOKE", digest=digest, server_created_at=T0 + timedelta(seconds=1))]
+        self.assertFalse(eval_rows(revoked)["ok"])  # revoked refused
+        # Missing / bool / invalid cooling_off_hours still fail closed to 24h.
+        for bad_val in (None, True, False, -1, "0"):
+            bad_pol = {**pol, "two_key": {**pol["two_key"], "cooling_off_hours": bad_val}}
+            res_bad = eval_rows(pair, use_pol=bad_pol)
+            self.assertEqual((res_bad["ok"], "cooling_off_active:" in str(res_bad["reason"])), (False, True))
+        # Red CI remains refused by merge readiness even with 0 cooling-off.
+        ok_ci, msg_ci = evaluate_merge_readiness(
+            required_checks=("test",), check_conclusions={"test": "failure"},
+            direct_review_ok=True, policy_gate_ok=True,
+        )
+        self.assertFalse(ok_ci)
+        self.assertIn("test", msg_ci)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -200,10 +200,10 @@ class TestV3WiringAndGates(unittest.TestCase):
         target = RoutinePRTarget(repo=REPO, pr_number=119, required_ci_checks=("test",), origin_author="neon")
 
         cases = (
-            ("valid", _two_key_rows(digest=digest, hours_ago=25.0), True, "success"),
+            ("valid", _two_key_rows(digest=digest, hours_ago=0.0), True, "success"),
             ("missing", [], False, "failure"),
             ("revoked", _two_key_rows(digest=digest, hours_ago=25.0, revoked=True), False, "failure"),
-            ("cooling", _two_key_rows(digest=digest, hours_ago=1.0), False, "failure"),
+            ("cooling", _two_key_rows(digest=digest, hours_ago=1.0), True, "success"),
         )
         for name, rows, want_ok, want_conclusion in cases:
             with self.subTest(case=name):
@@ -218,8 +218,7 @@ class TestV3WiringAndGates(unittest.TestCase):
                 self.assertEqual(gh.created_checks[-1]["name"], POLICY_CHECK_NAME)
                 self.assertEqual(gh.created_checks[-1]["conclusion"], want_conclusion)
                 if name == "cooling":
-                    assert blocked is not None
-                    self.assertTrue(str(blocked["reason"]).startswith("cooling_off_active:"))
+                    self.assertIsNone(blocked)
 
                 prot, approver, hold = _check_protected_gate(
                     gh, "sovereignworks", "sov-qa", target, pr, REPO, HEAD_SHA, False, agile=agile,  # type: ignore[arg-type]
@@ -307,8 +306,11 @@ class TestV3WiringAndGates(unittest.TestCase):
             r3 = dispatch_routine_pr_event(evt, assignments=assignments, enrolled=ENROLLED, gh_read=gh, gh_merge=None, review_runner=runner, state_dir=Path(td), agile=agile)  # type: ignore[arg-type]
             self.assertEqual((r3["reconciler_invoked"], r3["action"], calls), (False, "duplicate_event_ignored", ["neon"]))
 
-        # Early cooling recheck (0s left) must NOT latch; once elapsed, reviewer runs exactly once.
-        with tempfile.TemporaryDirectory() as td:
+        # Under explicit 24h policy, early cooling recheck must NOT latch; once elapsed, reviewer runs exactly once.
+        from sov_qa import approval_gate
+
+        pol_24h = {**approval_gate.load_approval_policy(), "two_key": {**approval_gate.load_approval_policy()["two_key"], "cooling_off_hours": 24}}
+        with tempfile.TemporaryDirectory() as td, mock.patch("sov_qa.approval_gate.load_approval_policy", return_value=pol_24h):
             gh, calls = make_gh(), []
             runner = make_runner(gh, calls)
             agile = _FakeAgile(_two_key_rows(digest=digest, hours_ago=24.0 - (0.5 / 3600.0)))
