@@ -171,21 +171,78 @@ def _resolve_dep_id(tok: str, by_id: dict[str, dict[str, Any]], by_code: dict[st
     return by_code.get(tok)
 
 
+def _code_index(by_id: dict[str, dict[str, Any]]) -> tuple[dict[str, str], set[str]]:
+    seen: dict[str, list[str]] = {}
+    for sid, s in by_id.items():
+        code = _story_code(s)
+        if code:
+            seen.setdefault(code, []).append(sid)
+    unambiguous = {code: sids[0] for code, sids in seen.items() if len(sids) == 1}
+    ambiguous = {code for code, sids in seen.items() if len(sids) > 1}
+    return unambiguous, ambiguous
+
+
+def _is_marked_independent(story: dict[str, Any]) -> bool:
+    if story.get("independent") is True:
+        return True
+    labels = story.get("labels")
+    if isinstance(labels, list):
+        return any(isinstance(lbl, str) and lbl.strip().lower() == "independent" for lbl in labels)
+    return False
+
+
 def _resolve_deps_for_story(
-    story: dict[str, Any], by_id: dict[str, dict[str, Any]], by_code: dict[str, str],
-) -> tuple[list[str], list[str]]:
+    story: dict[str, Any],
+    by_id: dict[str, dict[str, Any]],
+    by_code: dict[str, str],
+    ambiguous_codes: set[str],
+) -> tuple[list[str], list[str], bool]:
     raw_deps, parse_err = parse_story_dependencies(story)
     if parse_err:
-        return [], [parse_err]
+        return [], [parse_err], False
+    has_explicit = bool(raw_deps)
     resolved: list[str] = []
-    unknown: list[str] = []
+    errors: list[str] = []
     for tok in raw_deps:
+        if tok in ambiguous_codes:
+            errors.append(f"ambiguous_dependency_code:{tok}")
+            continue
         dep_id = _resolve_dep_id(tok, by_id, by_code)
         if dep_id is None:
-            unknown.append(f"unknown_dependency:{tok}")
+            errors.append(f"unknown_dependency:{tok}")
         else:
             resolved.append(dep_id)
-    return resolved, unknown
+    return resolved, errors, has_explicit
+
+
+def _find_cycle_nodes(deps_map: dict[str, list[str]]) -> set[str]:
+    color: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    cyclic: set[str] = set()
+
+    def dfs(node: str, stack: list[str]) -> None:
+        color[node] = 1
+        stack.append(node)
+        for nxt in deps_map.get(node, ()):
+            st = color.get(nxt, 0)
+            if st == 1:
+                idx = stack.index(nxt)
+                cyclic.update(stack[idx:])
+            elif st == 0 and nxt in deps_map:
+                dfs(nxt, stack)
+        stack.pop()
+        color[node] = 2
+
+    for sid in list(deps_map):
+        if color.get(sid, 0) == 0:
+            dfs(sid, [])
+    return cyclic
+
+
+def _ordered_stories(stories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    valid = [s for s in stories if isinstance(s, dict) and s.get("id")]
+    if all(isinstance(s.get("position"), (int, float)) for s in valid):
+        return sorted(valid, key=lambda s: (float(s["position"]), str(s["id"])))
+    return valid
 
 
 def _propagate_blocked(
@@ -211,20 +268,32 @@ def compute_blocked_stories(
     stories: list[dict[str, Any]],
     sprint_id: str,
     parked: dict[str, dict[str, Any]],
+    *,
+    order_fallback: bool = True,
 ) -> dict[str, list[str]]:
-    """Compute transitive blocked reasons across all stories; only verified/done satisfy a dependency."""
-    by_id = {str(s["id"]): s for s in stories if isinstance(s, dict) and s.get("id")}
-    by_code = {_story_code(s): str(s["id"]) for s in by_id.values() if _story_code(s)}
+    """Compute transitive blocked reasons; without explicit deps, sprint order applies unless labeled 'independent'."""
+    ordered = _ordered_stories(stories)
+    by_id = {str(s["id"]): s for s in ordered}
+    by_code, ambiguous_codes = _code_index(by_id)
     blocked: dict[str, list[str]] = {}
     deps_map: dict[str, list[str]] = {}
-    for sid, story in by_id.items():
-        if story.get("status") in ("verified", "done") or f"{sprint_id}:{sid}" in parked:
-            continue
-        resolved, unknown = _resolve_deps_for_story(story, by_id, by_code)
-        if unknown:
-            blocked[sid] = unknown
-        else:
-            deps_map[sid] = resolved
+    prior_ids: list[str] = []
+    for story in ordered:
+        sid = str(story["id"])
+        is_done = story.get("status") in ("verified", "done")
+        is_parked = f"{sprint_id}:{sid}" in parked
+        if not is_done and not is_parked:
+            resolved, errors, has_explicit = _resolve_deps_for_story(story, by_id, by_code, ambiguous_codes)
+            if errors:
+                blocked[sid] = errors
+            elif has_explicit or not order_fallback or _is_marked_independent(story):
+                deps_map[sid] = resolved
+            else:
+                # Until sov-agile stores authoritative depends_on, sprint order is the dependency.
+                deps_map[sid] = list(prior_ids)
+        prior_ids.append(sid)
+    for sid in _find_cycle_nodes(deps_map):
+        blocked[sid] = [f"circular_dependency:{sid}"]
     _propagate_blocked(deps_map, by_id, sprint_id, parked, blocked)
     return blocked
 
@@ -360,7 +429,7 @@ def release_parked_story(
     released_by: str,
     reason: str,
 ) -> dict[str, Any]:
-    """Owner release removing a story from active parked map and appending an immutable release line."""
+    """Owner release removing a story from active parked map; appends immutable history, never resets review budget."""
     clean_by = str(released_by or "").strip()
     clean_reason = str(reason or "").strip()
     if not clean_by or not clean_reason:
@@ -381,4 +450,4 @@ def release_parked_story(
         }
         doc["release_history"].append(rec)
         _save_park_doc(state_file, doc)
-    return {"ok": True, "released": True, "story_id": story_id, "sprint_id": sprint_id}
+    return {"ok": True, "released": True, "story_id": story_id, "sprint_id": sprint_id, "review_budget_reset": False}

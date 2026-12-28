@@ -90,11 +90,11 @@ class TestNeverStuckParkAndContinue(unittest.TestCase):
     def test_transitive_deps_both_lists_codes_unreadable_and_alert_reconcile(self) -> None:
         stories = [
             {"id": "s-c", "title": "CA-3 depends on B", "status": "ready", "blocked_by": ["CA-2"]},
-            {"id": "s-a", "title": "CA-1 failing ci", "status": "ready"},
+            {"id": "s-a", "title": "CA-1 failing ci", "status": "ready", "labels": ["independent"]},
             {"id": "s-b", "title": "CA-2 depends on A", "status": "ready", "depends_on": ["s-a"], "blocked_by": ["CA-1"]},
             {"id": "s-bad-dep", "title": "CA-4 unreadable", "status": "ready", "depends_on": "CA-1"},
             {"id": "s-unk-dep", "title": "CA-5 unknown", "status": "ready", "labels": ["depends-on:NOPE-9"]},
-            {"id": "s-d", "title": "CA-6 independent", "status": "ready"},
+            {"id": "s-d", "title": "CA-6 independent", "status": "ready", "labels": ["independent"]},
         ]
         agile = _FakeAgile(stories)
         agile.fail_next_post = True  # First alert times out BEFORE commit!
@@ -174,9 +174,9 @@ class TestNeverStuckParkAndContinue(unittest.TestCase):
         self.assertEqual(pc.owner_for_reason("needs_human_approval"), "hq")
         self.assertEqual(pc.owner_for_reason("policy_approval_required"), "hq")
         stories = [
-            {"id": "s1", "title": "CA-1", "status": "ready"},
-            {"id": "s2", "title": "CA-2", "status": "ready"},
-            {"id": "s3", "title": "CA-3", "status": "ready"},
+            {"id": "s1", "title": "CA-1", "status": "ready", "labels": ["independent"]},
+            {"id": "s2", "title": "CA-2", "status": "ready", "labels": ["independent"]},
+            {"id": "s3", "title": "CA-3", "status": "ready", "labels": ["independent"]},
         ]
         agile = _FakeAgile(stories)
         gh = _FakeGH()
@@ -206,6 +206,26 @@ class TestNeverStuckParkAndContinue(unittest.TestCase):
             )
             self.assertIn("cut at 100 chars, full text at", entry["detail_preview"])
             self.assertEqual(Path(entry["detail_file"]).read_text(encoding="utf-8"), big)
+
+    def test_sprint_order_fallback_cycles_and_ambiguous_codes(self) -> None:
+        # Without explicit depends_on mapping, sprint order blocks everything after an unfinished/parked story,
+        # except stories explicitly labeled "independent".
+        stories = [
+            {"id": "p1", "title": "CA-1", "position": 1, "status": "ready"},
+            {"id": "p2", "title": "CA-2", "position": 2, "status": "ready"},
+            {"id": "p3", "title": "CA-3", "position": 3, "status": "ready", "labels": ["independent"]},
+            {"id": "c1", "title": "CY-1", "position": 4, "status": "ready", "depends_on": ["c2"]},
+            {"id": "c2", "title": "CY-2", "position": 5, "status": "ready", "depends_on": ["c1"]},
+            {"id": "d1", "title": "DUP-1", "position": 6, "status": "ready", "labels": ["independent"]},
+            {"id": "d2", "title": "DUP-1", "position": 7, "status": "ready", "labels": ["independent"]},
+            {"id": "a1", "title": "AMB-1", "position": 8, "status": "ready", "depends_on": ["DUP-1"]},
+        ]
+        blocked = pc.compute_blocked_stories(stories, "sp-1", {"sp-1:p1": {"story_id": "p1"}})
+        self.assertIn("p2", blocked)
+        self.assertNotIn("p3", blocked)
+        self.assertEqual(blocked["c1"], ["circular_dependency:c1"])
+        self.assertEqual(blocked["c2"], ["circular_dependency:c2"])
+        self.assertEqual(blocked["a1"], ["ambiguous_dependency_code:DUP-1"])
 
     def test_corrupt_park_state_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td_s:
