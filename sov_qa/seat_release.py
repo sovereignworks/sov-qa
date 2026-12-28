@@ -27,7 +27,7 @@ SEAT_RELEASE_RECIPIENT = "sovworks-review"
 ALLOWED_RELEASE_REASON = "seat_recovery_exhausted"
 ALLOWED_ADJUDICATORS = frozenset({"sovworks_architect"})
 DEFAULT_AGENT_LEDGER_PATH = "/var/lib/sovworks/agent/ledger.sqlite"
-_BLOCKING_RUN_STATES = ("queued", "running", "in_progress", "done", "succeeded", "completed")
+_SAFE_DEAD_STATES = frozenset({"failed", "cancelled"})
 _BLOCKING_SEAT_STATUSES = frozenset({"in_flight", "completed", "done", "approved", "rejected"})
 _RECEIPT_KEYS = frozenset({
     "schema", "action", "repo", "pr_number", "head_sha", "base_sha", "reason", "round_number",
@@ -107,31 +107,61 @@ def _fetch_and_verify_receipt(
     return obj, hashlib.sha256(body.encode("utf-8")).hexdigest(), ""
 
 
+def _classify_ledger_rows(
+    rows: list[tuple[Any, ...]], *, exact_prefix: str, short_prefix: str,
+    window_start_ts: float | None, window_end_ts: float | None,
+) -> str:
+    blocking: list[str] = []
+    untagged: list[str] = []
+    for run_id, state, idem_key, created_at in rows:
+        st = str(state or "").strip().lower()
+        if st in _SAFE_DEAD_STATES:
+            continue
+        key = str(idem_key or "").strip()
+        if key:
+            if key.startswith(exact_prefix) or key == short_prefix or key.startswith(short_prefix + ":"):
+                blocking.append(f"{run_id}:{st}")
+            continue
+        ts = float(created_at or 0.0)
+        if window_start_ts is None or window_end_ts is None or window_start_ts <= ts <= window_end_ts:
+            untagged.append(f"{run_id}:{st}")
+    if blocking:
+        return f"agent_run_present:{','.join(blocking)}"
+    if untagged:
+        return f"agent_run_correlation_uncertain:{','.join(untagged[:5])}"
+    return ""
+
+
 def _check_agent_ledger_no_runs(
-    agent_ledger_path: str | Path, *, repo_slug: str, pr_number: int, head_sha: str,
+    agent_ledger_path: str | Path,
+    *,
+    repo_slug: str,
+    pr_number: int,
+    head_sha: str,
+    round_number: int = 1,
+    window_start_ts: float | None = None,
+    window_end_ts: float | None = None,
 ) -> str:
     path = Path(agent_ledger_path)
     if not path.is_file():
         return "agent_ledger_unavailable"
     short = repo_slug.split("/", 1)[-1]
-    pr_tag = f"#{pr_number}"
-    head_prefix = head_sha[:12]
+    exact_prefix = f"review:{repo_slug}#{pr_number}:{head_sha}:r{round_number}:"
+    short_prefix = f"review:{repo_slug}#{pr_number}:r{round_number}"
     try:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
         try:
-            placeholders = ",".join("?" for _ in _BLOCKING_RUN_STATES)
-            cur = con.execute(
-                f"SELECT id, state FROM runs WHERE lower(state) IN ({placeholders}) "
-                "AND (target_repo = ? OR target_repo = ?) "
-                "AND (idempotency_key LIKE ? OR idempotency_key LIKE ? OR story_id LIKE ?)",
-                (*_BLOCKING_RUN_STATES, repo_slug, short, f"%{pr_tag}%", f"%{head_prefix}%", f"%{pr_tag}%"),
-            )
-            hit = cur.fetchone()
+            cols = {r[1] for r in con.execute("PRAGMA table_info(runs)").fetchall()}
+            sel = "id, state, idempotency_key, created_at" if "created_at" in cols else "id, state, idempotency_key, 0.0"
+            rows = con.execute(
+                f"SELECT {sel} FROM runs WHERE (target_repo = ? OR target_repo = ?)",
+                (repo_slug, short),
+            ).fetchall()
         finally:
             con.close()
     except sqlite3.Error:
         return "agent_ledger_unavailable"
-    return f"agent_run_present:{hit[0]}:{hit[1]}" if hit is not None else ""
+    return _classify_ledger_rows(rows, exact_prefix=exact_prefix, short_prefix=short_prefix, window_start_ts=window_start_ts, window_end_ts=window_end_ts)
 
 
 def _check_seats_clean(sr: dict[str, Any]) -> str:
@@ -224,7 +254,8 @@ def release_seat_recovery_hold(
     if receipt is None:
         return _fail(rec_err)
     ledger_err = _check_agent_ledger_no_runs(
-        agent_ledger_path, repo_slug=repo_slug, pr_number=int(pr_number), head_sha=clean_head,
+        agent_ledger_path, repo_slug=repo_slug, pr_number=int(pr_number),
+        head_sha=clean_head, round_number=int(receipt["round_number"]),
     )
     if ledger_err:
         return _fail(ledger_err)

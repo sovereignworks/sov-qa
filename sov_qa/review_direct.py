@@ -422,6 +422,7 @@ def _dispatch_seat_attempt(
     *, agent: AgentClient, base_payload: dict, seat_st: dict, sel: dict, mode: str,
     used_families: set[str], unavailable_families: set[str], persist_fn: Callable[..., None],
     retry_backoff_s: float, sleep_fn: Callable[[float], None],
+    idempotency_prefix: str = "",
 ) -> tuple[str | None, dict | None, str]:
     if mode == "retry_same" and retry_backoff_s > 0:
         sleep_fn(retry_backoff_s)
@@ -439,7 +440,10 @@ def _dispatch_seat_attempt(
         seat_st["call_id"] = cid
         persist_fn("pending_seat_recovery")
 
-    run = _invoke_agent_safe(agent, {**base_payload, "select": sel}, on_call_created=_on_created)
+    req_payload = {**base_payload, "select": sel}
+    if idempotency_prefix:
+        req_payload["idempotency_key"] = f"{idempotency_prefix}:s{seat_st.get('seat_idx', 0)}:a{seat_st['attempts']}"
+    run = _invoke_agent_safe(agent, req_payload, on_call_created=_on_created)
     return _record_seat_call_result(seat_st, run, sfam, used_families, unavailable_families, persist_fn)
 
 
@@ -454,6 +458,7 @@ def _recover_or_run_seat(
     *, agent: AgentClient, base_payload: dict, seat_idx: int, seat_st: dict, primary_alias: str | None,
     used_families: set[str], unavailable_families: set[str], candidate_families: tuple[str, ...],
     persist_fn: Callable[..., None], retry_backoff_s: float, sleep_fn: Callable[[float], None],
+    idempotency_prefix: str = "",
 ) -> tuple[str, dict | None]:
     last_outcome = str(seat_st.get("last_outcome") or "")
     if seat_st.get("status") == "in_flight":
@@ -470,7 +475,7 @@ def _recover_or_run_seat(
         done_st, done_out, last_outcome = _dispatch_seat_attempt(
             agent=agent, base_payload=base_payload, seat_st=seat_st, sel=sel, mode=mode,
             used_families=used_families, unavailable_families=unavailable_families, persist_fn=persist_fn,
-            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+            retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn, idempotency_prefix=idempotency_prefix,
         )
         if done_st is not None:
             return done_st, done_out
@@ -506,10 +511,12 @@ def _run_review_seats_durable(
         if seat_st.get("status") == "completed" and isinstance(seat_st.get("verdict_seat"), dict):
             seats.append(dict(seat_st["verdict_seat"]))
             continue
+        idem_prefix = f"review:{binding['pr_key']}:{binding['head_sha']}:r{binding['round_number']}" if binding.get("pr_key") else ""
         state, seat_out = _recover_or_run_seat(
             agent=agent, base_payload=base_payload, seat_idx=seat_idx, seat_st=seat_st, primary_alias=primary_alias,
             used_families=used_families, unavailable_families=unavailable_families, candidate_families=candidate_families,
             persist_fn=lambda st="in_progress": persist_recovery(rec, st), retry_backoff_s=retry_backoff_s, sleep_fn=sleep_fn,
+            idempotency_prefix=idem_prefix,
         )
         if state == "completed" and seat_out is not None:
             seats.append(seat_out)

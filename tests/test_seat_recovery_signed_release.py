@@ -132,15 +132,28 @@ class TestSeatRecoverySignedRelease(unittest.TestCase):
             r_c = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_c, agent_ledger_path=agent_db)
             self.assertEqual((r_c["released"], r_c["reason"]), (False, "seat_recovery_binding_missing"))
 
-            # D: active/done run inside agent SQLite ledger -> REFUSED!
-            busy_db = _make_agent_db(td / "busy.sqlite", [("call-7", "running", REPO, f"rev:{PR}:{HEAD[:12]}", "")])
-            p_d = td / "d.json"
-            _seed_54_shape(p_d)
-            r_d = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_d, agent_ledger_path=busy_db)
-            self.assertFalse(r_d["released"])
-            self.assertIn("agent_run_present:call-7", r_d["reason"])
+            # D: exact key / in_doubt / cancelling / untagged running -> ALL BLOCK; PR #540 does NOT block!
+            for label, rows, expected_sub in (
+                ("untagged_running", [("c-untag", "running", REPO, "", "")], "agent_run_correlation_uncertain:c-untag:running"),
+                ("exact_running", [("c-ex", "running", REPO, f"review:{REPO}#54:{HEAD}:r1:s0:a1", "")], "agent_run_present:c-ex:running"),
+                ("in_doubt", [("c-id", "in_doubt", REPO, f"review:{REPO}#54:r1", "")], "agent_run_present:c-id:in_doubt"),
+                ("cancelling", [("c-cn", "cancelling", REPO, f"review:{REPO}#54:r1", "")], "agent_run_present:c-cn:cancelling"),
+            ):
+                with self.subTest(case=label):
+                    busy_db = _make_agent_db(td / f"{label}.sqlite", rows)
+                    p_d = td / f"d_{label}.json"
+                    _seed_54_shape(p_d)
+                    r_d = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_d, agent_ledger_path=busy_db)
+                    self.assertFalse(r_d["released"])
+                    self.assertIn(expected_sub, r_d["reason"])
+
+            # Other PR #540 with exact key does NOT falsely block #54!
+            other_db = _make_agent_db(td / "other540.sqlite", [("c-540", "running", REPO, f"review:{REPO}#540:{HEAD}:r1:s0:a1", "")])
+            self.assertEqual(sr._check_agent_ledger_no_runs(other_db, repo_slug=REPO, pr_number=PR, head_sha=HEAD), "")
 
             # D2: missing/unreadable SQLite ledger -> REFUSED!
+            p_d = td / "d_miss.json"
+            _seed_54_shape(p_d)
             r_d2 = sr.release_seat_recovery_hold(repo_slug=REPO, pr_number=PR, head_sha=HEAD, base_sha=BASE, handoff_id="rel-1", agile=agile, ledger_path=p_d, agent_ledger_path=td / "nope.sqlite")
             self.assertEqual((r_d2["released"], r_d2["reason"]), (False, "agent_ledger_unavailable"))
 
