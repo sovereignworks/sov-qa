@@ -87,6 +87,9 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
             "alias_keys": [self.task_key, self.pr_key],
         }
         self.ledger.write_text(json.dumps({self.task_key: entry, self.pr_key: entry}), encoding="utf-8")
+        p_db = patch("sov_qa.author_record.DEFAULT_AGENT_LEDGER_PATH", str(self.td / "agent_runs.sqlite"))
+        p_db.start()
+        self.addCleanup(p_db.stop)
 
     def tearDown(self) -> None:
         self._td.cleanup()
@@ -136,17 +139,14 @@ class TestTrustedAdjudicationAndReread(unittest.TestCase):
         base.update(over)
         return base
 
-    def _author_row(self, sender: str = "neon", *, repo: str = "sovereignworks/sov-qa", pr_number: int = 117, head_sha: str | None = None) -> dict[str, Any]:
-        return {
-            "id": f"ar-{sender}",
-            "sender_id": sender,
-            "recipient": "sovworks-review",
-            "ref_id": f"author-record:{repo}#{pr_number}",
-            "body": json.dumps({
-                "schema": "sov-qa.author-record/1", "repo": repo, "pr_number": pr_number,
-                "head_sha": head_sha or self.shas["head_sha"], "call_id": "call-adj", "lane": "google",
-            }, separators=(",", ":")),
-        }
+    def _author_row(self, caller: str = "neon", *, repo: str = "sovereignworks/sov-qa", pr_number: int = 117, head_sha: str | None = None) -> dict[str, Any]:
+        import sqlite3
+        cid = f"call-{caller}-{repo.split('/')[-1]}-{pr_number}"
+        with sqlite3.connect(self.td / "agent_runs.sqlite") as con:
+            con.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, caller TEXT, family TEXT, lane_key TEXT, state TEXT, target_repo TEXT)")
+            con.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, 'google', 'google_main', 'done', ?)", (cid, caller, repo))
+        body = json.dumps({"schema": "sov-qa.author-record/1", "repo": repo, "pr_number": pr_number, "head_sha": head_sha or self.shas["head_sha"], "call_id": cid, "lane": "google"}, separators=(",", ":"))
+        return {"id": f"ar-{cid}", "sender_id": "sovworks-author", "recipient": "sovworks-review", "ref_id": f"author-record:{repo}#{pr_number}", "body": body}
 
     def test_pr117_style_adjudication_appends_history_and_is_protected(self) -> None:
         self.assertTrue(is_protected_path("sov_qa/adjudication.py"))

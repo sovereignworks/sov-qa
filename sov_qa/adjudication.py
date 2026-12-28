@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval_gate import (
+    AGILE_HANDOFF_FETCH_LIMIT,
     POLICY_CHECK_NAME,
     evaluate_v3_policy_gate,
     format_policy_gate_summary,
@@ -563,6 +564,7 @@ def _resolve_origin_author(
     repo_slug: str = "",
     head_sha: str = "",
     author_rows: list[dict[str, Any]] | None = None,
+    agent_ledger_path: str | Path | None = None,
 ) -> str:
     pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
     pr_num = int((pr or {}).get("number") or 0) if isinstance(pr, dict) else 0
@@ -570,7 +572,7 @@ def _resolve_origin_author(
     principal, _err = resolve_verified_author_principal(
         github_login=pr_login, repo_slug=repo_slug, pr_number=pr_num,
         head_sha=head_sha, author_rows=author_rows if author_rows is not None else [],
-        caller_origin=caller,
+        caller_origin=caller, agent_ledger_path=agent_ledger_path,
     )
     return principal
 
@@ -583,6 +585,7 @@ def _check_replay_or_hold(
     trusted_origin_author: str = "",
     repo_slug: str = "",
     author_rows: list[dict[str, Any]] | None = None,
+    agent_ledger_path: str | Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     replay, rep_err = _find_replay_record(prev, parsed)
     if replay is not None or rep_err is not None:
@@ -603,7 +606,8 @@ def _check_replay_or_hold(
         return None, "parent_prior_sha_mismatch"
     origin = _resolve_origin_author(
         prev, pr, trusted_origin_author,
-        repo_slug=repo_slug, head_sha=parsed["head_sha"], author_rows=author_rows,
+        repo_slug=repo_slug, head_sha=parsed["head_sha"],
+        author_rows=author_rows, agent_ledger_path=agent_ledger_path,
     )
     if not origin:
         return None, "author_identity_missing"
@@ -770,6 +774,7 @@ def adjudicate_pr_round_cap(
     task_key: str | None = None,
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
     trusted_origin_author: str = "",
+    agent_ledger_path: str | Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Verify an authenticated Architect handoff against exact refs/CI/ledger and publish sov-qa/review idempotently."""
@@ -787,8 +792,15 @@ def adjudicate_pr_round_cap(
         return _fail(ext_err, retryable=retryable)
     author_rows: list[dict[str, Any]] | None = None
     if agile is not None:
-        raw_ar = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=author_record_ref_id(f"{owner}/{short}", pr_number), limit=100)
-        author_rows = [r for r in (raw_ar if isinstance(raw_ar, list) else []) if isinstance(r, dict)]
+        try:
+            raw_ar = agile.rpc("list_handoffs", recipient="sovworks-review", ref_id=author_record_ref_id(f"{owner}/{short}", pr_number), limit=AGILE_HANDOFF_FETCH_LIMIT)
+        except Exception:  # noqa: BLE001 - fail closed when author record lookup fails
+            return _fail("author_record_unavailable")
+        if not isinstance(raw_ar, list):
+            return _fail("author_record_unavailable")
+        if len(raw_ar) >= AGILE_HANDOFF_FETCH_LIMIT:
+            return _fail("author_record_list_truncated")
+        author_rows = [r for r in raw_ar if isinstance(r, dict)]
     ledger_file = Path(ledger_path)
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
@@ -796,6 +808,7 @@ def adjudicate_pr_round_cap(
         replay, hold_err = _check_replay_or_hold(
             prev, parsed, pr=pr, trusted_origin_author=trusted_origin_author,
             repo_slug=f"{owner}/{short}", author_rows=author_rows,
+            agent_ledger_path=agent_ledger_path,
         )
         if hold_err is not None:
             return _fail(hold_err)
