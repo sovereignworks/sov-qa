@@ -836,6 +836,46 @@ def _record_retryable_state(
         _save_ledger(ledger_file, ledger)
 
 
+MAX_PREFLIGHT_ERRORS = 50
+
+
+def _record_preflight_error(
+    ledger_file: Path | None,
+    task_key: str,
+    pr_key: str,
+    *,
+    reason: str,
+    expected_head_sha: str,
+    live_head_sha: str,
+) -> None:
+    """Append a zero-seat preflight mismatch to ledger history without locking status.
+
+    Note: a round already running concurrently builds its entry from an earlier
+    snapshot, so one diagnostic preflight note can be lost on overwrite; acceptable for a note.
+    """
+    if ledger_file is None:
+        return
+    with _review_file_lock(ledger_file):
+        ledger = _load_ledger(ledger_file)
+        cur = dict(_load_task_entry(ledger, task_key, pr_key))
+        history = list(cur.get("preflight_errors") or [])
+        dropped = int(cur.get("preflight_errors_dropped") or 0)
+        history.append({
+            "timestamp": datetime.now(UTC).isoformat(),
+            "reason": reason,
+            "expected_head_sha": expected_head_sha,
+            "live_head_sha": live_head_sha,
+        })
+        if len(history) > MAX_PREFLIGHT_ERRORS:
+            dropped += len(history) - MAX_PREFLIGHT_ERRORS
+            history = history[-MAX_PREFLIGHT_ERRORS:]
+        cur["preflight_errors"] = history
+        if dropped:
+            cur["preflight_errors_dropped"] = dropped
+        _store_aliased_entry(ledger, task_key, pr_key, cur)
+        _save_ledger(ledger_file, ledger)
+
+
 def _persist_escalation(
     ledger_file: Path | None, task_key: str, pr_key: str, prev: dict, decision: dict,
 ) -> None:
@@ -911,6 +951,10 @@ def _build_round_ledger_entry(
         "dissent_history": dissent_history, "architect_decision": decision,
         **(extra_fields or {}),
     }
+    if prev.get("preflight_errors"):
+        base["preflight_errors"] = list(prev["preflight_errors"])
+    if prev.get("preflight_errors_dropped"):
+        base["preflight_errors_dropped"] = int(prev["preflight_errors_dropped"])
     if approved:
         return {**base, "approved_sha": head_sha, "status": "approved"}
     prior_list = [*list(prev.get("rejected_shas") or []), *([prior_sha] if prior_sha else []), head_sha]
@@ -1155,6 +1199,18 @@ def review_pr(
         max_retryable=MAX_RETRYABLE_PER_SHA_PR,
     )
     if fast_err is not None:
+        is_zero_seat_stale = (
+            fast_err.get("reason") == "stale_head_evidence"
+            and fast_prev.get("status") not in ("in_progress", "pending_seat_recovery")
+        )
+        if is_zero_seat_stale and expected_head_sha:
+            _record_preflight_error(
+                ledger_file, task_key or pr_key, pr_key,
+                reason="stale_head_evidence",
+                expected_head_sha=validate_sha(expected_head_sha),
+                live_head_sha=head_sha,
+            )
+            return {**fast_err, "escalate_to_architect": False, "model_calls": 0}
         if fast_err.get("escalate_to_architect") and isinstance(fast_err.get("architect_decision"), dict):
             _persist_escalation(ledger_file, task_key or pr_key, pr_key, fast_prev, fast_err["architect_decision"])
         return fast_err
