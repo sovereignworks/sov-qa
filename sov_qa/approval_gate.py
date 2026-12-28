@@ -470,6 +470,7 @@ def evaluate_v3_policy_gate(
     fetch_handoffs: Callable[[str], list[dict[str, Any]]] | None,
     trusted_origin_author: str = "",
     agent: Any = None,
+    actual_head_patch_sha256: str = "",
     now_utc: datetime | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -501,7 +502,7 @@ def evaluate_v3_policy_gate(
     verified_author, auth_err = resolve_verified_author_principal(
         github_login=pr_author_id, repo_slug=repo_slug, pr_number=pr_number,
         head_sha=head_sha, author_rows=author_rows, caller_origin=trusted_origin_author,
-        agent=agent, accept_rows=accept_rows,
+        agent=agent, accept_rows=accept_rows, actual_head_patch_sha256=actual_head_patch_sha256,
     )
     if not verified_author:
         return {**base_out, "ok": False, "reason": auth_err, "approved_by": ""}

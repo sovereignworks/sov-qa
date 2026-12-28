@@ -88,20 +88,23 @@ class TestSharedAuthorRecord(unittest.TestCase):
             "call-123": {"id": "call-123", "caller": "neon", "family": "google", "lane": "google_main", "state": "done", "target_repo": REPO, "patch_sha256": PATCH_OK},
             "call-rev": {"id": "call-rev", "caller": "sovworks-review", "family": "google", "lane": "google_main", "state": "done", "target_repo": REPO, "patch_sha256": PATCH_OK},
         })
-        # Matching patch_sha256 + builder sender + foreign noise ignored -> PASS!
+        # Matching patch_sha256 + independent actual_head_patch_sha256 + builder sender -> PASS!
         self.assertEqual(
-            resolve_verified_author_principal(github_login="sovworks-builder[bot]", repo_slug=REPO, pr_number=PR, head_sha=HEAD, author_rows=[_author_row(), _author_row("hq", call_id="fake")], caller_origin="neon", agent=agent),
+            resolve_verified_author_principal(github_login="sovworks-builder[bot]", repo_slug=REPO, pr_number=PR, head_sha=HEAD, author_rows=[_author_row(), _author_row("hq", call_id="fake")], caller_origin="neon", agent=agent, actual_head_patch_sha256=PATCH_OK),
             ("neon", ""),
         )
+        # Missing or mismatched independent head patch SHA-256 -> FAIL closed (never trust sender claim alone)!
+        self.assertEqual(extract_verified_author_record([_author_row()], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent)[1], "author_head_patch_unverified")
+        self.assertEqual(extract_verified_author_record([_author_row()], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent, actual_head_patch_sha256=PATCH_BAD)[1], "author_head_patch_mismatch")
         # Missing/down attestation endpoint -> FAIL closed!
-        self.assertEqual(extract_verified_author_record([_author_row()], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=None)[1], "author_run_ledger_unavailable")
-        self.assertEqual(extract_verified_author_record([_author_row()], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=_FakeAgent({}, fail=True))[1], "author_run_ledger_unavailable")
+        self.assertEqual(extract_verified_author_record([_author_row()], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=None, actual_head_patch_sha256=PATCH_OK)[1], "author_run_ledger_unavailable")
+        self.assertEqual(extract_verified_author_record([_author_row()], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=_FakeAgent({}, fail=True), actual_head_patch_sha256=PATCH_OK)[1], "author_run_ledger_unavailable")
         # Mismatched patch_sha256 -> FAIL!
-        self.assertEqual(extract_verified_author_record([_author_row(patch_sha256=PATCH_BAD)], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent)[1], "author_run_patch_mismatch")
+        self.assertEqual(extract_verified_author_record([_author_row(patch_sha256=PATCH_BAD)], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent, actual_head_patch_sha256=PATCH_OK)[1], "author_run_patch_mismatch")
         # Conflicting patch_sha256 between two builder records -> FAIL!
-        self.assertEqual(extract_verified_author_record([_author_row(patch_sha256=PATCH_OK), _author_row(patch_sha256=PATCH_BAD)], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent)[1], "author_record_conflict")
+        self.assertEqual(extract_verified_author_record([_author_row(patch_sha256=PATCH_OK), _author_row(patch_sha256=PATCH_BAD)], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent, actual_head_patch_sha256=PATCH_OK)[1], "author_record_conflict")
         # Review call (non-build caller) -> FAIL!
-        self.assertEqual(extract_verified_author_record([_author_row(call_id="call-rev")], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent)[1], "author_run_not_a_build")
+        self.assertEqual(extract_verified_author_record([_author_row(call_id="call-rev")], repo_slug=REPO, pr_number=PR, head_sha=HEAD, agent=agent, actual_head_patch_sha256=PATCH_OK)[1], "author_run_not_a_build")
         # Hand-made without Architect acceptance -> FAIL!
         self.assertEqual(resolve_verified_author_principal(github_login="sovworks-builder[bot]", repo_slug=REPO, pr_number=PR, head_sha=HEAD, author_rows=[_handmade_row("neon")], accept_rows=[], agent=agent)[1], "handmade_accept_missing")
         # Hand-made WITH Architect acceptance -> PASS (author=neon)!

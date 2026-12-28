@@ -87,6 +87,7 @@ def _validate_attestation_fields(
         "call_id": run_id or call_id,
         "origin_principal": GITHUB_LOGIN_TO_PRINCIPAL.get(caller.casefold(), caller),
         "lane": actual_lane, "family": family, "lane_key": lane_key,
+        "patch_sha256": patch_sha,
     }, ""
 
 
@@ -204,7 +205,7 @@ def _unique_builder_record(matched: list[dict[str, str]]) -> dict[str, str] | No
 
 
 def _verify_builder_match(
-    matched: list[dict[str, str]], *, repo_slug: str, agent: Any,
+    matched: list[dict[str, str]], *, repo_slug: str, agent: Any, actual_head_patch_sha256: str = "",
 ) -> tuple[dict[str, str] | None, str]:
     first = _unique_builder_record(matched)
     if first is None:
@@ -215,24 +216,30 @@ def _verify_builder_match(
     allowed_lanes = {run_info["family"].casefold(), run_info["lane_key"].casefold(), run_info["lane"].casefold()}
     if first["lane"].casefold() not in allowed_lanes:
         return None, "author_record_lane_mismatch"
+    clean_actual = str(actual_head_patch_sha256 or "").strip().lower()
+    if not _HEX64_RE.fullmatch(clean_actual):
+        return None, "author_head_patch_unverified"
+    if clean_actual != run_info["patch_sha256"]:
+        return None, "author_head_patch_mismatch"
     return {
         "principal": run_info["origin_principal"], "sender_id": "sovworks-author",
         "call_id": run_info["call_id"], "lane": run_info["lane"],
-        "head_sha": first["head_sha"], "patch_sha256": first["patch_sha256"],
+        "head_sha": first["head_sha"], "patch_sha256": run_info["patch_sha256"],
     }, ""
 
 
 def extract_verified_author_record(
     rows: Iterable[dict[str, Any]], *, repo_slug: str, pr_number: int, head_sha: str,
     agent: Any = None, accept_rows: Iterable[dict[str, Any]] | None = None,
+    actual_head_patch_sha256: str = "",
 ) -> tuple[dict[str, str] | None, str]:
-    """Verify builder record via sov-agent attestation endpoint OR Architect-accepted handmade-no-run record."""
+    """Verify builder record via attestation endpoint + independent head diff SHA, OR handmade-no-run accept."""
     clean_sha = str(head_sha or "").strip().lower()
     if not _HEX40_RE.fullmatch(clean_sha):
         return None, "author_record_invalid_head_sha"
     matched, handmade, last_err = _collect_builder_records(rows, repo_slug, pr_number, clean_sha)
     if matched:
-        return _verify_builder_match(matched, repo_slug=repo_slug, agent=agent)
+        return _verify_builder_match(matched, repo_slug=repo_slug, agent=agent, actual_head_patch_sha256=actual_head_patch_sha256)
     if len(handmade) == 1:
         maker = handmade[0]["sender_id"]
         if accept_rows is not None and _has_architect_handmade_accept(accept_rows, repo_slug=repo_slug, pr_number=pr_number, head_sha=clean_sha, maker=maker):
@@ -260,6 +267,7 @@ def resolve_verified_author_principal(
     *, github_login: str, repo_slug: str, pr_number: int, head_sha: str,
     author_rows: Iterable[dict[str, Any]] | None = None, caller_origin: str = "",
     agent: Any = None, accept_rows: Iterable[dict[str, Any]] | None = None,
+    actual_head_patch_sha256: str = "",
 ) -> tuple[str, str]:
     """Resolve non-bot author principal from verified builder/handmade record or mapped GitHub login."""
     mapped_login = _map_non_bot_login(github_login)
@@ -269,7 +277,7 @@ def resolve_verified_author_principal(
     if author_rows is not None:
         rec, rec_err = extract_verified_author_record(
             author_rows, repo_slug=repo_slug, pr_number=pr_number, head_sha=head_sha,
-            agent=agent, accept_rows=accept_rows,
+            agent=agent, accept_rows=accept_rows, actual_head_patch_sha256=actual_head_patch_sha256,
         )
         if rec_err == "author_record_conflict":
             return "", "author_record_conflict"

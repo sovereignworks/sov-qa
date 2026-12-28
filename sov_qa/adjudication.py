@@ -570,6 +570,7 @@ def _resolve_origin_author(
     author_rows: list[dict[str, Any]] | None = None,
     accept_rows: list[dict[str, Any]] | None = None,
     agent: Any = None,
+    actual_head_patch_sha256: str = "",
 ) -> str:
     pr_login = str(((pr or {}).get("user") or {}).get("login") or "").strip() if isinstance(pr, dict) else ""
     pr_num = int((pr or {}).get("number") or 0) if isinstance(pr, dict) else 0
@@ -578,6 +579,7 @@ def _resolve_origin_author(
         github_login=pr_login, repo_slug=repo_slug, pr_number=pr_num,
         head_sha=head_sha, author_rows=author_rows if author_rows is not None else [],
         caller_origin=caller, agent=agent, accept_rows=accept_rows,
+        actual_head_patch_sha256=actual_head_patch_sha256,
     )
     return principal
 
@@ -592,6 +594,7 @@ def _check_replay_or_hold(
     author_rows: list[dict[str, Any]] | None = None,
     accept_rows: list[dict[str, Any]] | None = None,
     agent: Any = None,
+    actual_head_patch_sha256: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     replay, rep_err = _find_replay_record(prev, parsed)
     if replay is not None or rep_err is not None:
@@ -614,6 +617,7 @@ def _check_replay_or_hold(
         prev, pr, trusted_origin_author,
         repo_slug=repo_slug, head_sha=parsed["head_sha"],
         author_rows=author_rows, accept_rows=accept_rows, agent=agent,
+        actual_head_patch_sha256=actual_head_patch_sha256,
     )
     if not origin:
         return None, "author_identity_missing"
@@ -798,6 +802,7 @@ def adjudicate_pr_round_cap(
     review_app_id: int = SOVWORKS_REVIEWER_APP_ID,
     trusted_origin_author: str = "",
     agent: Any = None,
+    actual_head_patch_sha256: str = "",
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Verify an authenticated Architect handoff against exact refs/CI/ledger and publish sov-qa/review idempotently."""
@@ -823,7 +828,7 @@ def adjudicate_pr_round_cap(
         replay, hold_err = _check_replay_or_hold(
             prev, parsed, pr=pr, trusted_origin_author=trusted_origin_author,
             repo_slug=f"{owner}/{short}", author_rows=author_rows, accept_rows=accept_rows,
-            agent=agent,
+            agent=agent, actual_head_patch_sha256=actual_head_patch_sha256,
         )
         if hold_err is not None:
             return _fail(hold_err)
