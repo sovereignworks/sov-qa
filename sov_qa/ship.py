@@ -28,6 +28,11 @@ from .policy import (
     smoke_live_sha_state,
 )
 from .review import REVIEW_CHECK_NAME, extract_story_id
+from .test_proof import (
+    fetch_junit_proof_from_github_run,
+    resolve_base_test_proof,
+    verify_test_proof,
+)
 
 GITHUB_ACTIONS_APP_ID = 15368
 MERGE_REVOKED_EXIT_CODE = 5
@@ -296,6 +301,10 @@ def ship_pr(
     review_id: str | None = None, merge_cmd: list[str] | None = None, deploy_config_override: dict | None = None,
     provenance_dir: str | Path | None = None, use_merge_queue: bool = False,
     merge_queue_timeout_s: float = 300.0, merge_queue_poll_s: float = 5.0,
+    test_proof_check: str | None = None,
+    base_test_proof: dict | None = None,
+    test_proof_loader=None,
+    allow_missing_base_proof: bool = False,
 ) -> dict:
     """Gate, merge (or idempotently reconcile already-merged PR), deploy, smoke-verify, and mark delivered."""
     owner, short = assert_external_product_repo(repo_slug, enrolled)
@@ -304,9 +313,35 @@ def ship_pr(
     resolved_story = story_id or extract_story_id(str(pr.get("body") or ""))
 
     check_changed_paths(gh.list_pr_files(owner, short, pr_number))
-    checks_ok, bad = verify_required_checks(gh.list_check_runs(owner, short, head_sha), required_checks=required_checks)
+    check_runs = gh.list_check_runs(owner, short, head_sha)
+    checks_ok, bad = verify_required_checks(check_runs, required_checks=required_checks)
     if not checks_ok:
         return {"ok": False, "reason": "required_checks_failed", "failures": bad, "head_sha": head_sha}
+    if test_proof_check is not None:
+        loader = test_proof_loader or (
+            lambda rid, sha: fetch_junit_proof_from_github_run(
+                owner=owner, repo=short, run_id=rid, expected_head_sha=sha, token=gh.token, api_base=gh.api_base
+            )
+        )
+        allowed_ids = required_checks.get(test_proof_check, set())
+        effective_base = base_test_proof
+        if effective_base is None:
+            base_sha = str((pr.get("base") or {}).get("sha") or "")
+            base_runs = gh.list_check_runs(owner, short, base_sha) if len(base_sha) == 40 else []
+            effective_base, base_reason = resolve_base_test_proof(
+                base_runs, base_sha=base_sha, check_name=test_proof_check,
+                allowed_app_ids=allowed_ids, artifact_proof_loader=loader,
+                allow_missing_base=allow_missing_base_proof,
+            )
+            if effective_base is None and not allow_missing_base_proof:
+                return {"ok": False, "reason": "test_proof_failed", "detail": base_reason, "head_sha": head_sha}
+        proof_ok, proof_reason = verify_test_proof(
+            check_runs, head_sha=head_sha, check_name=test_proof_check,
+            allowed_app_ids=allowed_ids,
+            artifact_proof_loader=loader, base_proof=effective_base,
+        )
+        if not proof_ok:
+            return {"ok": False, "reason": "test_proof_failed", "detail": proof_reason, "head_sha": head_sha}
 
     reconciled_merge = bool(pr.get("merged") and pr.get("merge_commit_sha"))
     merge_sha, merge_err = _merge_or_reconcile(
@@ -389,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         ("--review-app-id", {"type": int, "required": True}),
         ("--provenance-dir", {"default": "/var/lib/sovworks/qa/provenance"}),
         ("--merge-cmd", {"nargs": "+"}), ("--merge-queue", {"action": "store_true"}),
+        ("--test-proof-check", {"default": None}),
+        ("--test-proof-bootstrap", {"action": "store_true"}),
     )
     for flag, kw in arg_specs:
         parser.add_argument(flag, **kw)  # type: ignore[arg-type]
@@ -405,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
         agile=AgileClient(load_token_file(args.agile_token_file), base_url=args.agile_url) if args.agile_token_file else None,
         story_id=args.story_id, review_id=args.review_id, merge_cmd=args.merge_cmd,
         provenance_dir=args.provenance_dir, use_merge_queue=args.merge_queue,
+        test_proof_check=args.test_proof_check,
+        allow_missing_base_proof=args.test_proof_bootstrap,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
