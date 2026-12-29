@@ -843,9 +843,11 @@ def _persist_escalation(
         return
     with _review_file_lock(ledger_file):
         ledger = _load_ledger(ledger_file)
+        # A resumed reviewer may have consumed retries since the round began.
+        # Keep the locked ledger's latest recovery evidence during escalation.
         entry = {
-            **_load_task_entry(ledger, task_key, pr_key),
             **prev,
+            **_load_task_entry(ledger, task_key, pr_key),
             "status": "awaiting_architect_decision",
             "architect_decision": decision,
         }
