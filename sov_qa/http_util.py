@@ -364,10 +364,18 @@ def _lane_healthy_for_family(spec: Any, target: str, now: float) -> bool:
     return int(spec.get("workers") or 0) > 0 and (paused is None or float(paused) <= now)
 
 
+def _validate_base_url(base_url: str, *, label: str) -> str:
+    raw = str(base_url or "").strip()
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"invalid_{label}_base_url")
+    return raw.rstrip("/")
+
+
 class AgentClient:
     def __init__(self, token: str, base_url: str = "http://127.0.0.1:18790"):
         self.token = token
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_base_url(base_url, label="agent")
 
     def call_and_wait(
         self, payload: dict, *, poll_s: float = 2.0, max_wait_s: float = 900.0,
@@ -418,7 +426,7 @@ class AgentClient:
 class AgileClient:
     def __init__(self, token: str, base_url: str = "http://127.0.0.1:18780"):
         self.token = token
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_base_url(base_url, label="agile")
 
     def rpc(self, op: str, **args) -> Any:
         _, data, _ = http_json(
