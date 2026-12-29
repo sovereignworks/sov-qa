@@ -416,13 +416,16 @@ def author_story(
         )
         run = agent.call_and_wait(call_payload)
         call_id = str(run.get("id") or "")
-        usage_calls.append(extract_run_usage(run))
+        usage = extract_run_usage(run)
+        usage_calls.append(usage)
         if run.get("state") != "done":
+            usage["outcome"] = "agent_call_failed"
             last_error = feedback = f"agent_call_failed:{run.get('error') or run.get('state')}"
             continue
 
         patch, changed_files = str(run.get("workspace_patch") or ""), list(run.get("changed_files") or [])
         if not patch.strip() or not changed_files:
+            usage["outcome"] = "empty_workspace_patch"
             last_error, feedback = "empty_workspace_patch", "No file changes were produced. Implement the story and add tests."
             continue
 
@@ -449,6 +452,7 @@ def author_story(
                     exit_code=rc, artifact_sha256=patch_sha,
                 )
             if rc != 0:
+                usage["outcome"] = "local_tests_failed"
                 last_error, feedback, prior_patch, prior_base_sha = f"local_tests_failed_rc_{rc}", test_out, combined_patch, base_sha
                 continue
 
@@ -456,6 +460,7 @@ def author_story(
                 work, actual_files, execution_mode=execution_mode, base_ref=att_base_sha or base_sha,
             )
             if not gates_ok:
+                usage["outcome"] = "static_gate_failed"
                 last_error, feedback, prior_patch, prior_base_sha = gate_err.split(":", 1)[0], gate_err, combined_patch, base_sha
                 continue
 
@@ -479,6 +484,7 @@ def author_story(
                 commit_sha=commit_sha, cfg=cfg, require_bwrap=require_bwrap, require_red_green=require_red_green,
             )
             if not cov_ok:
+                usage["outcome"] = "coverage_failed"
                 last_error, feedback, prior_patch, prior_base_sha = cov_err, cov_fb, combined_patch, base_sha
                 continue
 
@@ -497,6 +503,7 @@ def author_story(
             pr = gh.create_pr(owner, short, title=str(story.get("title") or f"Story {story_id[:12]}"), body=pr_body, head=branch, base=base_branch)
             pr_number, pr_url = int(pr["number"]), str(pr.get("html_url") or "")
 
+        usage["outcome"] = "authored"
         review_req = _record_agile_post_author(
             agile, story, commit_sha=commit_sha, patch_sha=patch_sha, brief_out=brief_out, advisory_warnings=advisory_warnings,
         )

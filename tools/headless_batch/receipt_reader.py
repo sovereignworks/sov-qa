@@ -12,7 +12,13 @@ def read_receipt_file(receipt_path: str) -> dict[str, Any]:
     path = Path(receipt_path)
     if not path.is_file():
         return {"exists": False}
-    return {"exists": True, "receipt": json.loads(path.read_text(encoding="utf-8"))}
+    # AuthorCallbackAgent numbers successive rounds initial.json, initial_r2.json, ...
+    latest = path
+    number = 2
+    while (candidate := path.with_name(f"{path.stem}_r{number}{path.suffix}")).is_file():
+        latest = candidate
+        number += 1
+    return {"exists": True, "receipt": json.loads(latest.read_text(encoding="utf-8"))}
 
 
 def main() -> int:
